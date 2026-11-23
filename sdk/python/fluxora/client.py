@@ -16,6 +16,8 @@ from .idempotency import generate_idempotency_key
 from .pagination import StreamPaginator
 
 
+import utils.transport
+import utils.session
 class FluxoraClient:
     """
     Synchronous HTTP Client for the Fluxora API.
