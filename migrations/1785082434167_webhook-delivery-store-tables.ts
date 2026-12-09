@@ -29,8 +29,8 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     event_id:     { type: 'text', notNull: true },
     event_type:   { type: 'text', notNull: true },
     endpoint_url: { type: 'text', notNull: true },
-    status:       { type: 'text', notNull: true, default: "'pending'" },
-    attempts:     { type: 'jsonb', notNull: true, default: "'[]'::jsonb" },
+    status:       { type: 'text', notNull: true, default: 'pending' },
+    attempts:     { type: 'jsonb', notNull: true, default: pgm.func("'[]'::jsonb") },
     payload:      { type: 'text', notNull: true },
     created_at:   {
       type: 'timestamp with time zone',
@@ -61,7 +61,7 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     endpoint_url: { type: 'text', notNull: true },
     payload:      { type: 'text', notNull: true },
     secret:       { type: 'text', notNull: true },
-    priority:     { type: 'text', notNull: true, default: "'normal'" },
+    priority:     { type: 'text', notNull: true, default: 'normal' },
     created_at:   {
       type: 'timestamp with time zone',
       notNull: true,
@@ -74,7 +74,7 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     },
     attempts:     { type: 'integer', notNull: true, default: 0 },
     max_attempts: { type: 'integer', notNull: true, default: 5 },
-    status:       { type: 'text', notNull: true, default: "'pending'" },
+    status:       { type: 'text', notNull: true, default: 'pending' },
     locked_at:    { type: 'timestamp with time zone' },
     locked_by:    { type: 'text' },
   });
@@ -106,7 +106,7 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     payload:           { type: 'text', notNull: true },
     original_delivery: { type: 'jsonb', notNull: true },
     failure_reason:    { type: 'text', notNull: true },
-    reason_code:       { type: 'text', notNull: true, default: "'other'" },
+    reason_code:       { type: 'text', notNull: true, default: 'other' },
     created_at:        {
       type: 'timestamp with time zone',
       notNull: true,

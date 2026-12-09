@@ -65,6 +65,23 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
     },
   }, { ifNotExists: true });
 
+  // On a fresh database 1000000000000_initial_schema.ts has already created a
+  // minimal contract_events table, so the ifNotExists table creation is skipped.
+  // Layer the richer replay columns on so the indexes below (and later
+  // migrations) can rely on them. Columns are nullable because a pre-existing
+  // table may already hold legacy rows; no-ops when they already exist.
+  pgm.sql(`
+    ALTER TABLE contract_events
+      ADD COLUMN IF NOT EXISTS topic TEXT,
+      ADD COLUMN IF NOT EXISTS tx_hash TEXT,
+      ADD COLUMN IF NOT EXISTS tx_index INTEGER,
+      ADD COLUMN IF NOT EXISTS operation_index INTEGER,
+      ADD COLUMN IF NOT EXISTS event_index INTEGER,
+      ADD COLUMN IF NOT EXISTS payload JSONB,
+      ADD COLUMN IF NOT EXISTS happened_at TIMESTAMP WITH TIME ZONE,
+      ADD COLUMN IF NOT EXISTS ingested_at TIMESTAMP WITH TIME ZONE DEFAULT current_timestamp
+  `);
+
   pgm.createIndex('contract_events', 'contract_id', { ifNotExists: true });
   pgm.createIndex('contract_events', 'tx_hash', { ifNotExists: true });
   pgm.createIndex('contract_events', 'happened_at', { ifNotExists: true });
