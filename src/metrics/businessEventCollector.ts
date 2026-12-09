@@ -106,7 +106,7 @@ export async function collectBusinessEvents(pool: pg.Pool): Promise<void> {
     businessEventsTotal.reset();
 
     for (const row of validatedRows) {
-      businessEventsTotal.set({ event_type: row.event_type }, parseInt(row.count, 10));
+      businessEventsTotal.set({ event_type: row.event_type }, parseInt(String(row.count), 10));
     }
   } catch (err) {
     if (err instanceof BusinessEventValidationError) {

@@ -62,6 +62,11 @@ export const MAX_NEGATIVE_DECIMAL_INTEGER_PART = 9_223_372_036_854_775_808n;
  * normalizeDecimalString("0.0000116")   // "0.0000116"  (no trailing zeros)
  * normalizeDecimalString("100")         // "100"
  */
+/** Collapse a positively signed zero ("+0") to the canonical "0"; "-0" is preserved. */
+function normalizeZero(value: string): string {
+  return /^\+0+$/.test(value) ? '0' : value;
+}
+
 export function normalizeDecimalString(value: string): string {
   const dotIndex = value.indexOf('.');
   if (dotIndex === -1) return normalizeZero(value);

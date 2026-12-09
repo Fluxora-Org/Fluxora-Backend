@@ -437,6 +437,7 @@ function toConfig(env: ParsedEnv): Config {
 
     logLevel: env.LOG_LEVEL,
     metricsEnabled: env.METRICS_ENABLED,
+    earlyHintsEnabled: env.EARLY_HINTS_ENABLED,
 
     tracingEnabled: env.TRACING_ENABLED,
     tracingSampleRate: env.TRACING_SAMPLE_RATE,
