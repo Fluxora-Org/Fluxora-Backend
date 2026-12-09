@@ -955,9 +955,16 @@ export const openApiFixtures = {
         "default": {
           "success": true,
           "data": {
-            "status": "idle",
-            "lastCompletedAt": null,
-            "progress": null
+            "status": "running",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": null,
+            "error": null,
+            "processedItems": 500,
+            "totalItems": 1200,
+            "target": {
+              "contract_id": "CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC",
+              "ledger": 7
+            }
           },
           "meta": {
             "timestamp": "2026-01-01T00:00:00.000Z",
@@ -999,11 +1006,30 @@ export const openApiFixtures = {
             "reindex": {
               "status": "running",
               "startedAt": "2026-01-01T00:00:00.000Z",
-              "progress": 0
+              "completedAt": null,
+              "error": null,
+              "processedItems": 0,
+              "totalItems": null,
+              "target": {
+                "contract_id": "CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC",
+                "ledger": 7
+              }
             }
           },
           "meta": {
             "timestamp": "2026-01-01T00:00:00.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "POST /api/admin/reindex → 400": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
             "requestId": "req_abc123"
           }
         }
@@ -1034,6 +1060,68 @@ export const openApiFixtures = {
       }
     },
     "POST /api/admin/reindex → 409": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "CONFLICT",
+            "message": "Resource conflict",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "DELETE /api/admin/reindex → 202": {
+      "application/json": {
+        "default": {
+          "success": true,
+          "data": {
+            "message": "Reindex cancellation requested.",
+            "reindex": {
+              "status": "running",
+              "startedAt": "2026-01-01T00:00:00.000Z",
+              "completedAt": null,
+              "error": null,
+              "processedItems": 500,
+              "totalItems": 1200,
+              "target": {
+                "contract_id": "CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC",
+                "ledger": 7
+              }
+            }
+          },
+          "meta": {
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "DELETE /api/admin/reindex → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "DELETE /api/admin/reindex → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "DELETE /api/admin/reindex → 409": {
       "application/json": {
         "default": {
           "success": false,
@@ -1281,6 +1369,71 @@ export const openApiFixtures = {
           "error": {
             "code": "NOT_ACCEPTABLE",
             "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/admin/ban-store/status → 200": {
+      "application/json": {
+        "default": {
+          "success": true,
+          "data": {
+            "banStore": {
+              "available": true,
+              "usingFallback": false
+            }
+          },
+          "meta": {
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/admin/ban-store/status → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/admin/ban-store/status → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/admin/ban-store/status → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/admin/ban-store/status → 503": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
             "requestId": "req_abc123"
           }
         }
@@ -2060,6 +2213,201 @@ export const openApiFixtures = {
         }
       }
     },
+    "GET /internal/webhooks/deliveries → 200": {
+      "application/json": {
+        "default": {
+          "success": true,
+          "data": {
+            "total": 1,
+            "limit": 20,
+            "offset": 0,
+            "deliveries": [
+              {
+                "id": "delivery_001",
+                "deliveryId": "deliv_001",
+                "eventId": "event_001",
+                "eventType": "stream.created",
+                "status": "delivered",
+                "attemptCount": 1,
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "updatedAt": "2026-01-01T00:00:01.000Z"
+              }
+            ]
+          },
+          "meta": {
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/deliveries → 400": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/deliveries → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/deliveries → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/dlq → 200": {
+      "application/json": {
+        "default": {
+          "success": true,
+          "data": {
+            "total": 1,
+            "limit": 20,
+            "offset": 0,
+            "items": [
+              {
+                "id": "dlq_001",
+                "deliveryId": "deliv_001",
+                "eventId": "event_001",
+                "eventType": "stream.created",
+                "endpointUrl": "https://receiver.example/webhooks",
+                "failureReason": "Receiver returned 500",
+                "attemptCount": 3,
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "processedAt": null
+              }
+            ]
+          },
+          "meta": {
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/dlq → 400": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/dlq → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/dlq → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/circuit-breakers → 200": {
+      "application/json": {
+        "default": {
+          "success": true,
+          "data": {
+            "total": 1,
+            "states": [
+              {
+                "endpointUrl": "https://receiver.example/webhooks",
+                "state": "open",
+                "paused": true,
+                "reason": "failure-threshold",
+                "consecutiveFailures": 4,
+                "failureCount": 4,
+                "threshold": 4,
+                "resetMs": 300000,
+                "lastFailureTime": "2023-11-14T22:13:20.003Z",
+                "resumeAt": "2023-11-14T22:18:20.003Z",
+                "nextAttemptTime": "2023-11-14T22:18:20.003Z"
+              }
+            ],
+            "observedAt": "2023-11-14T22:14:20.003Z"
+          },
+          "meta": {
+            "timestamp": "2023-11-14T22:14:20.003Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/circuit-breakers → 400": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "INVALID_ENDPOINT_URL",
+            "message": "endpointUrl must be a string",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/circuit-breakers → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /internal/webhooks/circuit-breakers → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
     "POST /internal/webhooks/receive → 200": {
       "application/json": {
         "default": {
@@ -2172,6 +2520,14 @@ export const openApiFixtures = {
         "default": {
           "streamCreation": true,
           "ingestion": false
+        }
+      }
+    },
+    "POST /api/admin/reindex": {
+      "application/json": {
+        "default": {
+          "contract_id": "CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC",
+          "ledger": 7
         }
       }
     },
