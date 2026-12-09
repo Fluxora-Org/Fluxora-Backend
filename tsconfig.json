@@ -28,6 +28,10 @@
     "tests/auth_protected.test.ts",
     // Standalone test file with no importers; safe to exclude from this boundary.
     "tests/indexer/catchupTelemetry.test.ts",
-    "tests"
+    "tests",
+    // Colocated unit tests under src/ are Vitest sources too; keep them out of
+    // the production build so dist/ only contains application code.
+    "src/**/*.test.ts",
+    "src/**/*.spec.ts"
   ]
 }
