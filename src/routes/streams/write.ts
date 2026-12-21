@@ -13,7 +13,7 @@ import {
   validationError,
 } from '../../middleware/errorHandler.js';
 import { requireIdempotencyKey, parseIdempotencyKeyHeader } from '../../middleware/requestProtection.js';
-import { authenticate, requireAuth, authenticateApiKey, requireScope } from '../../middleware/auth.js';
+import { authenticate, authenticateApiKey, requirePrincipal, requireScope } from '../../middleware/auth.js';
 import { recordAuditEvent } from '../../lib/auditLog.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { createStreamFromApi } from '../../db/repositories/streamApiQueries.js';
@@ -38,6 +38,29 @@ import {
   getIdempotencyTtlSeconds,
   isIdempotencyHealthy,
 } from './state.js';
+
+/**
+ * Derive a principal-typed idempotency tenant namespace (`jwt:<address>` or
+ * `key:<keyId>`) so JWT and API-key callers never share or mix namespaces.
+ */
+function resolveIdempotencyTenant(req: Request): string {
+  if (req.principal?.kind === 'jwt') {
+    return `jwt:${req.principal.address}`;
+  }
+  if (req.principal?.kind === 'api_key') {
+    return `key:${req.principal.keyId}`;
+  }
+  if (req.keyId) {
+    return `key:${req.keyId}`;
+  }
+  if (req.user?.address) {
+    return `jwt:${req.user.address}`;
+  }
+  if (req.callerAddress) {
+    return `jwt:${req.callerAddress}`;
+  }
+  return 'anonymous';
+}
 
 /**
  * POST /api/streams
@@ -70,10 +93,9 @@ async function createStreamHandler(req: Request, res: Response): Promise<void> {
   // Tenant scope for the idempotency key must come from the authenticated
   // principal, never from the request body: `input.sender` is caller-supplied,
   // so falling back to it would let an unverified field decide whose
-  // idempotency namespace a write lands in. `callerAddress` is the same
-  // principal the ownership check further down uses, and `keyId` keeps
-  // distinct API keys in distinct namespaces.
-  const tenantId = req.callerAddress ?? req.keyId ?? req.user?.address ?? 'anonymous';
+  // idempotency namespace a write lands in. Prefixing with `jwt:` or `key:`
+  // keeps JWT and API-key principals in strictly separate namespaces.
+  const tenantId = resolveIdempotencyTenant(req);
   const idempotencyStore = getIdempotencyStore();
   const existingResponse = await idempotencyStore.get(idempotencyKey, tenantId);
 
@@ -226,8 +248,8 @@ export function registerWriteRoutes(router: Router): void {
   router.post(
     '/',
     authenticate,
-    requireAuth,
     authenticateApiKey,
+    requirePrincipal,
     requireScope('streams:write'),
     requireIdempotencyKey,
     asyncHandler(createStreamHandler),
@@ -235,8 +257,8 @@ export function registerWriteRoutes(router: Router): void {
   router.delete(
     '/:id',
     authenticate,
-    requireAuth,
     authenticateApiKey,
+    requirePrincipal,
     requireScope('streams:write'),
     enforceStreamScope,
     asyncHandler(cancelStreamHandler),

@@ -25,6 +25,10 @@ vi.mock('../../middleware/auth.js', () => {
       next();
     },
     requireAuth: pass,
+    requirePrincipal: (req: Request, _res: Response, next: NextFunction) => {
+      req.principal = { kind: 'jwt', address: SENDER, role: 'operator', permissions: [] };
+      next();
+    },
     authenticateApiKey: pass,
     requireScope: () => pass,
   };
@@ -34,7 +38,7 @@ afterEach(resetStreamIdempotencyStore);
 
 it('returns 409 CONFLICT and the retry hint for an in-flight stream request', async () => {
   const key = 'in-flight-stream';
-  expect(await getIdempotencyStore().start(key, SENDER, 60)).toBe(true);
+  expect(await getIdempotencyStore().start(key, `jwt:${SENDER}`, 60)).toBe(true);
 
   const app = express();
   const router = express.Router();

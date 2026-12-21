@@ -68,7 +68,9 @@ PostgreSQL
 |---------------------|----------------------------|--------------------|------------------------|
 | Streams             | `streams`                  | `sender_address`   | `streamRepository.getForTenant`, `findForTenant` |
 | Dead-letter queue   | `dead_letter_queue`        | `tenant_id`        | `dlqRepository.findAll({ tenantId })` |
-| Idempotency keys    | Redis keys                 | key prefix         | `idempotencyStore` prefixed by tenant address |
+| Idempotency keys    | Redis keys                 | key prefix         | `idempotencyStore` prefixed by principal-typed tenant ID (`jwt:<address>` or `key:<keyId>`) |
+
+> **Migration note (principal-typed idempotency namespaces)**: `POST /api/streams` derives the idempotency tenant ID strictly from `req.principal` — `jwt:<address>` for JWT principals and `key:<keyId>` for API-key principals — so the two credential types never collide or mix. Any in-flight or cached idempotency keys stored under the previous untyped tenant ID format (`<address>` or `<keyId>`) will miss once after deployment until their TTL expires.
 
 > **Note on the `streams` table**: The `streams` table does not have a
 > dedicated `tenant_id` column. The `sender_address` column serves as the
@@ -143,6 +145,15 @@ if (senderFilter && senderFilter !== req.callerAddress) {
 
 This is an additional guard; the primary structural isolation lives in the
 repository layer above.
+
+#### API-key principals on stream cancellation (`DELETE /api/streams/:id`)
+
+API keys are server-to-server credentials and are not bound to a Stellar
+`sender_address` in the database. In `enforceStreamScope`, API-key principals
+(`req.principal.kind === 'api_key'`) therefore act as **operators** and bypass
+the per-address `req.callerAddress` ownership check, provided the key carries
+the `streams:write` scope. JWT principals without the `operator` role remain
+restricted to cancelling only streams where `sender_address === req.callerAddress`.
 
 ---
 
