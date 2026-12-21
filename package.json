@@ -47,7 +47,8 @@
     "check:sdk:fixtures": "tsx scripts/generate-sdk-fixtures.ts --check",
     "check:retention": "tsx scripts/check-retention-schedule.ts",
     "audit:check": "node scripts/audit-security.mjs",
-    "audit:validate": "node scripts/audit-security.mjs --validate"
+    "audit:validate": "node scripts/audit-security.mjs --validate",
+    "test:live-db": "pnpm exec vitest run --reporter=json --outputFile=live-db-vitest.json tests/db/vacuumCollector.collect.test.ts tests/db/webhookOutbox.dispatchIndex.test.ts tests/db/streams.compositeIndexes.test.ts tests/db/hotPathQueryIndexes.test.ts tests/db/logicalReplication.test.ts tests/db/contractEvents.partitionPruning.test.ts tests/db/rowMapping.schema.test.ts tests/db/migrations.atomicity.test.ts"
   },
   "keywords": [
     "indexer",
