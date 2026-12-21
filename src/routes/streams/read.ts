@@ -28,6 +28,7 @@ import {
   toStreamListPage,
 } from '../../serialization/stream.js';
 import { successResponse } from '../../utils/response.js';
+import { writeChunk } from '../../utils/streamWrite.js';
 import { sendEarlyHints } from '../../utils/earlyHints.js';
 import { parseCursorParam } from '../../utils/opaqueCursor.js';
 import { respondNotModified, setValidatorHeaders } from '../../utils/conditionalGet.js';
@@ -144,33 +145,56 @@ async function exportStreamsHandler(req: Request, res: Response): Promise<void> 
 
   let afterId = resumeFrom ? parseCursorParam(resumeFrom, requestId)?.lastId : undefined;
 
-  res.setHeader('Content-Type', 'application/x-ndjson');
+  // Reject scoped callers before committing the response to the NDJSON format.
+  if (req.callerAddress) {
+    throw forbidden('Scoped users are not authorized to use the full export endpoint');
+  }
+
   res.setHeader('Cache-Control', 'no-store');
 
-  try {
-    if (req.callerAddress) {
-      throw forbidden('Scoped users are not authorized to use the full export endpoint');
-    }
+  let headersConfigured = false;
+  const configureStreamHeaders = (): void => {
+    if (headersConfigured) return;
+    res.setHeader('Content-Type', 'application/x-ndjson');
+    headersConfigured = true;
+  };
 
+  try {
     let pagesFetched = 0;
-    while (pagesFetched < MAX_EXPORT_PAGES) {
-      if (req.closed || req.destroyed) {
+    let clientWritable = true;
+
+    while (pagesFetched < MAX_EXPORT_PAGES && clientWritable) {
+      if (req.closed || req.destroyed || res.destroyed) {
         info('Stream export cancelled by client', { requestId });
         break;
       }
       const page = await fetchExportPage(afterId);
       pagesFetched++;
 
-      for (const line of toExportNdjsonLines(page.streams)) res.write(line);
+      for (const line of toExportNdjsonLines(page.streams)) {
+        configureStreamHeaders();
+        if (!(await writeChunk(res, line))) {
+          clientWritable = false;
+          break;
+        }
+      }
       afterId = page.streams[page.streams.length - 1]?.id ?? afterId;
 
-      if (!page.hasMore) break;
+      if (!clientWritable || !page.hasMore) break;
     }
 
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      // Preserve the NDJSON content type for an empty successful export too.
+      configureStreamHeaders();
+      res.end();
+    }
     info('Stream export completed or bounded', { requestId, pagesFetched });
   } catch (err) {
     warn('Stream export failed', { requestId, error: err instanceof Error ? err.message : String(err) });
+    if (res.headersSent) {
+      res.destroy(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
     rethrowDbError(err);
   }
 }
