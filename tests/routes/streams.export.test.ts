@@ -4,7 +4,6 @@ import { app } from '../../src/app.js';
 import { resetStreamIdempotencyStore } from '../../src/routes/streams.js';
 import { streamRepository } from '../../src/db/repositories/streamRepository.js';
 import { EXPORT_PAGE_SIZE, fetchExportPage } from '../../src/db/repositories/streamApiQueries.js';
-import * as streamApiQueries from '../../src/db/repositories/streamApiQueries.js';
 
 // Mock repository
 vi.mock('../../src/db/repositories/streamRepository.js', () => ({
@@ -182,8 +181,8 @@ describe('GET /api/streams/export', () => {
 
   it('destroys the response when a later export page fails after streaming starts', async () => {
     const stream1 = { id: 'stream-1', sender_address: 'S1', recipient_address: 'R1', amount: '100', streamed_amount: '0', remaining_amount: '100', rate_per_second: '1', start_time: 1000, end_time: 2000, status: 'active', contract_id: 'c1', transaction_hash: 'tx1', event_index: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
-    vi.spyOn(streamApiQueries, 'fetchExportPage')
-      .mockResolvedValueOnce({ streams: [stream1] as any, hasMore: true })
+    (streamRepository.findWithCursor as any)
+      .mockResolvedValueOnce({ streams: [stream1], hasMore: true })
       .mockRejectedValueOnce(new Error('database page two failed'));
 
     await expect(
