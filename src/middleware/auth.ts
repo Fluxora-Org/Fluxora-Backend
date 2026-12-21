@@ -7,6 +7,9 @@ import { isRevoked } from '../redis/jwtRevocationStore.js';
 import { authJwtVerifyDurationSeconds } from '../metrics/businessMetrics.js';
 import { getApiKeyFromRequest, findRecordByRawKey } from '../lib/apiKey.js';
 import { errorResponse } from '../utils/response.js';
+import { Permission } from './permissions.js';
+
+export { Permission };
 
 
 /**
@@ -72,21 +75,6 @@ export async function authenticateApiKey(req: Request, res: Response, next: Next
     });
     return;
   }
-}
-
-export enum Permission {
-  STREAMS_READ = 'streams:read',
-  STREAMS_WRITE = 'streams:write',
-  ADMIN_PAUSE = 'admin:pause',
-  ADMIN_REINDEX = 'admin:reindex',
-  INDEXER_REPLAY = 'indexer:replay',
-  DLQ_LIST = 'dlq:list',
-  DLQ_READ = 'dlq:read',
-  DLQ_REPLAY = 'dlq:replay',
-  DLQ_DELETE = 'dlq:delete',
-  DLQ_CONSUMER_RESUME = 'dlq:consumer:resume',
-  AUDIT_READ = 'audit:read',
-  AUDIT_WRITE = 'audit:write',
 }
 
 export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
