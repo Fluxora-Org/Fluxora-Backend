@@ -149,6 +149,24 @@ export function createStellarRpcChecker(
   };
 }
 
+/**
+ * Checker for a dependency that is intentionally disabled (e.g. Redis when
+ * REDIS_ENABLED=false). Reports `degraded`, never `healthy`, so readiness
+ * never claims a disabled dependency is up.
+ */
+export function createDisabledChecker(
+  name: string,
+  opts: { timeoutMs?: number } = {},
+): HealthChecker {
+  return {
+    name,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    async check() {
+      return { latency: 0, degraded: true };
+    },
+  };
+}
+
 // ── Redis checker ─────────────────────────────────────────────────────────────
 
 export interface RedisClient {

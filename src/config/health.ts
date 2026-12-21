@@ -758,10 +758,10 @@ export interface BoundedHealthCheckManagerOptions {
  * });
  * ```
  *
- * The factory itself only registers stubs for the three standard checks so
- * the manager is immediately functional without real clients wired up. Replace
- * them via `extraCheckers` (which upserts by name) or re-register after
- * construction when real clients are available.
+ * The factory registers degraded-by-default placeholders for the three standard
+ * checks; they never report `healthy` without actually checking anything. Pass
+ * real checkers via `extraCheckers` (which upserts by name) so readiness
+ * reflects the live state of each dependency.
  */
 export function createBoundedHealthCheckManager(
   opts: BoundedHealthCheckManagerOptions,
@@ -770,24 +770,24 @@ export function createBoundedHealthCheckManager(
 
   const manager = new HealthCheckManager();
 
-  // Register the three standard stub checkers with their resolved timeouts.
-  // When real client factories are available (see extraCheckers), callers
-  // should pass them via extraCheckers instead — they upsert by name.
+  // Register the three standard placeholder checkers with their resolved
+  // timeouts. They report `degraded` (never `healthy`) until a real checker is
+  // supplied via extraCheckers, which upserts by name.
   const defaultCheckers: HealthChecker[] = [
     {
       name: 'postgres',
       timeoutMs: opts.healthCheckPostgresTimeoutMs ?? globalTimeout,
-      async check() { return { latency: 1 }; },
+      async check() { return { latency: 1, degraded: true }; },
     },
     {
       name: 'redis',
       timeoutMs: opts.healthCheckRedisTimeoutMs ?? globalTimeout,
-      async check() { return { latency: 1 }; },
+      async check() { return { latency: 1, degraded: true }; },
     },
     {
       name: 'stellar_rpc',
       timeoutMs: opts.healthCheckStellarTimeoutMs ?? globalTimeout,
-      async check() { return { latency: 1 }; },
+      async check() { return { latency: 1, degraded: true }; },
     },
   ];
 
