@@ -102,6 +102,20 @@ describe('EnvSchema startup validation', () => {
     expect(config.tracingTailKeepErrors).toBe(true);
     expect(config.tracingOtelEnabled).toBe(false);
     expect(config.tracingLogEvents).toBe(false);
+    expect(config.poolMode).toBe('session');
+    expect(config.databaseSsl).toBe(false);
+  });
+
+  it('rejects an invalid POOL_MODE', async () => {
+    await expect(importEnvWith(validEnv({ POOL_MODE: 'bogus' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('POOL_MODE'),
+    });
+  });
+
+  it('parses DATABASE_SSL=no-verify into the ssl option', async () => {
+    const { loadConfig } = await importEnvWith(validEnv({ DATABASE_SSL: 'no-verify' }));
+    expect(loadConfig().databaseSsl).toEqual({ rejectUnauthorized: false });
   });
 
   it('does not include secret values in validation messages', async () => {

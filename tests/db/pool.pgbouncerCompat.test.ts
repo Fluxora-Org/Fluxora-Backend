@@ -68,9 +68,9 @@ describe('resolvePoolConfig — POOL_MODE', () => {
     expect(resolvePoolConfig().poolMode).toBe('session');
   });
 
-  it('falls back to "session" for an unknown POOL_MODE value', () => {
+  it('rejects an unknown POOL_MODE value via config validation', () => {
     process.env.POOL_MODE = 'unicorn';
-    expect(resolvePoolConfig().poolMode).toBe('session');
+    expect(() => resolvePoolConfig()).toThrow(/POOL_MODE/);
   });
 
   it('falls back to "session" for empty POOL_MODE', () => {
