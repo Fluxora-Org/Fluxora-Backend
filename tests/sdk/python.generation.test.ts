@@ -28,7 +28,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
+import { parse } from 'yaml';
 
 const ROOT_DIR = process.cwd();
 const SDK_DIR   = path.resolve(ROOT_DIR, 'sdk/python');
@@ -477,31 +478,30 @@ describe('fluxora/models.py', () => {
   let content: string;
   beforeAll(() => { content = read('fluxora/models.py'); });
 
-  it('defines ResponseMeta dataclass', () => {
+  it('defines ResponseMeta TypedDict', () => {
     expect(content).toContain('class ResponseMeta');
   });
 
-  it('defines Stream dataclass', () => {
+  it('defines Stream TypedDict', () => {
     expect(content).toContain('class Stream');
   });
 
-  it('defines CreateStreamRequest dataclass', () => {
+  it('defines CreateStreamRequest TypedDict', () => {
     expect(content).toContain('class CreateStreamRequest');
   });
 
-  it('defines WebhookDelivery dataclass', () => {
-    expect(content).toContain('class WebhookDelivery');
+  it('uses TypedDict instead of dataclasses', () => {
+    expect(content).toContain('from typing import TypedDict');
+    expect(content).not.toContain('@dataclass');
   });
 
-  it('uses @dataclass decorator', () => {
-    expect(content).toContain('@dataclass');
-  });
-
-  it('Stream has id, sender, recipient, amount, asset, status fields', () => {
+  it('Stream has the OpenAPI wire fields', () => {
     expect(content).toContain('sender');
     expect(content).toContain('recipient');
-    expect(content).toContain('amount');
-    expect(content).toContain('asset');
+    expect(content).toContain('depositAmount');
+    expect(content).toContain('ratePerSecond');
+    expect(content).toContain('startTime');
+    expect(content).toContain('endTime');
     expect(content).toContain('status');
   });
 
@@ -511,6 +511,31 @@ describe('fluxora/models.py', () => {
 
   it('uses Optional type annotations', () => {
     expect(content).toContain('Optional[');
+  });
+
+  it('generates a model for every components.schemas entry', () => {
+    const spec = parse(fs.readFileSync(path.resolve(ROOT_DIR, 'openapi.yaml'), 'utf8'));
+    const schemaNames = Object.keys(spec.components.schemas).sort();
+    for (const name of schemaNames) {
+      expect(content).toMatch(
+        new RegExp(`(?:class ${name}(?:\\(|:)|^${name} = )`, 'm'),
+      );
+    }
+  });
+
+  it('Stream keys exactly match the OpenAPI Stream properties', () => {
+    const spec = parse(fs.readFileSync(path.resolve(ROOT_DIR, 'openapi.yaml'), 'utf8'));
+    const expected = Object.keys(spec.components.schemas.Stream.properties).sort();
+    const output = execFileSync(
+      process.platform === 'win32' ? 'python' : 'python3',
+      [
+        '-c',
+        'import json; from fluxora.models import Stream; '
+          + 'print(json.dumps(sorted(Stream.__required_keys__ | Stream.__optional_keys__)))',
+      ],
+      { cwd: SDK_DIR, encoding: 'utf8' },
+    );
+    expect(JSON.parse(output)).toEqual(expected);
   });
 });
 
@@ -532,8 +557,8 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('base_url: str = "http://localhost:3000"');
     });
 
-    it('sets User-Agent header to FluxoraPythonSDK/0.1.0', () => {
-      expect(content).toContain('"User-Agent": "FluxoraPythonSDK/0.1.0"');
+    it('sets User-Agent header to the generated SDK version', () => {
+      expect(content).toContain('"User-Agent": "FluxoraPythonSDK/1.0.0"');
     });
 
     it('defaults timeout to 30 seconds', () => {
@@ -559,6 +584,7 @@ describe('fluxora/client.py', () => {
     it('get_health() → GET /health', () => {
       expect(content).toContain('def get_health(self)');
       expect(content).toContain('"/health"');
+      expect(content).toContain('def get_health(self) -> HealthResponse');
     });
 
     it('get_health_ready() → GET /health/ready', () => {
@@ -582,6 +608,9 @@ describe('fluxora/client.py', () => {
     it('create_session accepts address and role parameters', () => {
       expect(content).toContain('address: str');
       expect(content).toContain('role: str');
+      expect(content).toContain(
+        'create_session(self, address: str, role: str = "viewer") -> SessionResponse',
+      );
     });
   });
 
@@ -590,6 +619,8 @@ describe('fluxora/client.py', () => {
     it('create_stream() sends Idempotency-Key header', () => {
       expect(content).toContain('def create_stream(');
       expect(content).toContain('"Idempotency-Key": key');
+      expect(content).toContain('stream_data: CreateStreamRequest');
+      expect(content).toContain(') -> Stream');
     });
 
     it('create_stream auto-generates key when omitted', () => {
@@ -599,6 +630,7 @@ describe('fluxora/client.py', () => {
     it('list_streams() returns StreamPaginator', () => {
       expect(content).toContain('def list_streams(');
       expect(content).toContain('StreamPaginator(');
+      expect(content).toContain(') -> StreamPaginator[Stream]');
     });
 
     it('list_streams() respects cursor pagination params', () => {
@@ -609,6 +641,7 @@ describe('fluxora/client.py', () => {
     it('get_stream() → GET /api/streams/{id}', () => {
       expect(content).toContain('def get_stream(');
       expect(content).toContain('f"/api/streams/{stream_id}"');
+      expect(content).toContain('def get_stream(self, stream_id: str) -> Stream');
     });
 
     it('poll_stream_events() supports since and timeout params', () => {
