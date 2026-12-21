@@ -22,14 +22,13 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import type { Server } from 'http';
+import { isLiveDb } from '../helpers/liveDb.js';
 
 // ---------------------------------------------------------------------------
-// Mocks — only active when DATABASE_URL is absent (unit/offline mode).
+// Mocks — only active when live mode is disabled (unit/offline mode).
 // vi.doMock (not hoisted) is used because Vitest only allows vi.mock at the
 // module top level; createApp is imported dynamically after these register.
 // ---------------------------------------------------------------------------
-
-const isLiveDb = Boolean(process.env['DATABASE_URL']);
 
 if (!isLiveDb) {
   // Stub the repository so the test can run without a real database.
@@ -69,6 +68,7 @@ if (!isLiveDb) {
 
   vi.doMock('../../src/db/pool.js', () => ({
     getPool: vi.fn(() => ({})),
+    createPool: vi.fn(() => ({ end: vi.fn().mockResolvedValue(undefined) })),
     query: vi.fn(),
     PoolExhaustedError: class PoolExhaustedError extends Error {
       constructor() {

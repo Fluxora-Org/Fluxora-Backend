@@ -11,6 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pg from 'pg';
 
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 import {
   up,
   down,
@@ -76,15 +77,12 @@ describe('webhook_outbox lock columns migration (offline contract)', () => {
 // Live integration tests — require a running PostgreSQL with migrations applied
 // ---------------------------------------------------------------------------
 
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
-
-describe.skipIf(!isLiveDb)('webhook_outbox lock columns (live DB)', () => {
+describeLiveDb('webhook_outbox lock columns (live DB)', () => {
   let client: pg.Client;
   let isConnected = false;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     try {
       await client.connect();
       isConnected = true;
