@@ -42,7 +42,7 @@
  */
 
 import { z } from 'zod';
-import { Router, type Response } from 'express';
+import { Router } from 'express';
 import { getAuditEntries, recordAuditEventToDb, type AuditEntry } from '../lib/auditLog.js';
 import { successResponse } from '../utils/response.js';
 import { authenticate, requireAuth, requirePermission, Permission } from '../middleware/auth.js';
@@ -55,6 +55,7 @@ import {
   type AuditLogRow,
 } from '../db/repositories/auditRepository.js';
 import { logger } from '../lib/logger.js';
+import { writeChunk } from '../utils/streamWrite.js';
 
 export const auditRouter = Router();
 
@@ -230,35 +231,6 @@ export function auditRowToNdjson(row: AuditLogRow): string {
 }
 
 // ── Streaming helpers ─────────────────────────────────────────────────────────
-
-/**
- * Write a chunk, respecting backpressure.
- *
- * When the socket buffer is full `res.write` returns false; we then wait for
- * `drain` before producing more. Without this the whole export would pile up in
- * the process heap whenever the client reads slower than Postgres delivers —
- * exactly the failure this endpoint exists to avoid.
- *
- * @returns `false` if the response is no longer writable (client hung up).
- */
-async function writeChunk(res: Response, chunk: string): Promise<boolean> {
-  if (res.writableEnded || res.destroyed) return false;
-  if (res.write(chunk)) return true;
-
-  await new Promise<void>((resolve) => {
-    const done = (): void => {
-      res.off('drain', done);
-      res.off('close', done);
-      res.off('error', done);
-      resolve();
-    };
-    res.once('drain', done);
-    res.once('close', done);
-    res.once('error', done);
-  });
-
-  return !res.writableEnded && !res.destroyed;
-}
 
 /** Build a safe, server-generated download filename. No user input is used. */
 function exportFilename(format: AuditExportFormat): string {
