@@ -1,11 +1,13 @@
 /**
  * Audit repository — read access to the durable `audit_logs` table.
  *
- * The paginated `GET /api/audit` listing is served from the process-local
- * in-memory ring (see `src/lib/auditLog.ts`). That is fine for "what happened
- * on this instance recently", but a compliance export must cover the *durable*
- * record: every row every instance ever committed. This repository is that read
- * path.
+ * Both audit read paths — the paginated `GET /api/audit` listing
+ * ({@link auditRepository.listFiltered}) and the streaming export
+ * ({@link auditRepository.streamFiltered}) — serve the *durable* record:
+ * every row every instance ever committed. They share one filter type and
+ * one `WHERE` construction so they always select the same population. (The
+ * process-local in-memory ring in `src/lib/auditLog.ts` remains the write
+ * path's mirror; it is no longer a read source.)
  *
  * ## Why keyset batching instead of `DECLARE CURSOR`
  *
@@ -78,6 +80,25 @@ export interface AuditLogFilter {
   dateFrom?: string | undefined;
   /** Inclusive upper bound on `timestamp`. Must be an ISO-8601 UTC string. */
   dateTo?: string | undefined;
+}
+
+/** Options for {@link auditRepository.listFiltered}. */
+export interface AuditListOptions {
+  /** Maximum rows to return. The route caps this at 100. */
+  limit: number;
+  /**
+   * Keyset position: only rows with `seq` greater than this value are
+   * returned. `seq` is unique (see `audit_logs_seq_unique`) and backed by
+   * that constraint's index, so pages are stable under concurrent inserts —
+   * new rows sort after the cursor and can never shift an earlier page.
+   */
+  afterSeq?: string | undefined;
+  /**
+   * Legacy offset pagination. Kept working for existing clients but
+   * deprecated: its cost grows with depth and pages can skip/repeat rows
+   * when inserts land between requests. Prefer `afterSeq`.
+   */
+  offset?: number | undefined;
 }
 
 /** Tuning knobs for {@link auditRepository.streamFiltered}. */
@@ -248,6 +269,65 @@ export const auditRepository = {
 
       lastId = String(rows[rows.length - 1]?.['id']);
     }
+  },
+
+  /**
+   * Fetch one page of `audit_logs` rows matching `filter`, oldest first.
+   *
+   * This is the durable read path behind `GET /api/audit`: the same
+   * {@link AuditLogFilter} and `WHERE` construction as
+   * {@link auditRepository.streamFiltered}, so the listing and the export
+   * always select the same population. Filtering and pagination happen in
+   * Postgres — no rows are materialised beyond the requested page.
+   *
+   * Ordering is `seq ASC, id ASC`. `seq` alone is unique, so the `id`
+   * tiebreak is belt-and-braces against a future schema change dropping the
+   * unique constraint.
+   *
+   * @param filter Filter values; see {@link AuditLogFilter}.
+   * @param opts   Page size plus keyset (`afterSeq`) or legacy `offset`.
+   * @returns At most `opts.limit` rows. Callers that need a `next_cursor`
+   *          should request `limit + 1` and trim.
+   */
+  async listFiltered(
+    filter: AuditLogFilter = {},
+    opts: AuditListOptions,
+  ): Promise<AuditLogRow[]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    let next = 1;
+
+    if (opts.afterSeq !== undefined) {
+      conditions.push(`seq > $${next++}`);
+      params.push(opts.afterSeq);
+    }
+
+    const filterClauses = buildFilterClauses(filter, next);
+    conditions.push(...filterClauses.conditions);
+    params.push(...filterClauses.params);
+    next += filterClauses.params.length;
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limitParam = `$${next++}`;
+    params.push(opts.limit);
+
+    let offsetClause = '';
+    if (opts.offset !== undefined && opts.offset > 0) {
+      offsetClause = `OFFSET $${next++}`;
+      params.push(opts.offset);
+    }
+
+    const sql = `
+      SELECT ${SELECT_COLUMNS}
+        FROM audit_logs
+        ${where}
+       ORDER BY seq ASC, id ASC
+       LIMIT ${limitParam}
+       ${offsetClause}
+    `;
+
+    const result = await query<Record<string, unknown>>(getPool(), sql, params);
+    return result.rows.map(rowToAuditLogRow);
   },
 
   /**
