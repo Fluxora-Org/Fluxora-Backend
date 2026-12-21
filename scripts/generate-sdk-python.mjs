@@ -286,6 +286,29 @@ except IdempotencyConflictError as err:
     print(f"Conflict detected! Stored hash: {err.stored_hash}, Incoming hash: {err.incoming_hash}")
 \`\`\`
 
+## Retries
+
+Retries are **opt-in** and default to a single attempt (\`max_attempts=1\`) for backward compatibility:
+
+\`\`\`python
+from fluxora import FluxoraClient, RetryConfig
+
+client = FluxoraClient(
+    base_url="http://localhost:3000",
+    retry=RetryConfig(
+        max_attempts=3,
+        base_delay_ms=250,
+        max_delay_ms=10000,
+        retry_on=(429, 503),
+    ),
+)
+\`\`\`
+
+- **Safe & idempotent only**: \`GET\`/\`HEAD\` and \`POST\` requests carrying an \`Idempotency-Key\` (such as \`create_stream\`) are eligible for retry. \`PATCH\` and \`DELETE\` are never retried unless opted in per call (\`retry=True\`).
+- **\`Retry-After\`**: Delta-seconds and HTTP-date headers are honoured and capped by \`max_delay_ms\`; otherwise full-jitter exponential backoff is used.
+- **In-flight 409**: \`409 CONFLICT\` with the server's in-flight hint is retried for idempotent \`POST\`s; \`409 IDEMPOTENCY_CONFLICT\` is never retried.
+- **Network errors**: Transient \`URLError\` failures are retried for \`GET\`/\`HEAD\` requests.
+
 ## License
 MIT
 `;
@@ -298,7 +321,7 @@ Fluxora Python Client SDK
 Typed client library for consuming Fluxora HTTP API services.
 """
 
-from .client import FluxoraClient
+from .client import FluxoraClient, RetryConfig
 from .pagination import StreamPaginator
 from .idempotency import generate_idempotency_key, canonicalize_body, hash_body
 from .exceptions import (
@@ -313,6 +336,7 @@ __version__ = "${spec.info?.version || '0.1.0'}"
 
 __all__ = [
     "FluxoraClient",
+    "RetryConfig",
     "StreamPaginator",
     "generate_idempotency_key",
     "canonicalize_body",
@@ -606,15 +630,80 @@ Fluxora HTTP Client
 Main client interface for interacting with Fluxora Backend API endpoints.
 """
 
+import email.utils
 import json
+import random
+import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from typing import Optional, Dict, Any, Union, List
+from dataclasses import dataclass
+from datetime import timezone
+from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
 
 from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
 from .pagination import StreamPaginator
+
+
+@dataclass
+class RetryConfig:
+    """
+    Opt-in retry policy configuration.
+
+    Retries are disabled by default (max_attempts=1) for backward compatibility.
+    """
+    max_attempts: int = 1
+    base_delay_ms: int = 250
+    max_delay_ms: int = 10000
+    retry_on: Tuple[int, ...] = (429, 503)
+
+
+def parse_retry_after_ms(
+    header_value: Optional[str],
+    max_delay_ms: int,
+    now_ts: Optional[float] = None,
+) -> Optional[int]:
+    """
+    Parse a Retry-After header (delta-seconds or HTTP-date) into milliseconds,
+    capped by max_delay_ms. Returns None when absent or unparseable.
+    """
+    if not header_value:
+        return None
+    trimmed = header_value.strip()
+    if not trimmed:
+        return None
+
+    try:
+        seconds = float(trimmed)
+        if seconds >= 0 and seconds == seconds and seconds != float("inf"):
+            return min(max_delay_ms, max(0, round(seconds * 1000)))
+    except ValueError:
+        pass
+
+    try:
+        dt = email.utils.parsedate_to_datetime(trimmed)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            now = time.time() if now_ts is None else now_ts
+            delta_ms = max(0, round((dt.timestamp() - now) * 1000))
+            return min(max_delay_ms, delta_ms)
+    except (TypeError, ValueError, OverflowError):
+        pass
+
+    return None
+
+
+def calculate_backoff_delay_ms(
+    attempt_index: int,
+    base_delay_ms: int,
+    max_delay_ms: int,
+) -> int:
+    """Full-jitter exponential backoff matching calculateNextRetryDelay in src/lib/retry.ts."""
+    exponential = base_delay_ms * (2 ** attempt_index)
+    capped = min(max_delay_ms, exponential)
+    return max(0, round(random.random() * capped))
 
 
 class FluxoraClient:
@@ -625,6 +714,7 @@ class FluxoraClient:
     :param api_key: Optional API key for header authentication.
     :param bearer_token: Optional JWT token for Bearer authentication.
     :param timeout: Request timeout in seconds (default 30.0).
+    :param retry: Optional RetryConfig or dict enabling opt-in retries (default: 1 attempt).
     """
 
     def __init__(
@@ -633,15 +723,41 @@ class FluxoraClient:
         api_key: Optional[str] = None,
         bearer_token: Optional[str] = None,
         timeout: float = 30.0,
+        retry: Optional[Union[RetryConfig, Dict[str, Any]]] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.bearer_token = bearer_token
         self.timeout = timeout
+        self.retry = self._normalize_retry(retry)
         self.headers: Dict[str, str] = {
             "User-Agent": "FluxoraPythonSDK/0.1.0",
             "Accept": "application/json",
         }
+
+    @staticmethod
+    def _normalize_retry(retry: Optional[Union[RetryConfig, Dict[str, Any]]]) -> RetryConfig:
+        if retry is None:
+            return RetryConfig()
+        if isinstance(retry, RetryConfig):
+            return RetryConfig(
+                max_attempts=max(1, int(retry.max_attempts)),
+                base_delay_ms=max(0, int(retry.base_delay_ms)),
+                max_delay_ms=max(0, int(retry.max_delay_ms)),
+                retry_on=tuple(retry.retry_on),
+            )
+        if isinstance(retry, dict):
+            max_attempts = retry.get("max_attempts", retry.get("maxAttempts", 1))
+            base_delay_ms = retry.get("base_delay_ms", retry.get("baseDelayMs", 250))
+            max_delay_ms = retry.get("max_delay_ms", retry.get("maxDelayMs", 10000))
+            retry_on = retry.get("retry_on", retry.get("retryOn", (429, 503)))
+            return RetryConfig(
+                max_attempts=max(1, int(max_attempts)),
+                base_delay_ms=max(0, int(base_delay_ms)),
+                max_delay_ms=max(0, int(max_delay_ms)),
+                retry_on=tuple(retry_on),
+            )
+        return RetryConfig()
 
     def set_bearer_token(self, token: str) -> None:
         """Set or update the active Bearer JWT auth token."""
@@ -658,6 +774,7 @@ class FluxoraClient:
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
+        allow_retry: bool = False,
     ) -> Dict[str, Any]:
         """
         Internal HTTP transport wrapper using Python standard urllib.
@@ -682,59 +799,150 @@ class FluxoraClient:
             body_bytes = json.dumps(json_data).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
 
-        req = urllib.request.Request(
-            url,
-            data=body_bytes,
-            headers=req_headers,
-            method=method.upper(),
+        upper_method = method.upper()
+        has_idempotency_key = any(
+            k.lower() == "idempotency-key" and isinstance(v, str) and len(v.strip()) > 0
+            for k, v in req_headers.items()
         )
+        is_safe_method = upper_method in ("GET", "HEAD")
+        is_idempotent_post = upper_method == "POST" and has_idempotency_key
+        is_opt_in_mutation = upper_method in ("PATCH", "DELETE") and allow_retry
+        can_retry_method = is_safe_method or is_idempotent_post or is_opt_in_mutation
 
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                resp_bytes = resp.read()
-                if not resp_bytes:
-                    return {}
-                return json.loads(resp_bytes.decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            err_bytes = err.read()
-            err_data = {}
-            if err_bytes:
-                try:
-                    err_data = json.loads(err_bytes.decode("utf-8"))
-                except Exception:
-                    err_data = {"message": err_bytes.decode("utf-8", errors="ignore")}
+        max_attempts = self.retry.max_attempts
+        base_delay_ms = self.retry.base_delay_ms
+        max_delay_ms = self.retry.max_delay_ms
+        retry_on = self.retry.retry_on
 
-            req_id = err.headers.get("x-request-id") or err_data.get("meta", {}).get("requestId")
-            err_code = err_data.get("error") if isinstance(err_data.get("error"), str) else "HTTP_ERROR"
-            err_msg = err_data.get("message") or err_data.get("error", {}).get("message") if isinstance(err_data.get("error"), dict) else str(err.reason)
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(
+                url,
+                data=body_bytes,
+                headers=req_headers,
+                method=upper_method,
+            )
 
-            # Handle 409 Idempotency Conflict per src/validation/idempotency.ts
-            if err.code == 409 or err_code == "idempotency_conflict":
-                stored_hash = err_data.get("stored_hash")
-                incoming_hash = err_data.get("incoming_hash")
-                raise IdempotencyConflictError(
-                    status_code=err.code,
-                    code="idempotency_conflict",
-                    message=err_msg or "Idempotency key collision with differing payload",
-                    stored_hash=stored_hash,
-                    incoming_hash=incoming_hash,
-                    details=err_data,
-                    request_id=req_id,
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    resp_bytes = resp.read()
+                    if not resp_bytes:
+                        return {}
+                    return json.loads(resp_bytes.decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                err_bytes = err.read()
+                err_data: Dict[str, Any] = {}
+                if err_bytes:
+                    try:
+                        parsed = json.loads(err_bytes.decode("utf-8"))
+                        err_data = parsed if isinstance(parsed, dict) else {"message": str(parsed)}
+                    except Exception:
+                        err_data = {"message": err_bytes.decode("utf-8", errors="ignore")}
+
+                err_obj = err_data.get("error") if isinstance(err_data.get("error"), dict) else None
+                req_id = (
+                    (err.headers.get("x-request-id") if err.headers else None)
+                    or (err_data.get("meta", {}).get("requestId") if isinstance(err_data.get("meta"), dict) else None)
+                    or (err_obj.get("requestId") if err_obj else None)
+                )
+                if err_obj is not None:
+                    err_code = str(err_obj.get("code") or err_data.get("code") or "HTTP_ERROR")
+                    err_msg = str(err_obj.get("message") or err_data.get("message") or err.reason)
+                    details = err_obj.get("details") if "details" in err_obj else err_data.get("details")
+                else:
+                    err_code = (
+                        err_data.get("error")
+                        if isinstance(err_data.get("error"), str)
+                        else str(err_data.get("code") or "HTTP_ERROR")
+                    )
+                    err_msg = str(err_data.get("message") or err.reason)
+                    details = err_data.get("details")
+
+                hint = ""
+                if isinstance(details, dict) and isinstance(details.get("hint"), str):
+                    hint = details["hint"]
+
+                is_idempotency_conflict = (
+                    err_code.upper() == "IDEMPOTENCY_CONFLICT"
+                    or (
+                        err.code == 409
+                        and (
+                            "stored_hash" in err_data
+                            or "incoming_hash" in err_data
+                            or (isinstance(details, dict) and ("stored_hash" in details or "incoming_hash" in details))
+                        )
+                    )
                 )
 
-            raise ApiError(
-                status_code=err.code,
-                code=err_code,
-                message=err_msg or f"HTTP {err.code}",
-                details=err_data.get("details"),
-                request_id=req_id,
-            )
-        except urllib.error.URLError as err:
-            raise ApiError(
-                status_code=0,
-                code="NETWORK_ERROR",
-                message=str(err.reason),
-            )
+                is_in_flight_conflict = (
+                    err.code == 409
+                    and not is_idempotency_conflict
+                    and is_idempotent_post
+                    and err_code.upper() == "CONFLICT"
+                    and (
+                        "in-flight" in hint.lower()
+                        or "already being processed" in err_msg.lower()
+                    )
+                )
+
+                if is_idempotency_conflict:
+                    stored_hash = err_data.get("stored_hash") or (
+                        details.get("stored_hash") if isinstance(details, dict) else None
+                    )
+                    incoming_hash = err_data.get("incoming_hash") or (
+                        details.get("incoming_hash") if isinstance(details, dict) else None
+                    )
+                    raise IdempotencyConflictError(
+                        status_code=err.code,
+                        code="idempotency_conflict",
+                        message=err_msg or "Idempotency key collision with differing payload",
+                        stored_hash=stored_hash,
+                        incoming_hash=incoming_hash,
+                        details=err_data,
+                        request_id=req_id,
+                    )
+
+                is_retryable_status = (err.code in retry_on) or is_in_flight_conflict
+                if can_retry_method and is_retryable_status and attempt < max_attempts:
+                    retry_after_header = err.headers.get("Retry-After") if err.headers else None
+                    retry_after_ms = parse_retry_after_ms(retry_after_header, max_delay_ms)
+                    delay_ms = (
+                        retry_after_ms
+                        if retry_after_ms is not None
+                        else calculate_backoff_delay_ms(attempt - 1, base_delay_ms, max_delay_ms)
+                    )
+                    time.sleep(delay_ms / 1000.0)
+                    continue
+
+                if err.code == 409 and not is_in_flight_conflict:
+                    raise IdempotencyConflictError(
+                        status_code=err.code,
+                        code="idempotency_conflict",
+                        message=err_msg or "Idempotency key collision with differing payload",
+                        stored_hash=err_data.get("stored_hash"),
+                        incoming_hash=err_data.get("incoming_hash"),
+                        details=err_data,
+                        request_id=req_id,
+                    )
+
+                raise ApiError(
+                    status_code=err.code,
+                    code=err_code,
+                    message=err_msg or f"HTTP {err.code}",
+                    details=details,
+                    request_id=req_id,
+                )
+            except urllib.error.URLError as err:
+                if is_safe_method and attempt < max_attempts:
+                    delay_ms = calculate_backoff_delay_ms(attempt - 1, base_delay_ms, max_delay_ms)
+                    time.sleep(delay_ms / 1000.0)
+                    continue
+                raise ApiError(
+                    status_code=0,
+                    code="NETWORK_ERROR",
+                    message=str(err.reason),
+                )
+
+        raise ApiError(status_code=0, code="RETRY_EXHAUSTED", message="Request failed after maximum retry attempts")
 
     # --- System Endpoints ---
 
@@ -839,9 +1047,9 @@ class FluxoraClient:
             params["since"] = since
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
-    def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
+    def cancel_stream(self, stream_id: str, retry: bool = False) -> Dict[str, Any]:
         """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
-        return self._request("DELETE", f"/api/streams/{stream_id}/poll")
+        return self._request("DELETE", f"/api/streams/{stream_id}/poll", allow_retry=retry)
 
     # --- Webhook Endpoints ---
 

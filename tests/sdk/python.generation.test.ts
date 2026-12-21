@@ -748,3 +748,24 @@ describe('Version consistency', () => {
     expect(tomlVer).toBe(initVer);
   });
 });
+
+// =============================================================================
+// 14. Opt-in Retry Support
+// =============================================================================
+
+describe('Opt-in retry generation', () => {
+  it('exports RetryConfig from __init__.py and client.py', () => {
+    expect(read('fluxora/__init__.py')).toContain('RetryConfig');
+    const client = read('fluxora/client.py');
+    expect(client).toContain('class RetryConfig:');
+    expect(client).toContain('max_attempts: int = 1');
+    expect(client).toContain('def parse_retry_after_ms(');
+    expect(client).toContain('def calculate_backoff_delay_ms(');
+  });
+
+  it('documents opt-in retries in README.md', () => {
+    const readme = read('README.md');
+    expect(readme).toContain('## Retries');
+    expect(readme).toContain('RetryConfig');
+  });
+});

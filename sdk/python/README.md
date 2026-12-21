@@ -74,5 +74,28 @@ except IdempotencyConflictError as err:
     print(f"Conflict detected! Stored hash: {err.stored_hash}, Incoming hash: {err.incoming_hash}")
 ```
 
+## Retries
+
+Retries are **opt-in** and default to a single attempt (`max_attempts=1`) for backward compatibility:
+
+```python
+from fluxora import FluxoraClient, RetryConfig
+
+client = FluxoraClient(
+    base_url="http://localhost:3000",
+    retry=RetryConfig(
+        max_attempts=3,
+        base_delay_ms=250,
+        max_delay_ms=10000,
+        retry_on=(429, 503),
+    ),
+)
+```
+
+- **Safe & idempotent only**: `GET`/`HEAD` and `POST` requests carrying an `Idempotency-Key` (such as `create_stream`) are eligible for retry. `PATCH` and `DELETE` are never retried unless opted in per call (`retry=True`).
+- **`Retry-After`**: Delta-seconds and HTTP-date headers are honoured and capped by `max_delay_ms`; otherwise full-jitter exponential backoff is used.
+- **In-flight 409**: `409 CONFLICT` with the server's in-flight hint is retried for idempotent `POST`s; `409 IDEMPOTENCY_CONFLICT` is never retried.
+- **Network errors**: Transient `URLError` failures are retried for `GET`/`HEAD` requests.
+
 ## License
 MIT
