@@ -97,7 +97,7 @@ export interface ContractEventStore {
    *
    * Both implementations enforce this guarantee through different mechanisms:
    * - `InMemoryContractEventStore` -- Map.has() check before staging
-   * - `PostgresContractEventStore` -- `ON CONFLICT (event_id) DO NOTHING_ on
+   * - `PostgresContractEventStore` -- `ON CONFLICT (event_id) DO NOTHING` on
    *   `contract_event_dedup`, which is a non-partitioned sentinel table that
    *   provides a global uniqueness constraint even though `contract_events` is
    *   range-partitioned by `happened_at`
@@ -302,34 +302,106 @@ export class PostgresContractEventStore implements ContractEventStore {
    * @returns List of successfully inserted and duplicate event IDs.
    */
   async insertMany(events: ContractEventRecord[]): Promise<InsertContractEventsResult> {
-    const insertedEventIds: string[] = [];
-    const duplicateEventIds: string[] = [];
-    for (const event of events) {
-      const result = await this.client.query(
-        `INSERT INTO ${this.tableName} (event_id, ledger, ledger_hash, contract_id, topic, tx_hash, tx_index, operation_index, event_index, payload, happened_at, ingested_at)
-         VALUES ($1, $2, $3, $4, $5, $4, $6, $7, $8, $9, $10, COALESCE($11, now()))
-         ON CONFLICT (event_id) DO NOTHING
-         RETURNING event_id`,
-        [
-          event.eventId,
-          event.ledger,
-          event.ledgerHash,
-          event.contractId,
-          event.topic,
-          event.txIndex,
-          event.operationIndex,
-          event.eventIndex,
-          JSON.stringify(event.payload),
-          event.happenedAt,
-          event.ingestedAt ?? null,
-        ],
-      );
-      if (result.rows.length > 0) {
-        insertedEventIds.push(event.eventId);
-      } else {
-        duplicateEventIds.push(event.eventId);
-      }
+    if (events.length === 0) {
+      return { insertedEventIds: [], duplicateEventIds: [] };
     }
+
+    // ── Pre-write partition coverage guard (issue #1456) ───────────────────
+    // `contract_events` is range-partitioned by `happened_at`, so an INSERT
+    // whose timestamp has no covering partition fails with an opaque
+    // "no partition of relation \"contract_events\" found for row" — a write
+    // error raised far from its cause. Probe the partitions this batch needs
+    // *before* issuing the write: if one is missing (the maintenance job did
+    // not run for long enough), an operator alert is raised and the partition
+    // is created here, so the write that follows cannot fail for a reason the
+    // guard already knew about.
+    //
+    // This is a single catalog query, and `ensurePartitionCoverage` is
+    // strictly fail-open — an inconclusive probe (unmanaged table, unexpected
+    // response shape, probe error) leaves this method's behaviour unchanged.
+    await ensurePartitionCoverage(
+      this.client,
+      this.tableName,
+      events.map((event) => event.happenedAt),
+    );
+
+    const values: unknown[] = [];
+    let placeholderOffset = 1;
+    const placeholders = events.map((event) => {
+      values.push(
+        event.eventId,
+        event.ledger,
+        event.contractId,
+        event.topic,
+        event.txHash,
+        event.txIndex,
+        event.operationIndex,
+        event.eventIndex,
+        JSON.stringify(event.payload),
+        event.happenedAt,
+        event.ledgerHash,
+        event.ingestedAt ?? null,
+      );
+
+      const basePlaceholders = [
+        `$${placeholderOffset}`,           // event_id
+        `$${placeholderOffset + 1}`,       // ledger
+        `$${placeholderOffset + 2}`,       // contract_id
+        `$${placeholderOffset + 3}`,       // topic
+        `$${placeholderOffset + 4}`,       // tx_hash  (was $4 = contract_id — bug fix)
+        `$${placeholderOffset + 5}`,       // tx_index
+        `$${placeholderOffset + 6}`,       // operation_index
+        `$${placeholderOffset + 7}`,       // event_index
+        `$${placeholderOffset + 8}::jsonb`,// payload
+        `$${placeholderOffset + 9}::timestamptz`, // happened_at
+        `$${placeholderOffset + 10}`,      // ledger_hash
+        `$${placeholderOffset + 11}::timestamptz`, // ingested_at
+      ];
+
+      placeholderOffset += 12;
+
+      return `(${basePlaceholders.join(', ')})`;
+    });
+
+    // ── Claim event IDs globally via contract_event_dedup ──────────────────
+    // contract_events is range-partitioned by happened_at, so its primary key
+    // (happened_at, event_id) cannot provide a globally unique event_id constraint.
+    // The non-partitioned contract_event_dedup table provides that global gate.
+    // The claim and canonical row insert are one atomic statement, so concurrent
+    // workers have exactly one winner and a rolled-back transaction releases the claim.
+    const sql = `
+      WITH input (
+        event_id, ledger, contract_id, topic, tx_hash,
+        tx_index, operation_index, event_index, payload,
+        happened_at, ledger_hash, ingested_at
+      ) AS (
+        VALUES ${placeholders.join(', ')}
+      ), claimed AS (
+        INSERT INTO contract_event_dedup (event_id, happened_at)
+        SELECT event_id, happened_at FROM input
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING event_id
+      )
+      INSERT INTO ${this.tableName} (
+        event_id, ledger, contract_id, topic, tx_hash,
+        tx_index, operation_index, event_index, payload, happened_at, ledger_hash, ingested_at
+      )
+      SELECT i.event_id, i.ledger, i.contract_id, i.topic, i.tx_hash,
+             i.tx_index, i.operation_index, i.event_index, i.payload,
+             i.happened_at, i.ledger_hash, COALESCE(i.ingested_at, now())
+      FROM input i
+      INNER JOIN claimed c ON c.event_id = i.event_id
+      ON CONFLICT (happened_at, event_id) DO NOTHING
+      RETURNING event_id
+    `;
+
+    const result = await this.client.query<{ event_id: string }>(sql, values);
+    const insertedEventIds = result.rows.map((r) => r.event_id);
+    const inserted = new Set(insertedEventIds);
+    const duplicateEventIds = events
+      .map((e) => e.eventId)
+      .filter((id) => !inserted.has(id));
+
     return { insertedEventIds, duplicateEventIds };
   }
 
