@@ -13,7 +13,7 @@
     "test:coverage:ci": "pnpm test:coverage && node scripts/check-webhooks-coverage.mjs",
     "test:watch": "vitest",
     "dev": "ts-node src/index.ts",
-    "start": "node dist/src/index.js",
+    "start": "node -r ./dist/src/instrumentation.js dist/src/index.js",
     "migrate": "tsx src/db/migrate.ts",
     "check:migrations": "node scripts/check-migration-names.mjs",
     "check:migration-atomicity": "node scripts/check-migration-atomicity.mjs",
