@@ -14,7 +14,9 @@ import {
 } from '../../middleware/errorHandler.js';
 import { requireIdempotencyKey, parseIdempotencyKeyHeader } from '../../middleware/requestProtection.js';
 import { authenticate, requireAuth, authenticateApiKey, requireScope } from '../../middleware/auth.js';
-import { recordAuditEvent } from '../../lib/auditLog.js';
+import { recordAuditEventToDb } from '../../lib/auditLog.js';
+import { raiseAlert } from '../../lib/alerts.js';
+import { logger } from '../../lib/logger.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { createStreamFromApi } from '../../db/repositories/streamApiQueries.js';
 import { issueWriteFencePin, WRITE_FENCE_HEADER } from '../../db/writeFencePin.js';
@@ -33,6 +35,68 @@ import {
   withDbErrors,
   withStatusConflicts,
 } from './guards.js';
+/**
+ * Return a stable, non-secret identity for the principal that performed a
+ * stream mutation. API-key identifiers are safe to retain; raw credentials
+ * are never included in audit metadata.
+ */
+export function auditActor(req: Request): {
+  actor: string;
+  actorType: 'jwt' | 'api_key';
+  role?: string;
+} {
+  if (req.keyId !== undefined) {
+    return {
+      actor: `key:${req.keyId}`,
+      actorType: 'api_key',
+      ...(req.user?.role ? { role: req.user.role } : {}),
+    };
+  }
+
+  return {
+    actor: req.user?.address ?? req.callerAddress ?? 'unknown',
+    actorType: 'jwt',
+    ...(req.user?.role ? { role: req.user.role } : {}),
+  };
+}
+
+/**
+ * Persist the audit row after the stream mutation has committed. Audit
+ * failures are surfaced to operators but must not turn a successful stream
+ * mutation into a failed HTTP request.
+ */
+export async function persistStreamAudit(
+  req: Request,
+  action: 'STREAM_CREATED' | 'STREAM_CANCELLED' | 'STREAM_STATUS_UPDATED',
+  resourceId: string,
+  meta?: Record<string, unknown>,
+): Promise<void> {
+  const principal = auditActor(req);
+  const correlationId = req.correlationId ?? '';
+  try {
+    await recordAuditEventToDb(action, 'stream', resourceId, correlationId, {
+      ...principal,
+      ...meta,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error('Failed to persist stream lifecycle audit event', correlationId, {
+      action,
+      resourceId,
+      actor: principal.actor,
+      actorType: principal.actorType,
+      error: message,
+    });
+    raiseAlert({
+      name: 'stream_audit_persistence_failed',
+      severity: 'critical',
+      message: 'A stream lifecycle audit event could not be persisted',
+      correlationId,
+      context: { action, resourceId, actor: principal.actor, actorType: principal.actorType },
+    });
+  }
+}
+
 import {
   getIdempotencyStore,
   getIdempotencyTtlSeconds,
@@ -128,7 +192,7 @@ async function createStreamHandler(req: Request, res: Response): Promise<void> {
 
   SerializationLogger.amountSerialized(2, requestId);
   info('Stream created', { id: stream.id, requestId, correlationId, action: 'created' });
-  recordAuditEvent('STREAM_CREATED', 'stream', stream.id, correlationId ?? '', {
+  await persistStreamAudit(req, 'STREAM_CREATED', stream.id, {
     depositAmount: input.depositAmount,
     ratePerSecond: input.ratePerSecond,
     sender: input.sender,
@@ -183,7 +247,7 @@ async function cancelStreamHandler(req: Request, res: Response): Promise<void> {
   );
 
   info('Stream cancelled', { id, requestId });
-  recordAuditEvent('STREAM_CANCELLED', 'stream', id, req.correlationId ?? '');
+  await persistStreamAudit(req, 'STREAM_CANCELLED', id);
 
   res.json(successResponse({ message: 'Stream cancelled', id }, requestId));
 }
@@ -217,7 +281,7 @@ async function updateStreamStatusHandler(req: Request, res: Response): Promise<v
   );
 
   info('Stream status updated', { id, from: record.status, to: requestedStatus, requestId });
-  recordAuditEvent('STREAM_STATUS_UPDATED', 'stream', id, req.correlationId ?? '');
+  await persistStreamAudit(req, 'STREAM_STATUS_UPDATED', id, { from: record.status, to: requestedStatus });
 
   res.json(successResponse(toApiStream(updated), requestId));
 }
