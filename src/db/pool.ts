@@ -293,6 +293,14 @@ export function setPool(pool: pg.Pool | null): void {
 }
 
 /**
+ * Returns true when `pool` is the active shared singleton managed by `getPool()`.
+ * Does not create the singleton if it has not been initialized yet.
+ */
+export function isSharedPool(pool: pg.Pool): boolean {
+  return _pool !== null && pool === _pool;
+}
+
+/**
  * Returns true when the singleton pool was created in transaction-pooling mode.
  * Callers that need to know whether session-scoped SETs are reliable can check
  * this flag and adapt accordingly.
