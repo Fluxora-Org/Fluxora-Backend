@@ -467,6 +467,28 @@ describe('fluxora/pagination.py', () => {
   it('tracks page count internally', () => {
     expect(content).toContain('_page_count');
   });
+
+  it('reads streams from data page', () => {
+    expect(content).toContain('page.get("streams"');
+    expect(content).toContain('res.get("data"');
+  });
+
+  it('reads has_more from data page', () => {
+    expect(content).toContain('page.get("has_more"');
+  });
+
+  it('reads next_cursor from data page', () => {
+    expect(content).toContain('page.get("next_cursor"');
+  });
+
+  it('supports max_pages safety guard', () => {
+    expect(content).toContain('max_pages');
+    expect(content).toContain('_max_pages');
+  });
+
+  it('exposes total', () => {
+    expect(content).toContain('self.total');
+  });
 });
 
 // =============================================================================

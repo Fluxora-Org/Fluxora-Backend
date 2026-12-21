@@ -189,6 +189,7 @@ class FluxoraClient:
         sender: Optional[str] = None,
         recipient: Optional[str] = None,
         include_total: bool = False,
+        max_pages: int = 10000,
     ) -> StreamPaginator[Dict[str, Any]]:
         """
         GET /api/streams - List streams using cursor pagination per paginationSchema.ts.
@@ -199,6 +200,7 @@ class FluxoraClient:
         :param sender: Filter by sender Stellar address.
         :param recipient: Filter by recipient Stellar address.
         :param include_total: Whether to compute total match count.
+        :param max_pages: Safety cap on the number of pages fetched (default 10000).
         :return: StreamPaginator instance.
         """
         def fetch_page(**kw) -> Dict[str, Any]:
@@ -220,6 +222,7 @@ class FluxoraClient:
             sender=sender,
             recipient=recipient,
             include_total=include_total,
+            max_pages=max_pages,
         )
 
     def get_stream(self, stream_id: str) -> Dict[str, Any]:
