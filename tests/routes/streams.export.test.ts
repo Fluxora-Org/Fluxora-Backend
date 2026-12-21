@@ -154,6 +154,9 @@ describe('GET /api/streams/export', () => {
       res.write = ((chunk: any, ...args: any[]) => {
         writeCount++;
         if (writeCount === 1) {
+          // The chunk is accepted into the response buffer, but the socket
+          // reports backpressure until the simulated drain event.
+          originalWrite(chunk, ...args);
           setImmediate(() => {
             drainObserved = true;
             res.emit('drain');
