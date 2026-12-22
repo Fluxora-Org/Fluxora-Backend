@@ -22,7 +22,10 @@ import {
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
   MIN_PAGE_LIMIT,
+  MAX_CURSOR_LENGTH,
 } from '../validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../validation/stellarAddress.js';
+import { PrivacyConsentSchema, RevokeRequestSchema } from '../validation/schemas.js';
 
 extendZodWithOpenApi(z);
 
@@ -98,7 +101,7 @@ const StellarAddress = registry.register(
   z
     .string()
     .openapi({
-      example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+      example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       description: 'Stellar public key (G…)',
     })
 );
@@ -636,6 +639,7 @@ registry.registerPath({
       }),
       cursor: z
         .string()
+        .max(MAX_CURSOR_LENGTH)
         .optional()
         .openapi({
           description:
@@ -645,13 +649,13 @@ registry.registerPath({
           example: 'eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWJjMTIzIn0',
         }),
       status: z.string().optional().openapi({ example: 'active' }),
-      sender: z.string().optional().openapi({
+      sender: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by sender Stellar address.',
-        example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
-      recipient: z.string().optional().openapi({
+      recipient: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by recipient Stellar address.',
-        example: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
       include_total: z.enum(['true', 'false']).optional().openapi({
         description: 'When "true", include total count of matching rows in the response.',
@@ -1780,6 +1784,55 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: '/api/auth/revoke',
+  summary: 'Revoke a JWT',
+  description:
+    'Admin-only endpoint that adds a JWT ID to the Redis-backed revocation list before its natural expiry.',
+  tags: ['auth'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: RevokeRequestSchema.openapi({
+            description: 'JWT revocation request',
+          }),
+          example: {
+            jti: '2a4f6c8e-1234-5678-90ab-cdef12345678',
+            exp: 1798761600,
+            ttl: 3600,
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        jti: z.string(),
+        revoked: z.boolean(),
+        ttl: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          jti: '2a4f6c8e-1234-5678-90ab-cdef12345678',
+          revoked: true,
+          ttl: 3600,
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Token revoked successfully'
+    ),
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+  },
+});
+
 // ── Audit ─────────────────────────────────────────────────────────────────────
 
 registry.registerPath({
@@ -1817,6 +1870,64 @@ registry.registerPath({
     '401': errorResponses['401'],
     '403': errorResponses['403'],
     '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/audit/export',
+  summary: 'Export the durable audit log',
+  description:
+    'Streams the durable audit_logs table as CSV or NDJSON. Exporting is itself recorded as an AUDIT_EXPORTED audit event.',
+  tags: ['audit'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    query: z.object({
+      format: z.enum(['csv', 'ndjson']).optional().openapi({ example: 'csv' }),
+      actor: z.string().optional().openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+      actionType: z.string().optional().openapi({ example: 'STREAM_CREATED' }),
+      resourceType: z.string().optional().openapi({ example: 'stream' }),
+      resourceId: z.string().optional().openapi({ example: 'stream-abc123' }),
+      dateFrom: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/)
+        .optional()
+        .openapi({ example: '2026-01-01T00:00:00.000Z' }),
+      dateTo: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/)
+        .optional()
+        .openapi({ example: '2026-01-31T23:59:59.999Z' }),
+    }),
+  },
+  responses: {
+    '200': {
+      description: 'Audit export stream',
+      headers: {
+        'Content-Disposition': {
+          description: 'Server-generated attachment filename',
+          schema: { type: 'string', example: 'attachment; filename="audit-export-2026-01-01T00-00-00-000Z.csv"' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
+      content: {
+        'text/csv': {
+          schema: z.string(),
+          example:
+            'id,seq,timestamp,action,resource_type,resource_id,correlation_id,meta\n' +
+            '"audit-001","1","2026-01-01T00:00:00.000Z","STREAM_CREATED","stream","stream-abc123","req_abc123","{}"\n',
+        },
+        'application/x-ndjson': {
+          schema: z.string(),
+          example:
+            '{"id":"audit-001","seq":1,"timestamp":"2026-01-01T00:00:00.000Z","action":"STREAM_CREATED","resourceType":"stream","resourceId":"stream-abc123","correlationId":"req_abc123","meta":{}}\n',
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '500': errorResponses['500'],
   },
 });
 
@@ -1949,6 +2060,198 @@ registry.registerPath({
       },
     },
     '406': errorResponses['406'],
+  },
+});
+
+const PrivacyConsentResponseSchema = z.object({
+  analytics_optout: z.boolean(),
+  marketing_optout: z.boolean(),
+  biometric_processing_consent: z.boolean(),
+  created_at: z.string().datetime(),
+  updated_at: z.string().datetime(),
+});
+
+registry.registerPath({
+  method: 'put',
+  path: '/api/privacy/consent',
+  summary: 'Update privacy consent preferences',
+  tags: ['privacy'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: PrivacyConsentSchema.openapi({
+            description: 'Stellar address and CCPA/BIPA consent preferences',
+          }),
+          example: {
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': successResponse(
+      z.object({ consent: PrivacyConsentResponseSchema }),
+      {
+        success: true,
+        data: {
+          consent: {
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Consent preferences stored'
+    ),
+    '400': errorResponses['400'],
+    '405': {
+      description: 'Method not allowed',
+      headers: {
+        Allow: {
+          description: 'Allowed HTTP method',
+          schema: { type: 'string', example: 'PUT' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          example: {
+            success: false,
+            error: {
+              code: 'METHOD_NOT_ALLOWED',
+              message: 'POST is not allowed on this resource',
+              requestId: 'req_abc123',
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/privacy/consent/{address}',
+  summary: 'Get privacy consent preferences',
+  tags: ['privacy'],
+  request: {
+    params: z.object({
+      address: z
+        .string()
+        .openapi({
+          description: 'Stellar account address',
+          example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({ consent: PrivacyConsentResponseSchema }),
+      {
+        success: true,
+        data: {
+          consent: {
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Consent preferences'
+    ),
+    '400': errorResponses['400'],
+    '404': errorResponses['404'],
+    '405': {
+      description: 'Method not allowed',
+      headers: {
+        Allow: {
+          description: 'Allowed HTTP methods',
+          schema: { type: 'string', example: 'GET, HEAD' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          example: {
+            success: false,
+            error: {
+              code: 'METHOD_NOT_ALLOWED',
+              message: 'POST is not allowed on this resource',
+              requestId: 'req_abc123',
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: '/api/privacy/erasure/{recipientAddress}',
+  summary: 'Erase a recipient address from PII columns',
+  description:
+    'Admin-authorised right-to-erasure operation. Streams protected by legal hold are skipped and reported.',
+  tags: ['privacy'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({
+      recipientAddress: z
+        .string()
+        .openapi({
+          description: 'Stellar account address to erase',
+          example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        erased: z.boolean(),
+        rowsErased: z.number().int().nonnegative(),
+        rowsSkippedLegalHold: z.number().int().nonnegative(),
+        message: z.string(),
+      }),
+      {
+        success: true,
+        data: {
+          erased: true,
+          rowsErased: 2,
+          rowsSkippedLegalHold: 1,
+          message: '2 row(s) erased. 1 row(s) skipped due to legal hold.',
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Erasure completed'
+    ),
+    '400': errorResponseWithExample(
+      'Invalid recipient address',
+      'INVALID_ADDRESS',
+      'recipientAddress must be a valid Stellar account address.'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '500': errorResponseWithExample(
+      'Erasure failed',
+      'ERASURE_FAILED',
+      'An internal error occurred while processing the erasure request.'
+    ),
   },
 });
 
@@ -2596,7 +2899,7 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
-  path: '/admin/dlq/{id}/retry',
+  path: '/admin/dlq/{id}/replay',
   summary: 'Retry DLQ entry',
   description:
     'Replays a dead-lettered entry. The response echoes the entry’s `failureHistory` as stored ' +

@@ -4,10 +4,12 @@
  * Structural checks that fail CI whenever the generated spec drifts from the
  * known-good contract:
  *
- *  1. Every route registered in src/app.ts has a corresponding entry in the
- *     generated spec (no undocumented routes).
- *  2. Every path in the spec matches an actual Express route prefix (no ghost
- *     paths that were removed from the router).
+ *  1. Every route registered in src/app.ts has a corresponding (method, path)
+ *     operation in the unfiltered buildOpenApiSpec() result, except for the
+ *     explicitly commented KNOWN_UNDOCUMENTED allowlist.
+ *  2. Every spec operation matches an actual Express route by method and
+ *     normalised path (no ghost operations removed from the router), and no
+ *     allowlist entry has become stale.
  *  3. Every documented operation has at least one response with a non-empty
  *     description.
  *  4. Operations that accept a request body document the body as required or
@@ -22,20 +24,20 @@
  * 10. No duplicate operationIds across the entire spec.
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
-import request from 'supertest';
+import { describe, it, expect } from 'vitest';
 import { app } from '../../src/app.js';
+import { MAX_CURSOR_LENGTH } from '../../src/validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../../src/validation/stellarAddress.js';
+import { buildOpenApiSpec } from '../../src/openapi/spec.js';
+import { getRouteTable } from './routeTable.js';
 import { streamsRouter } from '../../src/routes/streams.js';
 
 // ── Spec fixture ──────────────────────────────────────────────────────────────
 
-let spec: Record<string, unknown>;
-
-beforeAll(async () => {
-  const res = await request(app).get('/openapi.json');
-  expect(res.status).toBe(200);
-  spec = res.body as Record<string, unknown>;
-});
+// Use the unfiltered spec builder rather than GET /openapi.json: the served
+// route removes admin/internal paths (src/routes/docs.ts), which would hide
+// drift in those operations from the checks below.
+const spec: Record<string, unknown> = buildOpenApiSpec();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -109,69 +111,233 @@ function collectRefs(node: unknown, refs: Set<string> = new Set()): Set<string> 
   return refs;
 }
 
-// ── 1. Required routes from src/app.ts are documented in the spec ────────────
+// ── 1–2. Route table vs unfiltered spec (method + normalised path) ───────────
 
-describe('Route coverage — app routes appear in the spec', () => {
-  /**
-   * These are the path prefixes registered in src/app.ts.
-   * Each entry is [express mount path, spec path prefix].
-   * A spec path "covers" a mount if it starts with that prefix.
-   */
-  const REQUIRED_SPEC_PREFIXES = [
-    '/',
-    '/health',
-    '/api/streams',
-    '/api/auth',
-    '/api/admin',
-    '/internal/indexer',
-    '/internal/webhooks',
-    '/api/audit',
-    '/api/privacy',
-    '/admin/dlq',
-    '/api/rate-limits',
-    '/metrics',
-  ];
+const HTTP_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace'];
 
-  it.each(REQUIRED_SPEC_PREFIXES)(
-    'spec has at least one path entry covering mount prefix "%s"',
-    (prefix) => {
-      const specPaths = Object.keys(getPaths());
-      const covered = specPaths.some((p) => p === prefix || p.startsWith(prefix + '/') || p.startsWith(prefix + '{'));
-      expect(
-        covered,
-        `No spec path starts with "${prefix}". Spec paths: ${specPaths.join(', ')}`
-      ).toBe(true);
+/**
+ * Routes that currently exist on the Express app but are not yet documented in
+ * `buildOpenApiSpec()`. This allowlist must only contain pre-existing gaps;
+ * every entry includes the tracking issue that will document it.
+ *
+ * The drift test fails when:
+ *  - a route is not in the spec and not in this list (new undocumented route),
+ *  - an entry here is now documented (or no longer registered) (stale entry),
+ *  - an operation in the spec has no matching Express route (ghost operation).
+ */
+const KNOWN_UNDOCUMENTED: ReadonlyArray<{ route: string; reason: string }> = [
+  // #2084 — stream export, SSE, long-poll and JSON-LD operations.
+  {
+    route: 'GET /api/streams/export',
+    reason: 'NDJSON stream export operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/events',
+    reason: 'SSE stream events operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/poll',
+    reason: 'Long-poll stream events operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/export.jsonld',
+    reason: 'JSON-LD stream export operation not yet registered in spec.ts (#2084)',
+  },
+
+  // #2085 — privacy consent/erasure, token revoke and audit export operations.
+  {
+    route: 'PUT /api/privacy/consent',
+    reason: 'Privacy consent write operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'GET /api/privacy/consent/{address}',
+    reason: 'Privacy consent read operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'DELETE /api/privacy/erasure/{recipientAddress}',
+    reason: 'Privacy erasure operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'POST /api/auth/revoke',
+    reason: 'Token revoke operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'GET /api/audit/export',
+    reason: 'Audit CSV/NDJSON export operation not yet registered in spec.ts (#2085)',
+  },
+
+  // #1402 — remaining route coverage gaps in the hand-maintained spec.
+  {
+    route: 'GET /health/deployment',
+    reason: 'Deployment slot probe not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/graphql',
+    reason: 'Experimental GraphQL gateway GET not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/graphql',
+    reason: 'Experimental GraphQL gateway POST not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /openapi.json',
+    reason: 'OpenAPI document endpoint not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /ns/v1',
+    reason: 'JSON-LD context document endpoint not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'DELETE /admin/dlq',
+    reason: 'DLQ bulk delete operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /admin/dlq/consumers/{topic}/resume',
+    reason: 'DLQ consumer resume operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/rate-limits/overrides',
+    reason: 'Tenant rate-limit overrides list not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/rate-limits/overrides',
+    reason: 'Tenant rate-limit overrides create not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/rate-limits/overrides/{id}',
+    reason: 'Tenant rate-limit override read not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'DELETE /api/admin/rate-limits/overrides/{id}',
+    reason: 'Tenant rate-limit override delete not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/restore',
+    reason: 'Admin restore status/list operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/restore',
+    reason: 'Admin restore start operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/restore/{jobId}',
+    reason: 'Admin restore job status not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/diagnostics',
+    reason: 'Admin diagnostics operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/indexer/stall/clear',
+    reason: 'Admin indexer stall clear operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/streams/bulk-actions',
+    reason: 'Admin bulk stream actions operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/deliveries/{deliveryId}',
+    reason: 'Single webhook delivery operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/metrics',
+    reason: 'Webhook metrics operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/outbox',
+    reason: 'Webhook outbox listing not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset',
+    reason: 'Webhook circuit-breaker reset not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/cleanup',
+    reason: 'Webhook cleanup operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/dlq/{dlqId}/retry',
+    reason: 'Webhook DLQ retry operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/process-outbox',
+    reason: 'Webhook outbox processing operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/retry',
+    reason: 'Webhook retry operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/verify',
+    reason: 'Webhook signature verification operation not yet registered in spec.ts (tracked by #1402)',
+  },
+];
+
+function routeKey(route: { method: string; path: string }): string {
+  return `${route.method.toUpperCase()} ${route.path}`;
+}
+
+function specOperationKeys(apiSpec: Record<string, unknown>): Set<string> {
+  const paths = (apiSpec.paths ?? {}) as Record<string, Record<string, unknown>>;
+  const keys = new Set<string>();
+  for (const [path, pathItem] of Object.entries(paths)) {
+    if (!pathItem || typeof pathItem !== 'object') continue;
+    for (const method of HTTP_METHODS) {
+      const op = pathItem[method];
+      if (op && typeof op === 'object') {
+        keys.add(`${method.toUpperCase()} ${path}`);
+      }
     }
-  );
-});
+  }
+  return keys;
+}
 
-// ── 2. Spec paths correspond to real registered route trees ──────────────────
+describe('Route table matches the unfiltered OpenAPI spec (method + path)', () => {
+  const specOps = specOperationKeys(spec);
+  const routes = getRouteTable(app);
+  const routeOps = new Set(routes.map(routeKey));
+  const allowlisted = new Set(KNOWN_UNDOCUMENTED.map((entry) => entry.route));
 
-describe('Spec paths match registered Express route prefixes (no ghost paths)', () => {
-  /**
-   * All path prefixes that are legitimately registered in the app.
-   * A spec path is valid when its first segment matches one of these.
-   */
-  const VALID_PREFIXES = [
-    '/',
-    '/health',
-    '/api',
-    '/internal',
-    '/admin',
-    '/metrics',
-    '/openapi.json',
-    '/docs',
-  ];
-
-  it('every spec path starts with a known route prefix', () => {
-    const ghost: string[] = [];
-    for (const path of Object.keys(getPaths())) {
-      const matched = VALID_PREFIXES.some(
-        (prefix) => path === prefix || path.startsWith(prefix + '/') || path.startsWith(prefix + '{')
-      );
-      if (!matched) ghost.push(path);
+  it('walks the real Express app and returns normalised operations', () => {
+    expect(routes.length).toBeGreaterThan(0);
+    for (const route of routes) {
+      expect(route.method).toMatch(/^[A-Z]+$/);
+      expect(route.path.startsWith('/')).toBe(true);
+      expect(route.path).not.toContain(':');
     }
-    expect(ghost, `Spec paths not matching any known prefix: ${ghost.join(', ')}`).toHaveLength(0);
+  });
+
+  it('every undocumented route is listed in KNOWN_UNDOCUMENTED', () => {
+    const undocumented = [...routeOps]
+      .filter((op) => !specOps.has(op) && !allowlisted.has(op))
+      .sort();
+    expect(
+      undocumented,
+      `New route(s) missing from src/openapi/spec.ts and KNOWN_UNDOCUMENTED: ${undocumented.join(', ')}`
+    ).toEqual([]);
+  });
+
+  it('every KNOWN_UNDOCUMENTED entry still describes a pre-existing gap (no stale entries)', () => {
+    const stale: string[] = [];
+    for (const entry of KNOWN_UNDOCUMENTED) {
+      if (!routeOps.has(entry.route)) {
+        stale.push(`${entry.route} — route no longer registered (${entry.reason})`);
+      } else if (specOps.has(entry.route)) {
+        stale.push(`${entry.route} — now documented in spec.ts (${entry.reason})`);
+      }
+    }
+    expect(
+      stale,
+      `Stale KNOWN_UNDOCUMENTED entries must be removed: ${stale.join('; ')}`
+    ).toEqual([]);
+  });
+
+  it('every spec operation has a matching Express route (no ghost operations)', () => {
+    const ghosts = [...specOps].filter((op) => !routeOps.has(op)).sort();
+    expect(
+      ghosts,
+      `Spec operation(s) with no registered Express route: ${ghosts.join(', ')}`
+    ).toEqual([]);
   });
 });
 
@@ -526,6 +692,20 @@ describe('Route parameters are documented', () => {
     const names = params.map((p) => p['name']);
     expect(names).toContain('limit');
     expect(names).toContain('cursor');
+  });
+
+  it('GET /api/streams documents cursor and Stellar filter constraints', () => {
+    const pathItem = getPaths()['/api/streams'] as Record<string, unknown>;
+    const op = pathItem?.['get'] as Record<string, unknown>;
+    const params = (op?.['parameters'] ?? []) as Array<Record<string, unknown>>;
+    const byName = (name: string) => params.find((param) => param['name'] === name);
+    const cursorSchema = byName('cursor')?.['schema'] as Record<string, unknown>;
+    expect(cursorSchema?.['maxLength']).toBe(MAX_CURSOR_LENGTH);
+
+    for (const field of ['sender', 'recipient']) {
+      const schema = byName(field)?.['schema'] as Record<string, unknown>;
+      expect(schema?.['pattern']).toBe(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX.source);
+    }
   });
 
   it('GET /admin/dlq documents limit and offset query parameters', () => {
