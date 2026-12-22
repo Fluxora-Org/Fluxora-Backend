@@ -406,7 +406,16 @@ export class PostgresContractEventStore implements ContractEventStore {
   }
 
   async rollbackBeforeLedger(ledger: number): Promise<void> {
-    await this.client.query(`DELETE FROM ${this.tableName} WHERE ledger >= $1`, [ledger]);
+    await this.client.query(`
+      WITH removed AS (
+        DELETE FROM ${this.tableName}
+         WHERE ledger >= $1
+         RETURNING event_id
+      )
+      DELETE FROM contract_event_dedup d
+       USING removed r
+       WHERE d.event_id = r.event_id
+    `, [ledger]);
   }
 
   async getLedgerHash(ledger: number): Promise<string | null> {
