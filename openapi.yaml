@@ -1,7 +1,8 @@
 openapi: 3.1.0
 info:
   title: Fluxora HTTP API
-  version: 0.1.0
+  version: 1.0.0
+  version: 0.2.0
   description: |
     Fluxora Backend: Off-chain companion to the streaming contract.
 
@@ -211,6 +212,7 @@ paths:
         - Streams
       security:
         - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: Idempotency-Key
           in: header
@@ -442,6 +444,210 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Cancel a stream
+      description: >-
+        Cancels an active or paused stream. Accepts either a Bearer JWT or an
+        X-API-Key with the `streams:write` scope; sending both headers returns
+        `400 AMBIGUOUS_CREDENTIALS`.
+      operationId: cancelStream
+      tags:
+        - Streams
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: 'Stream identifier (format: stream-{timestamp}-{random})'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Stream cancelled
+        '400':
+          description: Ambiguous credentials (both Bearer JWT and X-API-Key provided)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (missing streams:write scope)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Invalid state transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/streams/export:
+    get:
+      summary: Export streams as NDJSON
+      description: >-
+        Streams all matching streams as newline-delimited JSON. Each line is a stream record
+        (camelCase). After each page a cursor line is emitted as
+        `{"resumption_cursor":"..."}` which can be passed back as `resume_from` to resume.
+      operationId: exportStreams
+      tags:
+        - Streams
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+      parameters:
+        - name: resume_from
+          in: query
+          required: false
+          description: Opaque resumption cursor from a previous export cursor line.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: NDJSON stream export
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+        '400':
+          description: Invalid cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/streams/{streamId}/events:
+    get:
+      summary: Subscribe to stream updates using Server-Sent Events
+      description: >-
+        Opens a text/event-stream connection for live stream updates. Send the
+        Last-Event-ID header to resume after an event. Update frames use the
+        stream_update event name and include an id; close frames indicate a
+        bounded connection rotation; error frames may report STALE_CURSOR after
+        the HTTP response has started. Clients should reconnect with the latest
+        event ID and resync from a trusted checkpoint when the cursor is stale.
+        The Accept header must include application/json as well as
+        text/event-stream to pass API content negotiation. An API key with the
+        streams:read scope is required; when WS_AUTH_REQUIRED is enabled, a
+        valid Bearer token is additionally required by the realtime policy.
+      operationId: subscribeStreamEvents
+      tags:
+        - Streams
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: Stream identifier
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Event ID after which replay should resume (maximum 200 printable ASCII characters).
+          schema:
+            type: string
+            maxLength: 200
+      responses:
+        '200':
+          description: Server-Sent Events stream; control and update events use standard SSE framing.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |-
+                retry: 5000
+
+                id: evt-101
+                event: stream_update
+                data: {"type":"stream_update","streamId":"stream-123","eventId":"evt-101","payload":{"status":"active"}}
+
+        '400':
+          description: Invalid Last-Event-ID value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Principal does not have streams:read scope
+      responses:
+        '200':
+          description: Stream cancelled successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelStreamResponse'
+        '401':
+          description: Missing or invalid authentication token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: SSE connection limit exceeded; retry after the indicated delay
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: Database query timed out before the SSE response started
+        '409':
+          description: Stream already cancelled or completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/streams/{streamId}/poll:
     get:
@@ -472,9 +678,14 @@ paths:
         - name: timeout
           in: query
           required: false
-          description: Maximum hold duration in seconds (1 to 30, default 30)
+          description: >-
+            Maximum hold duration (default 30 s). Must be an integer >= 1;
+            values <= 1000 are interpreted as seconds, values > 1000 are
+            interpreted as milliseconds, and the effective hold duration is
+            clamped to 30 s.
           schema:
             type: integer
+            minimum: 1
       responses:
         '200':
           description: Stream event update or null if timeout elapsed
@@ -506,7 +717,7 @@ paths:
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
         '400':
-          description: Invalid parameters or stale replay cursor
+          description: Invalid parameters (such as non-integer or zero timeout values) or stale replay cursor
           content:
             application/json:
               schema:
@@ -570,6 +781,197 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Stream already cancelled or completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/streams/{streamId}/status:
+    patch:
+      summary: Update stream status
+      operationId: updateStreamStatus
+      tags:
+        - Streams
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: Stream identifier
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - status
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - active
+                    - paused
+                    - completed
+                    - cancelled
+                  description: Target lifecycle status for the stream.
+      responses:
+        '200':
+          description: Stream status updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamUpdateResponse'
+        '400':
+          description: Invalid status value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transition not permitted by state machine
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/policy:
+    get:
+      summary: Retrieve the PII policy document
+      operationId: getPrivacyPolicy
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Full PII policy document with field classifications and retention schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  service:
+                    type: string
+                  version:
+                    type: string
+                  piiPolicy:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/retention:
+    get:
+      summary: Retrieve the data retention schedule
+      operationId: getPrivacyRetention
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Data retention schedule for all persisted data classes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retentionSchedule:
+                    type: object
+                  legalHold:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/consent:
+    put:
+      summary: Record or update user privacy consent
+      operationId: putPrivacyConsent
+      tags:
+        - Privacy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - address
+                - analytics_optout
+                - marketing_optout
+                - biometric_processing_consent
+              properties:
+                address:
+                  type: string
+                  description: Stellar public key identifying the user.
+                  pattern: '^G[A-Z2-7]{55}$'
+                analytics_optout:
+                  type: boolean
+                  description: Whether the user has opted out of analytics.
+                marketing_optout:
+                  type: boolean
+                  description: Whether the user has opted out of marketing.
+                biometric_processing_consent:
+                  type: boolean
+                  description: Whether the user consents to biometric processing.
+      responses:
+        '200':
+          description: Consent record upserted successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid request body or Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/consent/{address}:
+    get:
+      summary: Fetch a user's current privacy consent record
+      operationId: getPrivacyConsent
+      tags:
+        - Privacy
+      parameters:
+        - name: address
+          in: path
+          required: true
+          description: Stellar public key of the user whose consent record to retrieve.
+          schema:
+            type: string
+            pattern: '^G[A-Z2-7]{55}$'
+      responses:
+        '200':
+          description: User consent record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Consent record not found for this address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
           content:
             application/json:
               schema:
@@ -1224,6 +1626,67 @@ components:
         meta:
           $ref: '#/components/schemas/ResponseMeta'
 
+    StreamUpdateResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: '#/components/schemas/Stream'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
+    PrivacyConsent:
+      type: object
+      description: A user's stored privacy consent preferences.
+      required:
+        - analytics_optout
+        - marketing_optout
+        - biometric_processing_consent
+      properties:
+        analytics_optout:
+          type: boolean
+          description: Whether the user has opted out of analytics.
+        marketing_optout:
+          type: boolean
+          description: Whether the user has opted out of marketing.
+        biometric_processing_consent:
+          type: boolean
+          description: Whether the user consents to biometric processing.
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was first created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was last updated.
+
+    PrivacyConsentResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          type: object
+          required:
+            - consent
+          properties:
+            consent:
+              $ref: '#/components/schemas/PrivacyConsent'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
     AcceptedResponse:
       type: object
       required:
@@ -1464,6 +1927,11 @@ components:
               nullable: true
 
   securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API key with the required streams:read scope.
     BearerAuth:
       type: http
       scheme: bearer
@@ -1471,6 +1939,15 @@ components:
       description: |
         JWT token for authentication. Include in Authorization header:
         Authorization: Bearer <token>
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Server-to-server API key for authentication. Include in X-API-Key header:
+        X-API-Key: flx_<key>
+        Do not send both Authorization: Bearer and X-API-Key on the same request
+        (stream write endpoints reject mixed credentials with 400 AMBIGUOUS_CREDENTIALS).
     AdminAuth:
       type: http
       scheme: bearer

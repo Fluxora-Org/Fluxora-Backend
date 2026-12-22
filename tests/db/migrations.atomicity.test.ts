@@ -30,8 +30,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Migration, runner } from 'node-pg-migrate';
 import type { MigrationBuilder, RunnerOption } from 'node-pg-migrate';
 import pg from 'pg';
+import { LIVE_DATABASE_URL, isLiveDb } from '../helpers/liveDb.js';
 
-const databaseUrl = process.env['MIGRATION_ATOMICITY_DATABASE_URL'];
+const migrationAtomicityDatabaseUrl = process.env['MIGRATION_ATOMICITY_DATABASE_URL'];
+const databaseUrl = migrationAtomicityDatabaseUrl ?? LIVE_DATABASE_URL;
+const liveSuiteEnabled = isLiveDb || Boolean(migrationAtomicityDatabaseUrl);
 
 const LEDGER_TABLE = 'atomicity_pgmigrations';
 const TX_PROBE_TABLE = 'atomicity_tx_probe';
@@ -158,7 +161,7 @@ describe('migration transaction wrapping (offline)', () => {
   });
 });
 
-describe.skipIf(!databaseUrl)('migration atomicity (live PostgreSQL)', () => {
+describe.skipIf(!liveSuiteEnabled)('migration atomicity (live PostgreSQL)', () => {
   let migrationsDir: string;
   let client: pg.Client;
 

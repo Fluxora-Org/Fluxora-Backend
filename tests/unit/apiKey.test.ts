@@ -382,6 +382,27 @@ describe('src/lib/apiKey.ts unit tests', () => {
       expect(created).not.toHaveProperty('keyHash');
       expect(created).not.toHaveProperty('salt');
     });
+
+    it('stores explicit scopes when provided', async () => {
+      const created = await createApiKey('scoped-key', ['streams:read']);
+      const record = await getApiKeyRecord(created.key);
+      expect(record?.scopes).toEqual(['streams:read']);
+      expect(created.scopes).toEqual(['streams:read']);
+    });
+
+    it('rejects unknown scope values', async () => {
+      await expect(createApiKey('bad-scope', ['bogus'])).rejects.toThrow(/Invalid option/);
+    });
+
+    it('rejects duplicate scope values', async () => {
+      await expect(
+        createApiKey('dup-scope', ['streams:read', 'streams:read']),
+      ).rejects.toThrow(/scopes must/);
+    });
+
+    it('rejects an empty scopes array', async () => {
+      await expect(createApiKey('empty-scope', [])).rejects.toThrow(/scopes must/);
+    });
   });
 
   // ── rotateApiKey ───────────────────────────────────────────────────────

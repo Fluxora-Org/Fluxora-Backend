@@ -20,9 +20,7 @@ import {
   down,
   CONTRACT_EVENTS_PUBLICATION_NAME,
 } from '../../migrations/20260723180000_contract_events_logical_replication.js';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 /** Expected SQL commands and parameters for logical replication operations */
 export const LOGICAL_REPLICATION_CONSTANTS = {
@@ -115,11 +113,11 @@ describe('Postgres Logical Replication (Offline Contract Tests)', () => {
 // ── Live DB Integration Tests ─────────────────────────────────────────────────
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)('Postgres Logical Replication (Live DB Integration Tests)', () => {
+describeLiveDb('Postgres Logical Replication (Live DB Integration Tests)', () => {
   let client: pg.Client;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     await client.connect();
 
     // Ensure contract_events table exists before applying publication migration

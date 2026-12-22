@@ -53,6 +53,7 @@ import {
   type PgClientLike,
 } from '../../src/indexer/store.js';
 import type { StreamEventReplayFilter } from '../../src/db/types.js';
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 import { ensurePartitionCoverage } from '../../src/jobs/partitionMaintenance.js';
 
 // ── Environment guard ────────────────────────────────────────────────────────
@@ -243,7 +244,7 @@ function buildEvent(eventId: string, ledger: number, happenedAt: string) {
 // Skipped automatically when DATABASE_URL is not set.
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)(
+describeLiveDb(
   'contract_events Partition Pruning — live DB integration',
   () => {
     let client: pg.Client;
@@ -252,7 +253,7 @@ describe.skipIf(!isLiveDb)(
 
     beforeAll(async () => {
       try {
-        client = new pg.Client({ connectionString: DATABASE_URL });
+        client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
         await client.connect();
 
         // Guard: skip everything if the partitioned table does not exist yet.

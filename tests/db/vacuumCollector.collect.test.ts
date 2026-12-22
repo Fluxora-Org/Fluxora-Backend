@@ -34,6 +34,7 @@ import {
   pgVacuumRowsRejectedTotal,
 } from '../../src/metrics/vacuumCollector.js';
 import { registry } from '../../src/metrics.js';
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 import { ensurePartitionCoverage } from '../../src/jobs/partitionMaintenance.js';
 
 const DATABASE_URL = process.env['DATABASE_URL'];
@@ -116,7 +117,7 @@ describe('collectVacuumMetrics — recursive CTE contract structure', () => {
 // ── Live DB integration tests ──────────────────────────────────────────────────
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)', () => {
+describeLiveDb('collectVacuumMetrics — partition rollup (live DB)', () => {
   let pool: pg.Pool | null = null;
   let dbAvailable = false;
   // Tracks how audit_logs was modified by the zero-partitions case so we
@@ -158,6 +159,7 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
 
   beforeAll(async () => {
     try {
+      pool = new pg.Pool({ connectionString: LIVE_DATABASE_URL, max: 2 });
       // Use one dedicated connection for all writes and reads in this suite so
       // the backend-local statistics flushed by pg_stat_force_next_flush()
       // include every statement executed by the test.
