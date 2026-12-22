@@ -526,9 +526,14 @@ paths:
         - name: timeout
           in: query
           required: false
-          description: Maximum hold duration in seconds (1 to 30, default 30)
+          description: >-
+            Maximum hold duration (default 30 s). Must be an integer >= 1;
+            values <= 1000 are interpreted as seconds, values > 1000 are
+            interpreted as milliseconds, and the effective hold duration is
+            clamped to 30 s.
           schema:
             type: integer
+            minimum: 1
       responses:
         '200':
           description: Stream event update or null if timeout elapsed
@@ -560,7 +565,7 @@ paths:
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
         '400':
-          description: Invalid parameters or stale replay cursor
+          description: Invalid parameters (such as non-integer or zero timeout values) or stale replay cursor
           content:
             application/json:
               schema:
