@@ -29,9 +29,10 @@ import { getRuntimeEnv } from './config/runtime-env.js';
  */
 
 import { app } from './app.js';
-import { gracefulShutdown } from './shutdown.js';
+import { addShutdownHook, gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
 import { webhookDispatcher } from './webhooks/service.js';
+import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
 import { checkAdminStatePersistence } from './state/adminState.js';
 import {
   captureStartupEnvSnapshot,
@@ -236,6 +237,13 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       logger.info('server:listening', undefined, {
         port: cfg.port,
         env: cfg.nodeEnv,
+      });
+
+      // Start the optional indexer gRPC gateway after the HTTP listener is up.
+      // Register teardown before binding so graceful shutdown also covers the
+      // small window in which the asynchronous bind is still in progress.
+      void startGrpcGatewayIfEnabled((gatewayServer) => {
+        addShutdownHook(() => stopGrpcGatewayServer(gatewayServer));
       });
 
       // Indexer startup runs asynchronously after server is listening.
