@@ -356,6 +356,18 @@ export class PostgresContractEventStore implements ContractEventStore {
         `$${placeholderOffset + 9}::timestamptz`, // happened_at
         `$${placeholderOffset + 10}`,      // ledger_hash
         `$${placeholderOffset + 11}::timestamptz`, // ingested_at
+        `$${placeholderOffset}::text`,
+        `$${placeholderOffset + 1}::integer`,
+        `$${placeholderOffset + 2}::text`,
+        `$${placeholderOffset + 3}::text`,
+        `$${placeholderOffset + 4}::text`,
+        `$${placeholderOffset + 5}::integer`,
+        `$${placeholderOffset + 6}::integer`,
+        `$${placeholderOffset + 7}::integer`,
+        `$${placeholderOffset + 8}::jsonb`,
+        `$${placeholderOffset + 9}::timestamptz`,
+        `$${placeholderOffset + 10}::text`,
+        `$${placeholderOffset + 11}::timestamptz`,
       ];
 
       placeholderOffset += 12;
@@ -369,6 +381,11 @@ export class PostgresContractEventStore implements ContractEventStore {
     // The non-partitioned contract_event_dedup table provides that global gate.
     // The claim and canonical row insert are one atomic statement, so concurrent
     // workers have exactly one winner and a rolled-back transaction releases the claim.
+    // contract_events is range-partitioned by happened_at, so its primary key
+    // cannot provide a globally unique event_id constraint. Claim the event ID
+    // in the non-partitioned table first. The claim and canonical row insert
+    // are one statement, so concurrent workers have exactly one winner and a
+    // rolled-back transaction releases the claim automatically.
     const sql = `
       WITH input (
         event_id, ledger, contract_id, topic, tx_hash,
@@ -391,6 +408,8 @@ export class PostgresContractEventStore implements ContractEventStore {
              i.happened_at, i.ledger_hash, COALESCE(i.ingested_at, now())
       FROM input i
       INNER JOIN claimed c ON c.event_id = i.event_id
+        FROM input i
+        INNER JOIN claimed c ON c.event_id = i.event_id
       ON CONFLICT (happened_at, event_id) DO NOTHING
       RETURNING event_id
     `;

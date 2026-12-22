@@ -54,6 +54,12 @@ import {
 } from '../../src/indexer/store.js';
 import type { StreamEventReplayFilter } from '../../src/db/types.js';
 import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
+import { ensurePartitionCoverage } from '../../src/jobs/partitionMaintenance.js';
+
+// ── Environment guard ────────────────────────────────────────────────────────
+// Live-DB tests require a real Postgres instance. Pass DATABASE_URL to enable.
+const DATABASE_URL = process.env['DATABASE_URL'];
+const isLiveDb = Boolean(DATABASE_URL);
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -262,20 +268,14 @@ describeLiveDb(
           return;
         }
 
-        // Create explicit monthly partitions (idempotent — IF NOT EXISTS).
-        await client.query(`
-          CREATE TABLE IF NOT EXISTS contract_events_y2026m06
-            PARTITION OF contract_events
-            FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-07-01 00:00:00+00');
-
-          CREATE TABLE IF NOT EXISTS contract_events_y2026m07
-            PARTITION OF contract_events
-            FOR VALUES FROM ('2026-07-01 00:00:00+00') TO ('2026-08-01 00:00:00+00');
-
-          CREATE TABLE IF NOT EXISTS contract_events_y2026m08
-            PARTITION OF contract_events
-            FOR VALUES FROM ('2026-08-01 00:00:00+00') TO ('2026-09-01 00:00:00+00');
-        `);
+        // Create the monthly partitions this suite needs through the shared
+        // partition-maintenance helper (idempotent, same path as the write
+        // path self-heal).
+        await ensurePartitionCoverage(client, 'contract_events', [
+          '2026-06-15T12:00:00.000Z',
+          '2026-07-15T12:00:00.000Z',
+          '2026-08-15T12:00:00.000Z',
+        ]);
 
         // Seed one deterministic row per partition so the planner has stats.
         // ON CONFLICT DO NOTHING makes the setup idempotent across reruns.

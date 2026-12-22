@@ -23,6 +23,7 @@
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -46,8 +47,19 @@ const silentLogger = {
   error: () => undefined,
 };
 
+const requireFromTest = createRequire(import.meta.url);
+
 function writeMigration(directory: string, name: string, source: string): void {
-  fs.writeFileSync(path.join(directory, `${name}.js`), source);
+  const filePath = path.join(directory, `${name}.js`);
+  fs.writeFileSync(filePath, source);
+  // node-pg-migrate loads migration files with createRequire(), so a corrected
+  // rewrite of the same filename would otherwise replay the cached first
+  // version. Drop the cache entry so the next apply reads the new source.
+  try {
+    delete requireFromTest.cache[requireFromTest.resolve(filePath)];
+  } catch {
+    // Entry was never loaded; nothing to evict.
+  }
 }
 
 describe('migration atomicity runtime contract', () => {

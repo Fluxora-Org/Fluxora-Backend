@@ -15,6 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const manifestPath = path.join(repoRoot, "tests", "db", "live-db.suites.json");
 const reportPath = process.argv[2];
+import fs from "node:fs";
 
 function fail(message) {
   console.error(message);
@@ -65,6 +66,32 @@ const skipped = liveAssertions.filter(
 const passed = liveAssertions.filter((test) => test.status === "passed");
 
 console.log(`Live database tests executed: ${passed.length}`);
+const assertions = (report.testResults || []).flatMap(function (file) {
+  return file.assertionResults || [];
+});
+const liveAssertions = assertions.filter(function (test) {
+  return (test.ancestorTitles || []).some(function (title) {
+    return title.includes("live DB");
+  });
+});
+const skipped = liveAssertions.filter(function (test) {
+  return test.status === "pending" || test.status === "skipped" || test.status === "todo";
+});
+const passed = liveAssertions.filter(function (test) {
+  return test.status === "passed";
+});
+const isDocumentedTodoSkip = function (test) {
+  return (test.title || "").includes("TODO(ci)");
+};
+const documentedSkips = skipped.filter(isDocumentedTodoSkip);
+const unexpectedSkips = skipped.filter(function (test) {
+  return !isDocumentedTodoSkip(test);
+});
+
+console.log("Live database tests executed: " + passed.length);
+if (documentedSkips.length > 0) {
+  console.log("Documented TODO(ci) live database skips: " + documentedSkips.length);
+}
 if (liveAssertions.length === 0) {
   fail("No live database tests were reported; the suite may have been skipped.");
 }
@@ -217,4 +244,11 @@ if (
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   process.exitCode = run();
+if (unexpectedSkips.length > 0 || passed.length + documentedSkips.length !== liveAssertions.length) {
+  console.error(
+    "Live database tests must all execute unless marked TODO(ci); found " +
+      unexpectedSkips.length +
+      " unexpected skipped test(s)."
+  );
+  process.exit(1);
 }

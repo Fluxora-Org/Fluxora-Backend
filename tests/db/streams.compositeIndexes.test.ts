@@ -96,10 +96,11 @@ describeLiveDb('streams composite pagination indexes (live DB)', () => {
         'GSEED' || lpad(g::text, 50, '0'),
         'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
         '100', '100', '1', 1700000000,
-        CASE WHEN g <= 30 THEN 'paused' ELSE 'active' END,
-        'contract-seed',
-        repeat('b', 64), 0
-      FROM generate_series(1, 200) g
+        CASE WHEN g <= 50 THEN 'paused' ELSE 'active' END,
+        CASE WHEN g <= 100 THEN 'contract-a' ELSE 'contract-b' END,
+        'stream-composite-' || lpad(g::text, 47, '0'),
+        g
+      FROM generate_series(1, 5000) g
       ON CONFLICT (id) DO NOTHING
     `);
     await client.query('ANALYZE streams');
