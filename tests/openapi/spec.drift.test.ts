@@ -25,6 +25,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { app } from '../../src/app.js';
+import { streamsRouter } from '../../src/routes/streams.js';
 
 // ── Spec fixture ──────────────────────────────────────────────────────────────
 
@@ -567,3 +568,314 @@ describe('Spec path count regression', () => {
     expect(Object.keys(getPaths()).length).toBeGreaterThanOrEqual(31);
   });
 });
+
+// ── 15. Stream operations match the implemented router ───────────────────────
+
+describe('Stream operations match the implemented router', () => {
+  /**
+   * Convert an Express route path (`/:id/events`) into the OpenAPI path
+   * template (`/{id}/events`) and mount it under `/api/streams`.
+   */
+  function toSpecPath(routePath: string): string {
+    if (routePath === '/') return '/api/streams';
+    return `/api/streams${routePath.replace(/:([A-Za-z0-9_]+)/g, '{$1}')}`;
+  }
+
+  /** Every (method, spec path) pair registered on the streams router. */
+  function implementedStreamOperations(): Array<{ method: string; path: string }> {
+    type RouteLayer = {
+      route?: { path: string; methods: Record<string, boolean> };
+    };
+    const stack = (streamsRouter as unknown as { stack: RouteLayer[] }).stack ?? [];
+    const operations: Array<{ method: string; path: string }> = [];
+
+    for (const layer of stack) {
+      if (!layer.route) continue;
+      const path = toSpecPath(layer.route.path);
+      for (const [method, enabled] of Object.entries(layer.route.methods)) {
+        if (enabled) operations.push({ method: method.toLowerCase(), path });
+      }
+    }
+    return operations;
+  }
+
+  function documentedStreamOperations(): Array<{ method: string; path: string }> {
+    return allOperations()
+      .filter(({ path }) => path === '/api/streams' || path.startsWith('/api/streams/'))
+      .map(({ path, method }) => ({ path, method }));
+  }
+
+  function getStreamOp(path: string, method: string): Record<string, unknown> {
+    const pathItem = getPaths()[path] as Record<string, unknown> | undefined;
+    return (pathItem?.[method] ?? {}) as Record<string, unknown>;
+  }
+
+  function responseOf(op: Record<string, unknown>, status: string): Record<string, unknown> {
+    return ((op['responses'] ?? {}) as Record<string, unknown>)[status] as Record<string, unknown>;
+  }
+
+  function contentOf(response: Record<string, unknown>): Record<string, unknown> {
+    return (response?.['content'] ?? {}) as Record<string, unknown>;
+  }
+
+  function headersOf(response: Record<string, unknown>): Record<string, unknown> {
+    return (response?.['headers'] ?? {}) as Record<string, unknown>;
+  }
+
+  function paramsOf(op: Record<string, unknown>): Array<Record<string, unknown>> {
+    return (op['parameters'] ?? []) as Array<Record<string, unknown>>;
+  }
+
+  function findParam(
+    op: Record<string, unknown>,
+    name: string,
+    location: string
+  ): Record<string, unknown> | undefined {
+    return paramsOf(op).find((p) => p['name'] === name && p['in'] === location);
+  }
+
+  function requiresApiKey(op: Record<string, unknown>): boolean {
+    const security = (op['security'] ?? []) as Array<Record<string, unknown>>;
+    return security.some((requirement) => 'apiKeyAuth' in requirement);
+  }
+
+  it('every implemented stream route is documented in the served spec', () => {
+    const missing = implementedStreamOperations().filter(
+      ({ method, path }) => !getPaths()[path] || !(getPaths()[path] as Record<string, unknown>)[method]
+    );
+    expect(
+      missing.map(({ method, path }) => `${method.toUpperCase()} ${path}`),
+      `Implemented stream routes missing from /openapi.json: ${missing
+        .map(({ method, path }) => `${method.toUpperCase()} ${path}`)
+        .join(', ')}`
+    ).toHaveLength(0);
+  });
+
+  it('every documented stream operation is implemented', () => {
+    const implemented = new Set(
+      implementedStreamOperations().map(({ method, path }) => `${method} ${path}`)
+    );
+    const ghosts = documentedStreamOperations().filter(
+      ({ method, path }) => !implemented.has(`${method} ${path}`)
+    );
+    expect(
+      ghosts.map(({ method, path }) => `${method.toUpperCase()} ${path}`),
+      `Documented stream operations with no route: ${ghosts
+        .map(({ method, path }) => `${method.toUpperCase()} ${path}`)
+        .join(', ')}`
+    ).toHaveLength(0);
+  });
+
+  it('apiKeyAuth is an API key in the X-API-Key header', () => {
+    const scheme = getSecuritySchemes()['apiKeyAuth'] as Record<string, unknown> | undefined;
+    expect(scheme).toBeDefined();
+    expect(scheme?.['type']).toBe('apiKey');
+    expect(scheme?.['in']).toBe('header');
+    expect(scheme?.['name']).toBe('X-API-Key');
+    expect((scheme?.['description'] as string) ?? '').toContain('streams:read');
+  });
+
+  const STREAM_READ_OPERATIONS: Array<[string, string]> = [
+    ['/api/streams', 'get'],
+    ['/api/streams/{id}', 'get'],
+    ['/api/streams/export', 'get'],
+    ['/api/streams/{id}/events', 'get'],
+    ['/api/streams/{id}/poll', 'get'],
+    ['/api/streams/{id}/export.jsonld', 'get'],
+  ];
+
+  it.each(STREAM_READ_OPERATIONS)('%s %s requires apiKeyAuth', (path, method) => {
+    const op = getStreamOp(path, method);
+    expect(op, `${method.toUpperCase()} ${path} is not documented`).toBeDefined();
+    expect(requiresApiKey(op), `${method.toUpperCase()} ${path} does not require apiKeyAuth`).toBe(
+      true
+    );
+  });
+
+  it('stream-read security is not applied to unauthenticated or write operations', () => {
+    const head = getStreamOp('/api/streams/{id}', 'head');
+    expect(head['security']).toBeUndefined();
+
+    const patchStatus = getStreamOp('/api/streams/{id}/status', 'patch');
+    expect(requiresApiKey(patchStatus)).toBe(false);
+
+    const create = getStreamOp('/api/streams', 'post');
+    expect(requiresApiKey(create)).toBe(false);
+    expect(
+      ((create['security'] ?? []) as Array<Record<string, unknown>>).some((s) => 'bearerAuth' in s)
+    ).toBe(true);
+
+    const cancel = getStreamOp('/api/streams/{id}', 'delete');
+    expect(requiresApiKey(cancel)).toBe(false);
+  });
+
+  describe('GET /api/streams/export', () => {
+    const op = () => getStreamOp('/api/streams/export', 'get');
+
+    it('documents application/x-ndjson with an example', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('application/x-ndjson');
+      const media = content['application/x-ndjson'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the resume_from query parameter', () => {
+      const param = findParam(op(), 'resume_from', 'query');
+      expect(param).toBeDefined();
+      expect(param?.['schema']).toBeDefined();
+    });
+
+    it('documents the Cache-Control: no-store response header', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      const cacheControl = headers['Cache-Control'] as Record<string, unknown> | undefined;
+      expect(cacheControl).toBeDefined();
+      expect(JSON.stringify(cacheControl)).toContain('no-store');
+    });
+
+    it('documents 403 for callers without export access', () => {
+      const r403 = responseOf(op(), '403');
+      expect(r403).toBeDefined();
+      expect(JSON.stringify(r403)).toContain('streams:read');
+    });
+
+    it('documents 400 for an invalid resume_from cursor', () => {
+      const r400 = responseOf(op(), '400');
+      expect(r400).toBeDefined();
+      expect(JSON.stringify(r400)).toContain('VALIDATION_ERROR');
+    });
+  });
+
+  describe('GET /api/streams/{id}/events', () => {
+    const op = () => getStreamOp('/api/streams/{id}/events', 'get');
+
+    it('documents text/event-stream with examples', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('text/event-stream');
+      const media = content['text/event-stream'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the Last-Event-ID header with its printable-ASCII and length limits', () => {
+      const param = findParam(op(), 'Last-Event-ID', 'header');
+      expect(param).toBeDefined();
+      const description = JSON.stringify(param);
+      expect(description).toContain('0x21');
+      expect(description).toContain('0x7E');
+      expect(description).toContain('200');
+    });
+
+    it('documents SSE response headers that the route sets', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      for (const header of [
+        'Content-Type',
+        'Cache-Control',
+        'Connection',
+        'X-Accel-Buffering',
+      ]) {
+        expect(headers[header], `missing ${header} response header`).toBeDefined();
+      }
+      expect(JSON.stringify(headers['Content-Type'])).toContain('text/event-stream');
+    });
+
+    it('documents the actual close and error event names', () => {
+      const body = JSON.stringify(responseOf(op(), '200'));
+      expect(body).toContain('stream_update');
+      expect(body).toContain('event: close');
+      expect(body).toContain('event: error');
+      expect(body).toContain('STALE_CURSOR');
+      expect(body).toContain('max_duration');
+    });
+
+    it('documents 429 with a Retry-After header', () => {
+      const r429 = responseOf(op(), '429');
+      expect(r429).toBeDefined();
+      expect(headersOf(r429)['Retry-After']).toBeDefined();
+    });
+
+    it('documents 400 for an invalid Last-Event-ID header', () => {
+      expect(responseOf(op(), '400')).toBeDefined();
+    });
+  });
+
+  describe('GET /api/streams/{id}/poll', () => {
+    const op = () => getStreamOp('/api/streams/{id}/poll', 'get');
+
+    it('documents the since query parameter', () => {
+      expect(findParam(op(), 'since', 'query')).toBeDefined();
+    });
+
+    it('documents timeout seconds/milliseconds semantics and the 30-second cap', () => {
+      const param = findParam(op(), 'timeout', 'query');
+      expect(param).toBeDefined();
+      const description = String(param?.['description'] ?? '');
+      expect(description).toContain('1000');
+      expect(description.toLowerCase()).toContain('milliseconds');
+      expect(description).toContain('30 seconds');
+    });
+
+    it('documents timeout responses as 200 with data: null', () => {
+      const schema = contentOf(responseOf(op(), '200'))['application/json'] as Record<
+        string,
+        unknown
+      >;
+      const dataSchema = ((schema?.['schema'] as Record<string, unknown>)?.['properties'] as Record<
+        string,
+        unknown
+      >)?.['data'] as Record<string, unknown>;
+      const variants = (dataSchema?.['anyOf'] ?? []) as Array<Record<string, unknown>>;
+      expect(variants.some((variant) => variant['type'] === 'null')).toBe(true);
+
+      const media = contentOf(responseOf(op(), '200'))['application/json'] as Record<
+        string,
+        unknown
+      >;
+      const examples = (media?.['examples'] ?? {}) as Record<string, Record<string, unknown>>;
+      const timeoutExample = examples['timeout']?.['value'] as Record<string, unknown> | undefined;
+      expect(timeoutExample?.['data']).toBeNull();
+    });
+
+    it('documents 400 for stale cursors', () => {
+      const r400 = responseOf(op(), '400');
+      expect(r400).toBeDefined();
+      expect(JSON.stringify(r400)).toContain('STALE_CURSOR');
+    });
+
+    it('documents 429 with a Retry-After header', () => {
+      const headers = headersOf(responseOf(op(), '429'));
+      expect(headers['Retry-After']).toBeDefined();
+    });
+  });
+
+  describe('GET /api/streams/{id}/export.jsonld', () => {
+    const op = () => getStreamOp('/api/streams/{id}/export.jsonld', 'get');
+
+    it('documents application/ld+json with an example', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('application/ld+json');
+      const media = content['application/ld+json'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the Link context header', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      const link = headers['Link'] as Record<string, unknown> | undefined;
+      expect(link).toBeDefined();
+      expect(JSON.stringify(link)).toContain('http://www.w3.org/ns/json-ld#context');
+    });
+
+    it('documents ETag and 304 Not Modified behavior', () => {
+      const r200Headers = headersOf(responseOf(op(), '200'));
+      expect(r200Headers['ETag']).toBeDefined();
+
+      const r304 = responseOf(op(), '304');
+      expect(r304).toBeDefined();
+      expect(headersOf(r304)['ETag']).toBeDefined();
+      expect(r304['content']).toBeUndefined();
+    });
+
+    it('documents the If-None-Match request header', () => {
+      expect(findParam(op(), 'If-None-Match', 'header')).toBeDefined();
+    });
+  });
+});
+

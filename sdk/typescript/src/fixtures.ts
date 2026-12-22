@@ -217,6 +217,30 @@ export const openApiFixtures = {
         }
       }
     },
+    "GET /api/streams → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
     "GET /api/streams → 406": {
       "application/json": {
         "default": {
@@ -354,6 +378,30 @@ export const openApiFixtures = {
           },
           "meta": {
             "timestamp": "2026-01-01T00:00:00.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id} → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id} → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
             "requestId": "req_abc123"
           }
         }
@@ -583,6 +631,364 @@ export const openApiFixtures = {
       }
     },
     "PATCH /api/streams/{id}/status → 503": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/export → 200": {
+      "application/x-ndjson": {
+        "exportPage": "{\"id\":\"stream-aaa111\",\"sender\":\"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN\",\"recipient\":\"GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN\",\"depositAmount\":\"1000000.0000000\",\"streamedAmount\":\"0.0000000\",\"remainingAmount\":\"1000000.0000000\",\"ratePerSecond\":\"0.0000116\",\"startTime\":1700000000,\"endTime\":0,\"status\":\"active\"}\n{\"resumption_cursor\":\"eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWFhMTExIiwic2NvcGUiOiJzdHJlYW1zOnYxIn0\"}\n"
+      }
+    },
+    "GET /api/streams/export → 400": {
+      "application/json": {
+        "invalidResumeFrom": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "cursor must be a valid opaque pagination token",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/export → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/export → 403": {
+      "application/json": {
+        "insufficientScope": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient scopes. Required: streams:read",
+            "requestId": "req_abc123"
+          }
+        },
+        "scopedCaller": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Scoped users are not authorized to use the full export endpoint",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/export → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/export → 503": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 200": {
+      "text/event-stream": {
+        "updateFrame": ": ok\n\nretry: 5000\n\nid: evt_000000000042\nevent: stream_update\ndata: {\"type\":\"stream_update\",\"streamId\":\"stream-abc123\",\"eventId\":\"evt_000000000042\",\"payload\":{\"status\":\"active\",\"streamedAmount\":\"250.0000000\"},\"correlationId\":\"req_abc123\"}\n\n",
+        "heartbeatFrame": ": heartbeat\n\n",
+        "closeFrame": "event: close\ndata: {\"reason\":\"max_duration\"}\n\n",
+        "errorFrame": "event: error\ndata: {\"code\":\"STALE_CURSOR\",\"message\":\"Replay cursor no longer exists; resync from fromLedger\"}\n\n"
+      }
+    },
+    "GET /api/streams/{id}/events → 400": {
+      "application/json": {
+        "invalidLastEventId": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Last-Event-ID contains invalid characters or exceeds the 200-character limit",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 404": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_FOUND",
+            "message": "Resource not found",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 429": {
+      "application/json": {
+        "globalLimit": {
+          "success": false,
+          "error": {
+            "code": "TOO_MANY_REQUESTS",
+            "message": "Too many active SSE connections",
+            "details": {
+              "reason": "global_limit",
+              "maxConnectionsPerIp": 10,
+              "maxGlobalConnections": 1000,
+              "retryAfterSeconds": 15
+            },
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/events → 503": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 200": {
+      "application/json": {
+        "event": {
+          "success": true,
+          "data": {
+            "type": "stream_update",
+            "streamId": "stream-abc123",
+            "eventId": "evt_000000000042",
+            "payload": {
+              "status": "active",
+              "streamedAmount": "250.0000000"
+            },
+            "correlationId": "req_abc123"
+          },
+          "meta": {
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "requestId": "req_abc123"
+          }
+        },
+        "timeout": {
+          "success": true,
+          "data": null,
+          "meta": {
+            "timestamp": "2026-01-01T00:00:30.000Z",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 400": {
+      "application/json": {
+        "staleCursor": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Replay cursor no longer exists; resync from fromLedger",
+            "details": {
+              "code": "STALE_CURSOR"
+            },
+            "requestId": "req_abc123"
+          }
+        },
+        "invalidTimeout": {
+          "success": false,
+          "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "timeout must be a positive integer",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 404": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_FOUND",
+            "message": "Resource not found",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 429": {
+      "application/json": {
+        "perIpLimit": {
+          "success": false,
+          "error": {
+            "code": "TOO_MANY_REQUESTS",
+            "message": "Too many active long-polling connections from this IP address",
+            "details": {
+              "reason": "per_ip_limit",
+              "maxConnectionsPerIp": 10,
+              "maxGlobalConnections": 1000,
+              "retryAfterSeconds": 15
+            },
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/poll → 503": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "SERVICE_UNAVAILABLE",
+            "message": "Service temporarily unavailable",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 200": {
+      "application/ld+json": {
+        "activeStream": {
+          "@context": "https://fluxora.dev/ns/v1",
+          "@type": "PaymentStream",
+          "@id": "https://fluxora.dev/streams/stream-abc123",
+          "identifier": "stream-abc123",
+          "sender": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+          "recipient": "GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN",
+          "depositAmount": "1000000.0000000",
+          "streamedAmount": "0.0000000",
+          "remainingAmount": "1000000.0000000",
+          "ratePerSecond": "0.0000116",
+          "startTime": 1700000000,
+          "endTime": 0,
+          "status": "active",
+          "contractId": "api-created",
+          "transactionHash": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b"
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 401": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "UNAUTHORIZED",
+            "message": "Authentication required to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 403": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "FORBIDDEN",
+            "message": "Insufficient permissions to access this resource",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 404": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_FOUND",
+            "message": "Resource not found",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 406": {
+      "application/json": {
+        "default": {
+          "success": false,
+          "error": {
+            "code": "NOT_ACCEPTABLE",
+            "message": "Content type specified in Accept header is not supported",
+            "requestId": "req_abc123"
+          }
+        }
+      }
+    },
+    "GET /api/streams/{id}/export.jsonld → 503": {
       "application/json": {
         "default": {
           "success": false,
@@ -2620,6 +3026,48 @@ export const openApiFixtures = {
     },
     "GET /api/streams/{id} → 304 Last-Modified": {
       "default": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "GET /api/streams/export → 200 Cache-Control": {
+      "default": "no-store"
+    },
+    "GET /api/streams/{id}/events → 200 Content-Type": {
+      "default": "text/event-stream"
+    },
+    "GET /api/streams/{id}/events → 200 Cache-Control": {
+      "default": "no-cache, no-transform"
+    },
+    "GET /api/streams/{id}/events → 200 Connection": {
+      "default": "keep-alive"
+    },
+    "GET /api/streams/{id}/events → 200 X-Accel-Buffering": {
+      "default": "no"
+    },
+    "GET /api/streams/{id}/events → 429 Retry-After": {
+      "default": 15
+    },
+    "GET /api/streams/{id}/poll → 429 Retry-After": {
+      "default": 15
+    },
+    "GET /api/streams/{id}/export.jsonld → 200 Content-Type": {
+      "default": "application/ld+json"
+    },
+    "GET /api/streams/{id}/export.jsonld → 200 Link": {
+      "default": "<https://fluxora.dev/ns/v1>; rel=\"http://www.w3.org/ns/json-ld#context\"; type=\"application/ld+json\""
+    },
+    "GET /api/streams/{id}/export.jsonld → 200 ETag": {
+      "default": "W/\"abc123...\""
+    },
+    "GET /api/streams/{id}/export.jsonld → 200 Last-Modified": {
+      "default": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "GET /api/streams/{id}/export.jsonld → 200 Cache-Control": {
+      "default": "public, max-age=300, stale-while-revalidate=60"
+    },
+    "GET /api/streams/{id}/export.jsonld → 304 ETag": {
+      "default": "W/\"abc123...\""
+    },
+    "GET /api/streams/{id}/export.jsonld → 304 Last-Modified": {
+      "default": "Thu, 01 Jan 2026 00:00:00 GMT"
     }
   },
   "schemas": {
@@ -2658,6 +3106,18 @@ export const openApiFixtures = {
     "StreamListPage.has_more": true,
     "StreamListPage.next_cursor": "eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWJjMTIzIn0",
     "StreamListPage.total": 42,
+    "StreamUpdateEnvelope.streamId": "stream-abc123",
+    "StreamUpdateEnvelope.eventId": "evt_000000000042",
+    "StreamUpdateEnvelope.correlationId": "req_abc123",
+    "SseCloseEvent.reason": "max_duration",
+    "SseErrorEvent.message": "Replay cursor no longer exists; resync from fromLedger",
+    "StreamJsonLd.@context": "https://fluxora.dev/ns/v1",
+    "StreamJsonLd.@id": "https://fluxora.dev/streams/stream-abc123",
+    "StreamJsonLd.identifier": "stream-abc123",
+    "StreamJsonLd.startTime": 1700000000,
+    "StreamJsonLd.endTime": 0,
+    "StreamJsonLd.contractId": "api-created",
+    "StreamJsonLd.transactionHash": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b",
     "TrustBoundary.actor": "Anonymous client",
     "TrustBoundary.description": "Unauthenticated public internet request.",
     "TrustBoundary.allowed": [
