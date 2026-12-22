@@ -2,6 +2,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import request from 'supertest';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ApiErrorCode, errorHandler } from '../../middleware/errorHandler.js';
+import { createStreamFromApi } from '../../db/repositories/streamApiQueries.js';
 import { getIdempotencyStore, resetStreamIdempotencyStore } from './state.js';
 import { registerWriteRoutes } from './write.js';
 
@@ -10,6 +11,10 @@ const RECIPIENT = 'GBDEVU63Y6NTHJQQZIKVTC23NWLQVP3WJ2RI2OTSJTNYOIGICST6DUXR';
 
 vi.mock('../../services/stellar-rpc.js', () => ({
   RpcFallbackExhaustedError: class extends Error {},
+}));
+
+vi.mock('../../db/repositories/streamApiQueries.js', () => ({
+  createStreamFromApi: vi.fn(),
 }));
 
 vi.mock('./guards.js', async (importOriginal) => ({
@@ -30,16 +35,43 @@ vi.mock('../../middleware/auth.js', () => {
   };
 });
 
-afterEach(resetStreamIdempotencyStore);
+afterEach(() => {
+  vi.clearAllMocks();
+  resetStreamIdempotencyStore();
+});
+
+function buildApp() {
+  const app = express();
+  const router = express.Router();
+  registerWriteRoutes(router);
+  app.use(express.json(), router, errorHandler);
+  return app;
+}
+
+function makeCreatedStream(id = 'stream-1') {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  return {
+    stream: {
+      id,
+      sender_address: SENDER,
+      recipient_address: RECIPIENT,
+      deposit_amount: '1000',
+      rate_per_second: '10',
+      status: 'active',
+      start_time: now,
+      end_time: null,
+      withdrawn_amount: '0',
+      created_at: now,
+      updated_at: now,
+    },
+  };
+}
 
 it('returns 409 CONFLICT and the retry hint for an in-flight stream request', async () => {
   const key = 'in-flight-stream';
   expect(await getIdempotencyStore().start(key, SENDER, 60)).toBe(true);
 
-  const app = express();
-  const router = express.Router();
-  registerWriteRoutes(router);
-  app.use(express.json(), router, errorHandler);
+  const app = buildApp();
 
   const response = await request(app)
     .post('/')
@@ -52,4 +84,61 @@ it('returns 409 CONFLICT and the retry hint for an in-flight stream request', as
     message: 'An identical request is already being processed',
     details: { hint: 'Retry after the in-flight request completes' },
   });
+});
+
+it('executes createStreamFromApi once for two parallel requests with the same key and returns 409 for the other', async () => {
+  let resolveCreate!: (value: ReturnType<typeof makeCreatedStream>) => void;
+  const createPromise = new Promise<ReturnType<typeof makeCreatedStream>>((resolve) => {
+    resolveCreate = resolve;
+  });
+
+  vi.mocked(createStreamFromApi).mockImplementation(() => createPromise as never);
+
+  const app = buildApp();
+  const payload = { sender: SENDER, recipient: RECIPIENT, depositAmount: '1000', ratePerSecond: '10' };
+
+  const req1 = request(app).post('/').set('Idempotency-Key', 'parallel-key').send(payload);
+  const req2 = request(app).post('/').set('Idempotency-Key', 'parallel-key').send(payload);
+
+  // Give both requests a tick to reach the handler before resolving the DB create
+  setTimeout(() => resolveCreate(makeCreatedStream('stream-parallel')), 25);
+
+  const [res1, res2] = await Promise.all([req1, req2]);
+  const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+
+  expect(statuses).toEqual([201, 409]);
+  expect(createStreamFromApi).toHaveBeenCalledTimes(1);
+
+  const conflictRes = res1.status === 409 ? res1 : res2;
+  expect(conflictRes.body.error).toMatchObject({
+    code: ApiErrorCode.CONFLICT,
+    message: 'An identical request is already being processed',
+    details: { hint: 'Retry after the in-flight request completes' },
+  });
+});
+
+it('releases the idempotency key when createStreamFromApi throws so the client can retry immediately', async () => {
+  vi.mocked(createStreamFromApi)
+    .mockRejectedValueOnce(new Error('transient db failure'))
+    .mockResolvedValueOnce(makeCreatedStream('stream-retry') as never);
+
+  const app = buildApp();
+  const payload = { sender: SENDER, recipient: RECIPIENT, depositAmount: '1000', ratePerSecond: '10' };
+
+  await request(app)
+    .post('/')
+    .set('Idempotency-Key', 'retry-after-fail')
+    .send(payload)
+    .expect(500);
+
+  expect(await getIdempotencyStore().get('retry-after-fail', SENDER)).toBeNull();
+
+  const retryRes = await request(app)
+    .post('/')
+    .set('Idempotency-Key', 'retry-after-fail')
+    .send(payload)
+    .expect(201);
+
+  expect(retryRes.body.data.id).toBe('stream-retry');
+  expect(createStreamFromApi).toHaveBeenCalledTimes(2);
 });

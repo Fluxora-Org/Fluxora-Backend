@@ -131,6 +131,13 @@ export interface IdempotencyStore<T = unknown> {
    */
   set(key: string, tenantId: string, entry: IdempotentEntry<T>, ttlSeconds: number): Promise<void>;
 
+  /**
+   * Release an in-flight reservation acquired by `start()`.
+   * Only deletes the entry if it is still `in_progress` for the given tenant;
+   * a completed response is never removed. Silently no-ops on Redis unavailability.
+   */
+  release(key: string, tenantId: string): Promise<void>;
+
   /** Release any external resources (e.g. Redis connection) held by this store. */
   close(): Promise<void>;
 }
@@ -263,6 +270,30 @@ export class RedisIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     }
   }
 
+  async release(key: string, tenantId: string): Promise<void> {
+    const fullKey = this.buildKey(key, tenantId);
+    try {
+      if (this.client.delIfValue) {
+        await this.client.delIfValue(fullKey, 'IN_PROGRESS');
+      } else {
+        const current = await this.client.get(fullKey);
+        if (current === 'IN_PROGRESS') {
+          await this.client.del(fullKey);
+        }
+      }
+      this.onStateChange?.(true);
+    } catch (err) {
+      this.onStateChange?.(false);
+      this.logger.warn('Idempotency store: Redis release failed — reservation will expire via TTL', correlationStore.getStore(), {
+        operation: 'release',
+        keyLength: key.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.expiryByKey.delete(fullKey);
+    }
+  }
+
   async close(): Promise<void> {
     await this.client.close();
   }
@@ -282,6 +313,7 @@ export class NoOpIdempotencyStore<T = unknown> implements IdempotencyStore<T> {
     return null;
   }
   async set(_key: string, _tenantId: string, _entry: IdempotentEntry<T>, _ttlSeconds: number): Promise<void> {}
+  async release(_key: string, _tenantId: string): Promise<void> {}
   async close(): Promise<void> {}
 }
 
@@ -326,6 +358,14 @@ export class InMemoryIdempotencyStore<T = unknown> implements IdempotencyStore<T
       ? existing.expiresAt
       : now + ttlSeconds * 1000;
     this.store.set(fullKey, { entry, expiresAt });
+  }
+
+  async release(key: string, tenantId: string): Promise<void> {
+    const fullKey = this.buildKey(key, tenantId);
+    const existing = this.store.get(fullKey);
+    if (existing?.entry === 'in_progress') {
+      this.store.delete(fullKey);
+    }
   }
 
   clear(): void {
