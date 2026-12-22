@@ -13,7 +13,9 @@ import {
 } from '../state/adminState.js';
 import { z } from 'zod';
 import { formatZodIssues } from '../validation/schemas.js';
-import { streamRepository } from '../db/repositories/streamRepository.js';
+import { streamRepository, StatusConflictError } from '../db/repositories/streamRepository.js';
+import { PoolExhaustedError } from '../db/pool.js';
+import { logger } from '../lib/logger.js';
 import { createApiKey, rotateApiKey, revokeApiKey, listApiKeys } from '../lib/apiKey.js';
 import { recordAuditEvent, recordAuditEventToDb } from '../lib/auditLog.js';
 import { getStreamHub } from '../ws/hub.js';
@@ -409,6 +411,45 @@ const bulkActionSchema = z.object({
     .max(500, 'Batch size exceeds limit of 500'),
 });
 
+type BulkActionErrorCode = 'CONFLICT' | 'NOT_FOUND' | 'SERVICE_UNAVAILABLE' | 'INTERNAL_ERROR';
+
+interface BulkActionItemError {
+  code: BulkActionErrorCode;
+  message: string;
+}
+
+function mapBulkActionError(err: unknown): BulkActionItemError {
+  if (
+    err instanceof StatusConflictError ||
+    (err instanceof Error && err.name === 'StatusConflictError')
+  ) {
+    return {
+      code: 'CONFLICT',
+      message: 'Stream status conflict.',
+    };
+  }
+  if (
+    err instanceof PoolExhaustedError ||
+    (err instanceof Error && err.name === 'PoolExhaustedError')
+  ) {
+    return {
+      code: 'SERVICE_UNAVAILABLE',
+      message: 'Service temporarily unavailable. Please try again later.',
+    };
+  }
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  if (/not found/i.test(rawMessage)) {
+    return {
+      code: 'NOT_FOUND',
+      message: 'Stream not found.',
+    };
+  }
+  return {
+    code: 'INTERNAL_ERROR',
+    message: 'An internal error occurred while processing this item.',
+  };
+}
+
 /**
  * POST /api/admin/streams/bulk-actions
  * Accepts a batch of { streamId, action } pairs and applies them atomically via repository updates.
@@ -437,7 +478,7 @@ adminRouter.post('/streams/bulk-actions', async (req, res) => {
     streamId: string;
     action: string;
     status: 'success' | 'failed';
-    error?: string;
+    error?: BulkActionItemError;
   }> = [];
   let successCount = 0;
   let failureCount = 0;
@@ -460,14 +501,32 @@ adminRouter.post('/streams/bulk-actions', async (req, res) => {
         });
       }
 
+      recordAuditEvent('ADMIN_BULK_ACTION', 'stream', item.streamId, requestId, {
+        action: item.action,
+        streamId: item.streamId,
+        outcome: 'success',
+      });
       results.push({ streamId: item.streamId, action: item.action, status: 'success' });
       successCount++;
     } catch (err) {
+      const mappedError = mapBulkActionError(err);
+      logger.error('Admin bulk action item failed', requestId, {
+        streamId: item.streamId,
+        action: item.action,
+        errorCode: mappedError.code,
+        rawError: err instanceof Error ? err.message : String(err),
+      });
+      recordAuditEvent('ADMIN_BULK_ACTION', 'stream', item.streamId, requestId, {
+        action: item.action,
+        streamId: item.streamId,
+        outcome: 'failed',
+        errorCode: mappedError.code,
+      });
       results.push({
         streamId: item.streamId,
         action: item.action,
         status: 'failed',
-        error: err instanceof Error ? err.message : String(err),
+        error: mappedError,
       });
       failureCount++;
     }
