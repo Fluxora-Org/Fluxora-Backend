@@ -33,6 +33,8 @@ import { addShutdownHook, gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
 import { webhookDispatcher } from './webhooks/service.js';
 import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
+import { createStreamHub, getStreamHub } from './ws/hub.js';
+import { defaultIndexerEventStore } from './indexer/ingestion.js';
 import { checkAdminStatePersistence } from './state/adminState.js';
 import {
   captureStartupEnvSnapshot,
@@ -347,6 +349,19 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       void startGrpcGatewayIfEnabled((gatewayServer) => {
         addShutdownHook(() => stopGrpcGatewayServer(gatewayServer));
       });
+      // Attach the WebSocket hub to the HTTP server immediately after bind so
+      // that /ws/streams upgrade requests are handled from the first connection.
+      // Guard with getStreamHub() so a reload (SIGHUP) or test double-import
+      // cannot attach a second hub to the same server.
+      if (!getStreamHub()) {
+        createStreamHub(server!, {
+          eventStore: defaultIndexerEventStore,
+        });
+        logger.info('ws:hub:attached', undefined, {
+          path: '/ws/streams',
+          eventStore: defaultIndexerEventStore.kind,
+        });
+      }
 
       // Indexer startup runs asynchronously after server is listening.
       // Mark each stage ready as it completes, then mark the service fully ready.

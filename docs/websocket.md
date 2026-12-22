@@ -34,6 +34,32 @@ Every tunable is declared in the validated environment schema
 reads `process.env` itself and its defaults cannot drift from
 `docs/env-reference.md`.
 
+## Hub attachment
+
+`createStreamHub(server, options)` is called once in `src/index.ts`, immediately
+after `app.listen()` returns the `http.Server` handle.  The call is guarded by
+`getStreamHub()` so a hot-reload (SIGHUP) or a test that imports the module
+twice cannot attach a second hub to the same server.
+
+```ts
+// src/index.ts (simplified)
+server = app.listen(cfg.port, () => {
+  if (!getStreamHub()) {
+    createStreamHub(server!, { eventStore: defaultIndexerEventStore });
+  }
+  // …
+});
+```
+
+The `eventStore` option receives `defaultIndexerEventStore` (the
+`InMemoryContractEventStore` singleton from `src/indexer/ingestion.ts`).  In
+production the indexer route replaces that store with the durable
+`PostgresContractEventStore` via `indexerIngestionService.setStore(store)`;
+the hub's `setEventStore()` method can be called at that point to point replay
+at the upgraded store.  The graceful-shutdown hook for the hub is registered by
+`src/app.ts` and runs in the correct order relative to HTTP and DB draining
+(see the **Graceful Shutdown** section below).
+
 ## Connection Handshake
 
 During the initial upgrade handshake, clients can optionally filter stream updates by specifying query parameters in the connection URL:
