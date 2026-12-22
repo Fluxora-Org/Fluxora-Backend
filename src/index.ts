@@ -51,6 +51,14 @@ import { logActiveLogLevel, setLogLevel } from './config/logger.js';
 import { probeStartupDependencies, createBoundedHealthCheckManager } from './config/health.js';
 import { registerTracingShutdownHook } from './tracing/index.js';
 import { checkPendingMigrations } from './db/migrate.js';
+import {
+  createPostgresChecker,
+  createRedisChecker,
+  createStellarRpcChecker,
+  createDisabledChecker,
+  type StellarRpcClient,
+} from './health/checkers.js';
+import { getPool } from './db/pool.js';
 import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
 import { getPool } from './db/pool.js';
@@ -238,7 +246,63 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
 
     void checkAdminStatePersistence();
 
-    // Initialize health check manager with explicit bounded timeouts for /health/ready
+    // ── Real readiness checkers (issue #2133) ─────────────────────────────
+    // /health/ready must reflect the live state of each dependency, so build
+    // real checkers from the pool, a Redis client and Stellar RPC with the
+    // per-dependency timeouts resolved from config.
+    const postgresHealthTimeoutMs =
+      cfg.healthCheckPostgresTimeoutMs ?? cfg.healthCheckTimeoutMs;
+    const redisHealthTimeoutMs =
+      cfg.healthCheckRedisTimeoutMs ?? cfg.healthCheckTimeoutMs;
+    const stellarHealthTimeoutMs =
+      cfg.healthCheckStellarTimeoutMs ?? cfg.healthCheckTimeoutMs;
+
+    let redisHealthClient: { ping(): Promise<string>; on(event: 'error', listener: () => void): unknown } | null = null;
+    if (cfg.redisEnabled) {
+      const { Redis } = await import('ioredis');
+      const client = new Redis(cfg.redisUrl, {
+        lazyConnect: true,
+        connectTimeout: redisHealthTimeoutMs,
+        maxRetriesPerRequest: 0,
+        enableReadyCheck: false,
+      });
+      // Connection errors surface through the health check result, not as
+      // unhandled EventEmitter errors.
+      client.on('error', () => { /* reported by createRedisChecker */ });
+      redisHealthClient = client;
+    }
+
+    const stellarRpcHealthClient: StellarRpcClient = {
+      async getLatestLedger(): Promise<{ sequence: number }> {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), cfg.stellarRpcTimeout);
+        try {
+          const response = await fetch(cfg.stellarRpcUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'getLatestLedger',
+              params: {},
+            }),
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            throw new Error(`Stellar RPC responded with HTTP ${response.status}`);
+          }
+          const json = (await response.json()) as { result?: { sequence?: number } };
+          if (typeof json.result?.sequence !== 'number') {
+            throw new TypeError('Stellar RPC returned an invalid ledger response');
+          }
+          return { sequence: json.result.sequence };
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      },
+    };
+
+    // Initialize health check manager with real per-dependency checkers.
     app.locals.healthManager = createBoundedHealthCheckManager({
       healthCheckTimeoutMs: cfg.healthCheckTimeoutMs,
       healthCheckPostgresTimeoutMs: cfg.healthCheckPostgresTimeoutMs,
@@ -258,6 +322,11 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
           // Stellar RPC is a soft dependency: report degradation without blocking readiness.
           blocking: false,
         }),
+        createPostgresChecker(() => getPool(), { timeoutMs: postgresHealthTimeoutMs }),
+        redisHealthClient
+          ? createRedisChecker(() => redisHealthClient!, { timeoutMs: redisHealthTimeoutMs })
+          : createDisabledChecker('redis', { timeoutMs: redisHealthTimeoutMs }),
+        createStellarRpcChecker(() => stellarRpcHealthClient, { timeoutMs: stellarHealthTimeoutMs }),
       ],
     });
 
