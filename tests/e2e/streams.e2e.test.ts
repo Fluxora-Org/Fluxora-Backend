@@ -132,8 +132,7 @@ describe('Stream lifecycle e2e', () => {
 
   // ── Create stream ─────────────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — live create fails with Postgres 'Illegal argument to function' in streamRepository.upsertStream on a freshly migrated DB
-  it.skip('POST /api/streams creates a stream and returns 201', async () => {
+  it('POST /api/streams creates a stream and returns 201', async () => {
     const res = await agent.post('/api/streams').set('Authorization', authHeader).set('Idempotency-Key', idempotencyKey()).send({
       sender: SENDER,
       recipient: RECIPIENT,
@@ -159,8 +158,7 @@ describe('Stream lifecycle e2e', () => {
 
   // ── Idempotency replay ────────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — depends on live create, which fails with Postgres 'Illegal argument to function' on a freshly migrated DB
-  it.skip('POST /api/streams with same Idempotency-Key replays 201', async () => {
+  it('POST /api/streams with same Idempotency-Key replays 201', async () => {
     const key = idempotencyKey();
     const body = {
       sender: SENDER,
@@ -233,8 +231,7 @@ describe('Stream lifecycle e2e', () => {
 
   // ── Cancel stream ─────────────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — depends on live create; cancel of a missing stream returns 404
-  it.skip('DELETE /api/streams/:id cancels the stream', async () => {
+  it('DELETE /api/streams/:id cancels the stream', async () => {
     const res = await agent.delete(`/api/streams/${createdStreamId}`).set('Authorization', authHeader);
     // 200 on success, or 401 if auth is required — both are acceptable
     // depending on whether JWT_SECRET is configured in the test environment.
