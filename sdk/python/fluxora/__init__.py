@@ -5,7 +5,7 @@ Fluxora Python Client SDK
 Typed client library for consuming Fluxora HTTP API services.
 """
 
-from .client import FluxoraClient
+from .client import FluxoraClient, RetryConfig
 from .pagination import StreamPaginator
 from .idempotency import generate_idempotency_key, canonicalize_body, hash_body
 from .exceptions import (
@@ -38,6 +38,7 @@ __version__ = "1.0.0"
 
 __all__ = [
     "FluxoraClient",
+    "RetryConfig",
     "StreamPaginator",
     "generate_idempotency_key",
     "canonicalize_body",
