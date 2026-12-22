@@ -397,7 +397,16 @@ describe('InMemoryContractEventStore — unit', () => {
 describe('PostgresContractEventStore — unit (mock client)', () => {
   function makeMockClient(rows: unknown[] = []) {
     return {
-      query: async <T>(_sql: string, _values?: unknown[]) => ({ rows: rows as T[], rowCount: rows.length }),
+      query: async <T>(sql: string, values?: unknown[]) => {
+        // insertMany issues one INSERT ... RETURNING event_id per event;
+        // echo back a row only when the requested event_id is in `rows`.
+        if (sql.includes('INSERT INTO')) {
+          const wanted = values?.[0];
+          const matched = rows.filter((r) => (r as { event_id?: string }).event_id === wanted);
+          return { rows: matched as T[], rowCount: matched.length };
+        }
+        return { rows: rows as T[], rowCount: rows.length };
+      },
     };
   }
 
@@ -453,6 +462,29 @@ describe('PostgresContractEventStore — unit (mock client)', () => {
     expect(capturedSql).toContain('DELETE');
     expect(capturedSql).toContain('ledger >= $1');
     expect(capturedValues).toEqual([101]);
+  });
+
+  it('rollbackBeforeLedger evicts dedup claims in the same statement (#2107)', async () => {
+    let capturedSql = '';
+    let capturedValues: unknown[] = [];
+    let callCount = 0;
+    const client = {
+      query: async (sql: string, values?: unknown[]) => {
+        callCount += 1;
+        capturedSql = sql;
+        capturedValues = values ?? [];
+        return { rows: [] };
+      },
+    };
+    const store = new PostgresContractEventStore(client);
+    await store.rollbackBeforeLedger(202);
+    expect(callCount).toBe(1);
+    expect(capturedSql).toContain('WITH removed AS');
+    expect(capturedSql).toContain('DELETE FROM contract_events');
+    expect(capturedSql).toContain('RETURNING event_id');
+    expect(capturedSql).toContain('DELETE FROM contract_event_dedup');
+    expect(capturedSql).toContain('USING removed');
+    expect(capturedValues).toEqual([202]);
   });
 
   it('getLedgerHash returns null when no rows returned', async () => {
