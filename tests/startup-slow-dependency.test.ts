@@ -114,7 +114,7 @@ describe('Startup with Slow Dependency', () => {
     // Now requests should be accepted
     res = await request(app).get('/');
     expect(res.status).toBe(200);
-    expect(res.body.name).toBe('Fluxora API');
+    expect(res.body.data.name).toBe('Fluxora API');
   });
 
   it('should not accept POST requests during startup', async () => {
@@ -171,7 +171,7 @@ describe('Startup with Slow Dependency', () => {
     // All should succeed
     for (const res of successResults) {
       expect(res.status).toBe(200);
-      expect(res.body.name).toBe('Fluxora API');
+      expect(res.body.data.name).toBe('Fluxora API');
     }
   });
 

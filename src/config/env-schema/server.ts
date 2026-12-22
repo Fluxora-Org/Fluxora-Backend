@@ -140,6 +140,14 @@ export const serverEnvSchema = {
   ),
   /** Milliseconds to wait for each SSE connection to drain during shutdown before force-closing. @default 30000 */
   SSE_DRAIN_TIMEOUT_MS: integerEnv('SSE_DRAIN_TIMEOUT_MS', 1_000, 60_000).default(30_000),
+  /**
+   * Milliseconds `gracefulShutdown` waits for in-flight HTTP requests to drain
+   * before force-closing the listener. Align it with the orchestrator's grace
+   * period (e.g. Kubernetes `terminationGracePeriodSeconds`) and leave headroom
+   * for the teardown hooks that run after the drain.
+   * @default 30000
+   */
+  SHUTDOWN_TIMEOUT_MS: integerEnv('SHUTDOWN_TIMEOUT_MS', 1_000, 300_000).default(30_000),
 
   /** Run the chain-indexing loop inside this process. @default false */
   INDEXER_ENABLED: booleanEnv().default(false),

@@ -191,18 +191,11 @@ describe('API Key Scopes & getApiKeyRecord', () => {
   });
 
   describe('POST /api/streams with API key', () => {
-    it('should deny request with API key missing streams:write scope', async () => {
-      // POST is gated by both `requireAuth` (a JWT principal) and
-      // `requireScope('streams:write')`. Attach an operator JWT so the
-      // request clears `requireAuth` and actually reaches the scope check —
-      // requireScope() prefers API-key scopes over JWT permissions once a
-      // key is present, so the read-only key is what triggers the 403 here.
-      const jwt = generateToken({ address: 'GOPERATOR000000000000000000000000000000000000', role: 'operator' });
+    it('should deny request with API key missing streams:write scope (without requiring a JWT)', async () => {
       const apiKey = await createApiKey('read-only-key', ['streams:read']);
 
       const response = await request(app)
         .post('/api/streams')
-        .set('Authorization', `Bearer ${jwt}`)
         .set('X-API-Key', apiKey.key)
         .set('Idempotency-Key', 'test-key-1')
         .send({
@@ -217,6 +210,26 @@ describe('API Key Scopes & getApiKeyRecord', () => {
       expect(response.status).toBe(403);
       expect(response.body.error?.code).toBe('FORBIDDEN');
       expect(response.body.error?.message).toContain('scopes');
+    });
+
+    it('should reject mixed credentials (both JWT and API key) with 400 AMBIGUOUS_CREDENTIALS', async () => {
+      const jwt = generateToken({ address: 'GOPERATOR000000000000000000000000000000000000', role: 'operator' });
+      const apiKey = await createApiKey('write-key', ['streams:write']);
+
+      const response = await request(app)
+        .post('/api/streams')
+        .set('Authorization', `Bearer ${jwt}`)
+        .set('X-API-Key', apiKey.key)
+        .set('Idempotency-Key', 'test-key-mixed')
+        .send({
+          sender: 'GAAAA...',
+          recipient: 'GBBBB...',
+          amount: '1000.00',
+          rate_per_second: '10.50',
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error?.code).toBe('AMBIGUOUS_CREDENTIALS');
     });
 
     it('should allow request with API key having streams:write scope', async () => {
@@ -240,19 +253,28 @@ describe('API Key Scopes & getApiKeyRecord', () => {
   });
 
   describe('DELETE /api/streams/:id with API key', () => {
-    it('should deny request with API key missing streams:write scope', async () => {
-      // Same reasoning as the POST case above: DELETE also requires
-      // `requireAuth`, so a JWT is needed to reach the scope check at all.
-      const jwt = generateToken({ address: 'GOPERATOR000000000000000000000000000000000000', role: 'operator' });
+    it('should deny request with API key missing streams:write scope (without requiring a JWT)', async () => {
       const apiKey = await createApiKey('read-only-key', ['streams:read']);
+
+      const response = await request(app)
+        .delete('/api/streams/stream-123')
+        .set('X-API-Key', apiKey.key);
+
+      expect(response.status).toBe(403);
+      expect(response.body.error?.code).toBe('FORBIDDEN');
+    });
+
+    it('should reject mixed credentials on DELETE with 400 AMBIGUOUS_CREDENTIALS', async () => {
+      const jwt = generateToken({ address: 'GOPERATOR000000000000000000000000000000000000', role: 'operator' });
+      const apiKey = await createApiKey('write-key', ['streams:write']);
 
       const response = await request(app)
         .delete('/api/streams/stream-123')
         .set('Authorization', `Bearer ${jwt}`)
         .set('X-API-Key', apiKey.key);
 
-      expect(response.status).toBe(403);
-      expect(response.body.error?.code).toBe('FORBIDDEN');
+      expect(response.status).toBe(400);
+      expect(response.body.error?.code).toBe('AMBIGUOUS_CREDENTIALS');
     });
 
     it('should allow request with API key having streams:write scope', async () => {

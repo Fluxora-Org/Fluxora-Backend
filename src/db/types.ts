@@ -311,3 +311,23 @@ export interface StreamEventReplayResult {
    */
   nextCursor?: string;
 }
+
+/**
+ * A durable replay progress checkpoint stored in `replay_checkpoints`.
+ *
+ * Written by `PostgresContractEventStore.saveCheckpoint` and read back by
+ * `getCheckpoint`; `lastCommittedOffset` only ever advances (the upsert uses
+ * `GREATEST`) so a crash-recovery retry resumes from the last committed batch.
+ */
+export interface ReplayCheckpointRecord {
+  /** Opaque identifier of the replay cursor (primary key) */
+  cursorId: string;
+  /** Total number of rows in the replay */
+  total: number;
+  /** Offset of the last fully committed batch; never negative */
+  lastCommittedOffset: number;
+  /** Whether the replay is still running or has completed */
+  status: 'in-progress' | 'completed';
+  /** ISO-8601 timestamp of the last checkpoint write */
+  updatedAt: string;
+}
