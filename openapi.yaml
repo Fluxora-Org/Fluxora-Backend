@@ -543,6 +543,101 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/streams/{streamId}/events:
+    get:
+      summary: Subscribe to stream updates using Server-Sent Events
+      description: >-
+        Opens a text/event-stream connection for live stream updates. Send the
+        Last-Event-ID header to resume after an event. Update frames use the
+        stream_update event name and include an id; close frames indicate a
+        bounded connection rotation; error frames may report STALE_CURSOR after
+        the HTTP response has started. Clients should reconnect with the latest
+        event ID and resync from a trusted checkpoint when the cursor is stale.
+        The Accept header must include application/json as well as
+        text/event-stream to pass API content negotiation. An API key with the
+        streams:read scope is required; when WS_AUTH_REQUIRED is enabled, a
+        valid Bearer token is additionally required by the realtime policy.
+      operationId: subscribeStreamEvents
+      tags:
+        - Streams
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: Stream identifier
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Event ID after which replay should resume (maximum 200 printable ASCII characters).
+          schema:
+            type: string
+            maxLength: 200
+      responses:
+        '200':
+          description: Server-Sent Events stream; control and update events use standard SSE framing.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |-
+                retry: 5000
+
+                id: evt-101
+                event: stream_update
+                data: {"type":"stream_update","streamId":"stream-123","eventId":"evt-101","payload":{"status":"active"}}
+
+        '400':
+          description: Invalid Last-Event-ID value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Principal does not have streams:read scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: SSE connection limit exceeded; retry after the indicated delay
+          headers:
+            Retry-After:
+              description: Minimum delay in seconds before retrying
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: Database query timed out before the SSE response started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/streams/{streamId}/poll:
     get:
       summary: Long-polling fallback for real-time stream updates
@@ -1821,6 +1916,11 @@ components:
               nullable: true
 
   securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API key with the required streams:read scope.
     BearerAuth:
       type: http
       scheme: bearer

@@ -176,6 +176,7 @@ describe('SDK File Structure', () => {
     'fluxora/pagination.py',
     'fluxora/models.py',
     'fluxora/client.py',
+    'fluxora/sse.py',
     'fluxora/py.typed',
   ];
 
@@ -252,6 +253,12 @@ describe('README.md', () => {
     expect(content).toContain('IdempotencyConflictError');
   });
 
+  it('documents resumable SSE subscriptions', () => {
+    expect(content).toContain('subscribe_stream_events');
+    expect(content).toContain('Last-Event-ID');
+    expect(content).toContain('StaleCursorError');
+  });
+
   it('includes installation instructions', () => {
     expect(content).toContain('pip install');
   });
@@ -279,6 +286,7 @@ describe('fluxora/__init__.py', () => {
     'ApiError',
     'IdempotencyConflictError',
     'ValidationError',
+    'StaleCursorError',
   ];
 
   for (const sym of publicSymbols) {
@@ -346,6 +354,11 @@ describe('fluxora/exceptions.py', () => {
 
   it('defines ValidationError(FluxoraError)', () => {
     expect(content).toContain('class ValidationError(FluxoraError):');
+  });
+
+  it('defines typed StaleCursorError', () => {
+    expect(content).toContain('class StaleCursorError(FluxoraError):');
+    expect(content).toContain('code = "STALE_CURSOR"');
   });
 
   it('uses Optional type annotations', () => {
@@ -664,6 +677,12 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('def get_stream(');
       expect(content).toContain('f"/api/streams/{stream_id}"');
       expect(content).toContain('def get_stream(self, stream_id: str) -> Stream');
+    });
+
+    it('subscribe_stream_events() resumes with Last-Event-ID and authenticated SSE headers', () => {
+      expect(content).toContain('def subscribe_stream_events(self, stream_id: str, last_event_id: Optional[str] = None)');
+      expect(content).toContain('iter_sse_events(url, headers, last_event_id, self.timeout)');
+      expect(content).toContain('headers["X-API-Key"] = self.api_key');
     });
 
     it('poll_stream_events() supports since and timeout params', () => {

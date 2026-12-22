@@ -16,6 +16,7 @@ from typing import Optional, Dict, Any, Union, List, cast
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
+from typing import Optional, Dict, Any, Union, List, Iterator
 
 from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
@@ -31,6 +32,7 @@ from .models import (
     StreamListResponse,
 )
 from .pagination import StreamPaginator
+from .sse import iter_sse_events
 
 
 @dataclass
@@ -488,6 +490,25 @@ class FluxoraClient:
         )
 
     def get_stream(self, stream_id: str) -> Stream:
+    def subscribe_stream_events(self, stream_id: str, last_event_id: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+        """Subscribe to the resumable SSE stream and yield update envelopes.
+
+        Close the returned generator to release its active urllib response.
+        A stale replay cursor raises :class:`StaleCursorError` so callers can
+        resync from a trusted checkpoint.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        headers = dict(self.headers)
+        headers["Accept"] = "text/event-stream, application/json"
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        url = f"{self.base_url}/api/streams/{urllib.parse.quote(stream_id, safe='')}/events"
+        return iter_sse_events(url, headers, last_event_id, self.timeout)
+
+    def get_stream(self, stream_id: str) -> Dict[str, Any]:
         """GET /api/streams/{streamId} - Get stream details by ID."""
         response = self._request("GET", f"/api/streams/{stream_id}")
         data = response.get("data", response)

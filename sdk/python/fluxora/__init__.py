@@ -13,6 +13,7 @@ from .exceptions import (
     ApiError,
     IdempotencyConflictError,
     ValidationError,
+    StaleCursorError,
 )
 from .fixtures import OPENAPI_FIXTURES
 from .models import (
@@ -48,6 +49,7 @@ __all__ = [
     "ApiError",
     "IdempotencyConflictError",
     "ValidationError",
+    "StaleCursorError",
     "OPENAPI_FIXTURES",
     "AcceptedResponse",
     "CancelStreamResponse",

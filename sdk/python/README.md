@@ -11,6 +11,8 @@ Typed Python client for the Fluxora HTTP API generated directly from `openapi.ya
 - **Privacy Consent API**: `get_privacy_policy`, `get_privacy_retention`, `put_privacy_consent`, and `get_privacy_consent` match the TypeScript SDK's privacy surface exactly.
 - **Complete Endpoint Coverage**: Supports streams, privacy, webhooks, auth, health monitoring, and internal operational routes.
 - **Consistent Return Shapes**: `get_stream` and consent calls unwrap envelope data to match the TypeScript SDK, so both SDKs return the same object shapes.
+- **Resumable SSE subscriptions**: Reconnects with `Last-Event-ID`, bounded backoff, and typed stale-cursor errors.
+- **Complete Endpoint Coverage**: Supports streams, webhooks, auth, health monitoring, and internal operational routes.
 - **NatSpec / Docstrings**: Full type annotations and Sphinx/Google style docstrings on all methods and models.
 
 ## Migration from v0.1.x
@@ -111,6 +113,9 @@ consent = client.get_privacy_consent(
 )
 print(consent["updated_at"])
 ```
+## Server-Sent Events
+
+`client.subscribe_stream_events(stream_id, last_event_id=None)` yields parsed `stream_update` envelopes and reconnects using the latest `Last-Event-ID`. It sends the configured API-key/Bearer headers, observes the server retry directive and HTTP `Retry-After`, and applies bounded jitter/backoff. Close the returned generator to stop and release the active response. A stale replay cursor raises `StaleCursorError` (`STALE_CURSOR`); resync from a trusted checkpoint before subscribing again. The request accepts both `text/event-stream` and `application/json` to satisfy API content negotiation.
 
 ## Handling Idempotency Conflicts
 

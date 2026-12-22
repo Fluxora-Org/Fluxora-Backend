@@ -178,6 +178,15 @@ export class TimeoutError extends FluxoraClientError {
     this.requestId = requestId;
     this.method = method;
     this.path = path;
+/** Raised when an SSE replay cursor has expired and the caller must resync. */
+export class StaleCursorError extends FluxoraClientError {
+  public readonly code = 'STALE_CURSOR' as const;
+  public readonly cursor?: string;
+
+  constructor(message = 'SSE replay cursor is stale; resync from a trusted checkpoint', cursor?: string) {
+    super(message);
+    this.name = 'StaleCursorError';
+    this.cursor = cursor;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }

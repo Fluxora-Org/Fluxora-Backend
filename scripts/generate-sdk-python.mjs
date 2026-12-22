@@ -428,6 +428,8 @@ Typed Python client for the Fluxora HTTP API generated directly from \`openapi.y
 - **Privacy Consent API**: \`get_privacy_policy\`, \`get_privacy_retention\`, \`put_privacy_consent\`, and \`get_privacy_consent\` match the TypeScript SDK's privacy surface exactly.
 - **Complete Endpoint Coverage**: Supports streams, privacy, webhooks, auth, health monitoring, and internal operational routes.
 - **Consistent Return Shapes**: \`get_stream\` and consent calls unwrap envelope data to match the TypeScript SDK, so both SDKs return the same object shapes.
+- **Resumable SSE subscriptions**: Reconnects with \`Last-Event-ID\`, bounded backoff, and typed stale-cursor errors.
+- **Complete Endpoint Coverage**: Supports streams, webhooks, auth, health monitoring, and internal operational routes.
 - **NatSpec / Docstrings**: Full type annotations and Sphinx/Google style docstrings on all methods and models.
 
 ## Migration from v0.1.x
@@ -528,6 +530,9 @@ consent = client.get_privacy_consent(
 )
 print(consent["updated_at"])
 \`\`\`
+## Server-Sent Events
+
+\`client.subscribe_stream_events(stream_id, last_event_id=None)\` yields parsed \`stream_update\` envelopes and reconnects using the latest \`Last-Event-ID\`. It sends the configured API-key/Bearer headers, observes the server retry directive and HTTP \`Retry-After\`, and applies bounded jitter/backoff. Close the returned generator to stop and release the active response. A stale replay cursor raises \`StaleCursorError\` (\`STALE_CURSOR\`); resync from a trusted checkpoint before subscribing again. The request accepts both \`text/event-stream\` and \`application/json\` to satisfy API content negotiation.
 
 ## Handling Idempotency Conflicts
 
@@ -603,6 +608,7 @@ from .exceptions import (
     ApiError,
     IdempotencyConflictError,
     ValidationError,
+    StaleCursorError,
 )
 from .fixtures import OPENAPI_FIXTURES
 from .models import (
@@ -622,6 +628,7 @@ __all__ = [
     "ApiError",
     "IdempotencyConflictError",
     "ValidationError",
+    "StaleCursorError",
     "OPENAPI_FIXTURES",
 ${modelExports}
 ]
@@ -692,6 +699,16 @@ class IdempotencyConflictError(ApiError):
 class ValidationError(FluxoraError):
     """Raised when client-side input validation fails prior to HTTP dispatch."""
     pass
+
+
+class StaleCursorError(FluxoraError):
+    """Raised when an SSE replay cursor is stale and the caller must resync."""
+    code = "STALE_CURSOR"
+
+    def __init__(self, message: str, cursor: Optional[str] = None):
+        super().__init__(message)
+        self.message = message
+        self.cursor = cursor
 `;
 
   // 5. fluxora/idempotency.py
@@ -950,6 +967,7 @@ class StreamPaginator(Generic[T]):
   files['fluxora/models.py'] = generatePythonModels(spec);
 
   // 8. fluxora/client.py
+  files['fluxora/sse.py'] = fs.readFileSync(path.join(ROOT_DIR, 'scripts/sdk-templates/sse.py'), 'utf8');
   files['fluxora/client.py'] = `"""
 Fluxora HTTP Client
 ~~~~~~~~~~~~~~~~~~~
@@ -968,6 +986,7 @@ from typing import Optional, Dict, Any, Union, List, cast
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
+from typing import Optional, Dict, Any, Union, List, Iterator
 
 from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
@@ -983,6 +1002,7 @@ from .models import (
     StreamListResponse,
 )
 from .pagination import StreamPaginator
+from .sse import iter_sse_events
 
 
 @dataclass
@@ -1440,6 +1460,25 @@ class FluxoraClient:
         )
 
     def get_stream(self, stream_id: str) -> Stream:
+    def subscribe_stream_events(self, stream_id: str, last_event_id: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+        """Subscribe to the resumable SSE stream and yield update envelopes.
+
+        Close the returned generator to release its active urllib response.
+        A stale replay cursor raises :class:\`StaleCursorError\` so callers can
+        resync from a trusted checkpoint.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        headers = dict(self.headers)
+        headers["Accept"] = "text/event-stream, application/json"
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        url = f"{self.base_url}/api/streams/{urllib.parse.quote(stream_id, safe='')}/events"
+        return iter_sse_events(url, headers, last_event_id, self.timeout)
+
+    def get_stream(self, stream_id: str) -> Dict[str, Any]:
         """GET /api/streams/{streamId} - Get stream details by ID."""
         response = self._request("GET", f"/api/streams/{stream_id}")
         data = response.get("data", response)
