@@ -53,14 +53,22 @@ import { registerTracingShutdownHook } from './tracing/index.js';
 import { checkPendingMigrations } from './db/migrate.js';
 import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
+import { getPool } from './db/pool.js';
+import { sanitiseErrorMessage } from './health/checkers.js';
 import {
   recordConfigReloadFailure,
   recordConfigReloadSuccess,
 } from './metrics.js';
 import {
+  createDegradedDependencyChecker,
+  getReadinessSnapshot,
   markDependenciesReady,
+  markDependencyDegraded,
+  markPoolDegraded,
   markPoolReady,
+  markRedisDegraded,
   markRedisReady,
+  markIndexerDegraded,
   markIndexerReady,
   markReady,
 } from './startup/readiness.js';
@@ -202,7 +210,7 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       }
     };
 
-    await probeStartupDependencies({
+    const probeResults = await probeStartupDependencies({
       probes: [
         { name: 'postgres',    tier: 'hard', probe: postgresProbe,   timeoutMs: cfg.startupProbePostgresTimeoutMs },
         { name: 'redis',       tier: 'soft', probe: redisProbe,      timeoutMs: cfg.startupProbeRedisTimeoutMs },
@@ -218,6 +226,16 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
     // Mark startup dependency probes as complete.
     markDependenciesReady();
 
+    if (!redisProbeOk) {
+      markRedisDegraded(redisProbeResult?.error ?? 'Redis startup probe failed');
+    }
+    if (stellarRpcProbeResult && !stellarRpcProbeResult.ok) {
+      markDependencyDegraded(
+        'stellar_rpc',
+        stellarRpcProbeResult.error ?? 'Stellar RPC startup probe failed',
+      );
+    }
+
     void checkAdminStatePersistence();
 
     // Initialize health check manager with explicit bounded timeouts for /health/ready
@@ -226,6 +244,21 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       healthCheckPostgresTimeoutMs: cfg.healthCheckPostgresTimeoutMs,
       healthCheckRedisTimeoutMs: cfg.healthCheckRedisTimeoutMs,
       healthCheckStellarTimeoutMs: cfg.healthCheckStellarTimeoutMs,
+      extraCheckers: [
+        createDegradedDependencyChecker('indexer', {
+          timeoutMs: cfg.healthCheckTimeoutMs,
+        }),
+        createDegradedDependencyChecker('redis', {
+          timeoutMs: cfg.healthCheckRedisTimeoutMs ?? cfg.healthCheckTimeoutMs,
+          // Redis is a soft dependency: report degradation without blocking readiness.
+          blocking: false,
+        }),
+        createDegradedDependencyChecker('stellar_rpc', {
+          timeoutMs: cfg.healthCheckStellarTimeoutMs ?? cfg.healthCheckTimeoutMs,
+          // Stellar RPC is a soft dependency: report degradation without blocking readiness.
+          blocking: false,
+        }),
+      ],
     });
 
     server = app.listen(cfg.port, () => {
@@ -251,30 +284,57 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       indexerService.resumeIncompleteReplay()
         .then(() => {
           // Mark pool ready after the app initializes (which happens during require).
+      void (async () => {
+        // Verify the actual application pool before marking the pool phase ready.
+        try {
+          await getPool().query('SELECT 1');
           markPoolReady();
-          // Mark Redis ready after app initialization.
-          markRedisReady();
-          // Mark indexer ready after replay completes.
-          markIndexerReady();
-          // Finally, mark the entire service ready to accept traffic.
-          markReady();
+        } catch (err) {
+          const message = sanitiseErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+          markPoolDegraded(message);
+          logger.error('startup:pool_unavailable', undefined, { error: message });
+          return;
+        }
 
-          logger.info('startup:complete', undefined, {
-            phase: 'READY',
-            message: 'All dependencies ready; accepting traffic',
-          });
-        })
-        .catch((err) => {
-          logger.error('indexer:resume_failed', undefined, {
-            error: err instanceof Error ? err.message : String(err),
-          });
-          // Even if indexer resume fails, mark as ready so service doesn't block indefinitely.
-          // The indexer health check will report degraded status.
-          markPoolReady();
+        // Redis is ready only when its startup probe passed (or Redis is
+        // disabled). A failed soft probe remains recorded as degraded.
+        if (redisProbeOk) {
           markRedisReady();
+        }
+
+        // Indexer startup runs asynchronously after server is listening.
+        // Mark the indexer phase ready only if replay resume succeeds; a
+        // failure is retained as degraded state for /health/ready.
+        try {
+          await indexerService.resumeIncompleteReplay();
           markIndexerReady();
-          markReady();
+        } catch (err) {
+          const message = sanitiseErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+          logger.error('indexer:resume_failed', undefined, { error: message });
+          markIndexerDegraded(message);
+        }
+
+        // Pool readiness is verified above; indexer/Redis degradation is
+        // visible through readiness state and /health/ready.
+        markReady();
+        const snapshot = getReadinessSnapshot();
+        logger.info('startup:complete', undefined, {
+          phase: snapshot.phase,
+          degraded: snapshot.degraded,
+          degradedReasons: snapshot.degradedReasons,
+          message: snapshot.degraded
+            ? 'Service ready with degraded dependencies; accepting traffic'
+            : 'All dependencies ready; accepting traffic',
         });
+      })().catch((err) => {
+        logger.error('startup:completion_failed', undefined, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     });
 
     process.on('SIGTERM', () => void gracefulShutdown(server!, 'SIGTERM'));

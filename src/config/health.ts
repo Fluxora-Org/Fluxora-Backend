@@ -53,6 +53,8 @@ export interface DependencyHealth {
   status: HealthStatus;
   latency?: number;
   error?: string;
+  /** False when a degraded dependency is soft and must not block readiness. */
+  blocking?: boolean;
   lastChecked: string;
   degradedSince?: string;
 }
@@ -73,8 +75,11 @@ export interface HealthChecker {
    * A timed-out check is reported as `unhealthy` rather than hanging.
    */
   timeoutMs?: number;
-  /** Return `degraded: true` to signal high-latency / partial availability without a hard error. */
-  check(): Promise<{ latency: number; error?: string; degraded?: boolean }>;
+  /**
+   * Return `degraded: true` to signal high-latency / partial availability without a hard error.
+   * Set `blocking: false` for soft dependencies whose degradation should be reported but not block readiness.
+   */
+  check(): Promise<{ latency: number; error?: string; degraded?: boolean; blocking?: boolean }>;
 }
 
 // ─── Startup Probing Types ────────────────────────────────────────────────────
@@ -141,6 +146,8 @@ export interface StartupProbeOptions {
  */
 export interface StartupProbeResult {
   name: string;
+  /** Whether the probe ultimately succeeded. */
+  ok: boolean;
   tier: DependencyTier;
   outcome: 'success' | 'degraded';
   attempts: number;
@@ -218,7 +225,7 @@ async function probeHard(
       latencyMs,
     });
 
-    return { name: cfg.name, tier: 'hard', outcome: 'success', attempts: 1, latencyMs };
+    return { name: cfg.name, ok: true, tier: 'hard', outcome: 'success', attempts: 1, latencyMs };
   } catch (err) {
     const latencyMs = Date.now() - start;
     const raw = err instanceof Error ? err.message : String(err);
@@ -331,6 +338,7 @@ async function probeSoft(
     // Success path
     return {
       name: cfg.name,
+      ok: true,
       tier: 'soft',
       outcome: 'success',
       attempts,
@@ -350,6 +358,7 @@ async function probeSoft(
 
     return {
       name: cfg.name,
+      ok: false,
       tier: 'soft',
       outcome: 'degraded',
       attempts,
@@ -608,6 +617,7 @@ export class HealthCheckManager {
         status,
         latency,
         ...(result.error !== undefined ? { error: result.error } : {}),
+        ...(result.blocking !== undefined ? { blocking: result.blocking } : {}),
         lastChecked: new Date().toISOString(),
         ...(degradedSince !== undefined ? { degradedSince } : {}),
       };
