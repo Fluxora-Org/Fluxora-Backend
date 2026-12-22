@@ -273,3 +273,8 @@ verification with `pnpm run build`.
 -   Test setup does not load production secrets.
 -   Coverage artifacts contain only code paths, not environment values.
 -   CI uses `pnpm audit` for dependency vulnerability scanning.
+
+
+## Live DB suite manifest
+
+Live DB suites are listed in `tests/db/live-db.suites.json` and run via `pnpm run test:live-db`. CI invokes the script (no inline suite list). `node scripts/assert-live-db-tests.mjs` validates the manifest and, when given a Vitest JSON report, asserts live DB tests executed.
