@@ -45,22 +45,22 @@ export const API_STREAM_STATUS_VALUES: readonly ApiStreamStatus[] = ['active', '
  * Exported for unit testing — the HTTP parser strips control characters from
  * headers in transit, so integration tests cannot cover CR/LF/NUL paths.
  */
-export function parseLastEventIdHeader(raw: unknown): string | undefined {
+export function parseLastEventIdHeader(raw: unknown, fieldName = 'Last-Event-ID'): string | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string') {
-    throw validationError('Last-Event-ID must be a string');
+    throw validationError(`${fieldName} must be a string`);
   }
   // Validate the raw value BEFORE trimming so control characters in the value
   // (CR, LF, NUL, etc.) are caught — trim() would strip trailing CR/LF.
   if (raw.trim() === '') {
-    throw validationError('Last-Event-ID must not be empty or whitespace-only');
+    throw validationError(`${fieldName} must not be empty or whitespace-only`);
   }
   if (!/^[\x21-\x7E]+$/.test(raw)) {
-    throw validationError('Last-Event-ID contains invalid characters or exceeds the 200-character limit');
+    throw validationError(`${fieldName} contains invalid characters or exceeds the 200-character limit`);
   }
   const trimmed = raw.trim();
   if (trimmed.length > 200) {
-    throw validationError('Last-Event-ID contains invalid characters or exceeds the 200-character limit');
+    throw validationError(`${fieldName} contains invalid characters or exceeds the 200-character limit`);
   }
   return trimmed;
 }
