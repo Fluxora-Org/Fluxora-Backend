@@ -1889,7 +1889,7 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
-  path: '/admin/dlq/{id}/retry',
+  path: '/admin/dlq/{id}/replay',
   summary: 'Retry DLQ entry',
   description:
     'Replays a dead-lettered entry. The response echoes the entry’s `failureHistory` as stored ' +
