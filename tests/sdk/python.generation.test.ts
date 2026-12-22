@@ -620,6 +620,15 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('def cancel_stream(');
       expect(content).toContain('"DELETE"');
     });
+
+    it('cancel_stream() targets DELETE /api/streams/{stream_id} (not /poll)', () => {
+      expect(content).toContain(
+        'return self._request("DELETE", f"/api/streams/{stream_id}")',
+      );
+      expect(content).not.toContain(
+        'return self._request("DELETE", f"/api/streams/{stream_id}/poll")',
+      );
+    });
   });
 
   // ── Webhook endpoints ───────────────────────────────────────────────────────

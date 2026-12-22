@@ -239,8 +239,8 @@ class FluxoraClient:
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
     def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
-        """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
-        return self._request("DELETE", f"/api/streams/{stream_id}/poll")
+        """DELETE /api/streams/{streamId} - Cancel a stream."""
+        return self._request("DELETE", f"/api/streams/{stream_id}")
 
     # --- Webhook Endpoints ---
 
