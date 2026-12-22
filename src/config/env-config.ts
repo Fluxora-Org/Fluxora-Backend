@@ -171,6 +171,11 @@ export interface Config {
   sseHeartbeatIntervalMs: number;
   /** Milliseconds to wait for each SSE connection to drain during shutdown before force-closing. */
   sseDrainTimeoutMs: number;
+  /**
+   * Milliseconds `gracefulShutdown` waits for in-flight HTTP requests to drain
+   * before force-closing the listener. Sourced from SHUTDOWN_TIMEOUT_MS.
+   */
+  shutdownTimeoutMs: number;
   indexerEnabled: boolean;
   workerEnabled: boolean;
   /** Per-checker timeout for HealthCheckManager, in ms. */
@@ -491,6 +496,7 @@ function toConfig(env: ParsedEnv): Config {
     sseRetryMs: env.SSE_RETRY_MS,
     sseHeartbeatIntervalMs: env.SSE_HEARTBEAT_INTERVAL_MS,
     sseDrainTimeoutMs: env.SSE_DRAIN_TIMEOUT_MS,
+    shutdownTimeoutMs: env.SHUTDOWN_TIMEOUT_MS,
     indexerEnabled: env.INDEXER_ENABLED,
     workerEnabled: env.WORKER_ENABLED,
     healthCheckTimeoutMs: env.HEALTH_CHECK_TIMEOUT_MS,
