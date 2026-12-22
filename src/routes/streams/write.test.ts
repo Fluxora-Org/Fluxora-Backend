@@ -4,7 +4,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ApiErrorCode, errorHandler } from '../../middleware/errorHandler.js';
 import { createStreamFromApi } from '../../db/repositories/streamApiQueries.js';
 import { getIdempotencyStore, resetStreamIdempotencyStore } from './state.js';
-import { registerWriteRoutes } from './write.js';
+import { auditActor, persistStreamAudit, registerWriteRoutes } from './write.js';
+import * as auditLog from '../../lib/auditLog.js';
+import * as alerts from '../../lib/alerts.js';
 
 const SENDER = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 const RECIPIENT = 'GBDEVU63Y6NTHJQQZIKVTC23NWLQVP3WJ2RI2OTSJTNYOIGICST6DUXR';
@@ -43,6 +45,13 @@ afterEach(() => {
   vi.clearAllMocks();
   resetStreamIdempotencyStore();
 });
+  resetStreamIdempotencyStore();
+  vi.restoreAllMocks();
+});
+
+it('returns 409 CONFLICT and the retry hint for an in-flight stream request', async () => {
+  const key = 'in-flight-stream';
+  expect(await getIdempotencyStore().start(key, SENDER, 60)).toBe(true);
 
 function buildApp() {
   const app = express();
@@ -145,4 +154,48 @@ it('releases the idempotency key when createStreamFromApi throws so the client c
 
   expect(retryRes.body.data.id).toBe('stream-retry');
   expect(createStreamFromApi).toHaveBeenCalledTimes(2);
+
+it('identifies JWT and API-key actors without recording credentials', () => {
+  expect(auditActor({
+    user: { address: SENDER, role: 'operator' },
+  } as Request)).toEqual({ actor: SENDER, actorType: 'jwt', role: 'operator' });
+
+  expect(auditActor({
+    keyId: 'key-123',
+    user: { address: SENDER, role: 'admin' },
+  } as Request)).toEqual({ actor: 'key:key-123', actorType: 'api_key', role: 'admin' });
+});
+
+it('persists stream audit metadata with the acting principal', async () => {
+  const write = vi.spyOn(auditLog, 'recordAuditEventToDb').mockResolvedValue({} as never);
+  const req = {
+    keyId: 'key-123',
+    user: { address: SENDER, role: 'operator' },
+    correlationId: 'corr-123',
+  } as Request;
+
+  await persistStreamAudit(req, 'STREAM_CANCELLED', 'stream-123');
+
+  expect(write).toHaveBeenCalledWith('STREAM_CANCELLED', 'stream', 'stream-123', 'corr-123', {
+    actor: 'key:key-123',
+    actorType: 'api_key',
+    role: 'operator',
+  });
+});
+
+it('logs and alerts when durable auditing fails without throwing', async () => {
+  vi.spyOn(auditLog, 'recordAuditEventToDb').mockRejectedValue(new Error('database unavailable'));
+  const alert = vi.spyOn(alerts, 'raiseAlert');
+
+  await expect(persistStreamAudit({
+    user: { address: SENDER, role: 'operator' },
+    correlationId: 'corr-failure',
+  } as Request, 'STREAM_STATUS_UPDATED', 'stream-456', { from: 'paused', to: 'active' })).resolves.toBeUndefined();
+
+  expect(alert).toHaveBeenCalledWith(expect.objectContaining({
+    name: 'stream_audit_persistence_failed',
+    severity: 'critical',
+    correlationId: 'corr-failure',
+    context: expect.objectContaining({ action: 'STREAM_STATUS_UPDATED', resourceId: 'stream-456', actor: SENDER }),
+  }));
 });
