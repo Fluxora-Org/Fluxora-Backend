@@ -678,38 +678,66 @@ describe('fluxora/client.py', () => {
   });
 
   // ── Webhook endpoints ───────────────────────────────────────────────────────
-  describe('Webhook endpoints', () => {
-    it('queue_webhook() → POST /api/webhooks/queue', () => {
-      expect(content).toContain('def queue_webhook(');
+  describe("Webhook endpoints", () => {
+    // Resolve the generated section only when each test executes.
+    // beforeAll initializes content before individual tests run.
+    const getWebhookSection = () => {
+      const webhookStart = content.indexOf("    # --- Webhook Endpoints ---");
+      const internalStart = content.indexOf("    # --- Internal Endpoints ---");
+
+      if (webhookStart < 0 || internalStart <= webhookStart) {
+        return "";
+      }
+
+      return content.slice(webhookStart, internalStart);
+    };
+
+    it("uses the mounted /internal/webhooks prefix exclusively", () => {
+      const webhookSection = getWebhookSection();
+
+      expect(webhookSection).not.toBe("");
+      expect(webhookSection).not.toContain("/api/webhooks");
     });
 
-    it('get_webhook_delivery() → GET .../deliveries/{id}', () => {
-      expect(content).toContain('def get_webhook_delivery(');
+    it("queue_webhook() → POST /internal/webhooks/queue", () => {
+      expect(getWebhookSection()).toContain("def queue_webhook(");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", \"/internal/webhooks/queue\", json_data=payload)");
     });
 
-    it('list_outbox() → GET /api/webhooks/outbox', () => {
-      expect(content).toContain('def list_outbox(');
+    it("get_webhook_delivery() → GET /internal/webhooks/deliveries/{deliveryId}", () => {
+      expect(getWebhookSection()).toContain("def get_webhook_delivery(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", f\"/internal/webhooks/deliveries/{delivery_id}\")");
     });
 
-    it('list_dlq() → GET /api/webhooks/dlq', () => {
-      expect(content).toContain('def list_dlq(');
+    it("list_outbox() → GET /internal/webhooks/outbox", () => {
+      expect(getWebhookSection()).toContain("def list_outbox(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/outbox\", params={\"priority\": priority, \"status\": status})");
     });
 
-    it('retry_dlq() → POST .../retry', () => {
-      expect(content).toContain('def retry_dlq(');
+    it("list_dlq() → GET /internal/webhooks/dlq", () => {
+      expect(getWebhookSection()).toContain("def list_dlq(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/dlq\", params={\"limit\": limit})");
     });
 
-    it('get_circuit_breakers() → GET .../circuit-breakers', () => {
-      expect(content).toContain('def get_circuit_breakers(');
+    it("retry_dlq() → POST /internal/webhooks/dlq/{dlqId}/retry", () => {
+      expect(getWebhookSection()).toContain("def retry_dlq(");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", f\"/internal/webhooks/dlq/{dlq_id}/retry\", json_data={\"secret\": secret})");
     });
 
-    it('reset_circuit_breaker() URL-encodes the endpoint URL', () => {
-      expect(content).toContain('def reset_circuit_breaker(');
-      expect(content).toContain('urllib.parse.quote(');
+    it("get_circuit_breakers() → GET /internal/webhooks/circuit-breakers", () => {
+      expect(getWebhookSection()).toContain("def get_circuit_breakers(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/circuit-breakers\", params={\"endpointUrl\": endpoint_url})");
     });
 
-    it('get_metrics() → GET /api/webhooks/metrics', () => {
-      expect(content).toContain('def get_metrics(');
+    it("reset_circuit_breaker() → POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset", () => {
+      expect(getWebhookSection()).toContain("def reset_circuit_breaker(");
+      expect(getWebhookSection()).toContain("encoded_url = urllib.parse.quote(endpoint_url, safe=\"\")");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", f\"/internal/webhooks/circuit-breakers/{encoded_url}/reset\")");
+    });
+
+    it("get_metrics() → GET /internal/webhooks/metrics", () => {
+      expect(getWebhookSection()).toContain("def get_metrics(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/metrics\")");
     });
   });
 

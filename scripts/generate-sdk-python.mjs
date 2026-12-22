@@ -1385,43 +1385,43 @@ class FluxoraClient:
         secret: str,
         priority: str = "normal",
     ) -> Dict[str, Any]:
-        """POST /api/webhooks/queue - Queue a webhook delivery."""
+        """POST /internal/webhooks/queue - Queue a webhook delivery."""
         payload = {
             "event": event,
             "endpointUrl": endpoint_url,
             "secret": secret,
             "priority": priority,
         }
-        return self._request("POST", "/api/webhooks/queue", json_data=payload)
+        return self._request("POST", "/internal/webhooks/queue", json_data=payload)
 
     def get_webhook_delivery(self, delivery_id: str) -> Dict[str, Any]:
-        """GET /api/webhooks/deliveries/{deliveryId} - Get webhook status."""
-        return self._request("GET", f"/api/webhooks/deliveries/{delivery_id}")
+        """GET /internal/webhooks/deliveries/{deliveryId} - Get webhook status."""
+        return self._request("GET", f"/internal/webhooks/deliveries/{delivery_id}")
 
     def list_outbox(self, priority: Optional[str] = None, status: str = "ready") -> Dict[str, Any]:
-        """GET /api/webhooks/outbox - List webhook outbox items."""
-        return self._request("GET", "/api/webhooks/outbox", params={"priority": priority, "status": status})
+        """GET /internal/webhooks/outbox - List webhook outbox items."""
+        return self._request("GET", "/internal/webhooks/outbox", params={"priority": priority, "status": status})
 
     def list_dlq(self, limit: int = 50) -> Dict[str, Any]:
-        """GET /api/webhooks/dlq - List dead-letter queue items."""
-        return self._request("GET", "/api/webhooks/dlq", params={"limit": limit})
+        """GET /internal/webhooks/dlq - List dead-letter queue items."""
+        return self._request("GET", "/internal/webhooks/dlq", params={"limit": limit})
 
     def retry_dlq(self, dlq_id: str, secret: str) -> Dict[str, Any]:
-        """POST /api/webhooks/dlq/{dlqId}/retry - Retry dead-letter queue item."""
-        return self._request("POST", f"/api/webhooks/dlq/{dlq_id}/retry", json_data={"secret": secret})
+        """POST /internal/webhooks/dlq/{dlqId}/retry - Retry dead-letter queue item."""
+        return self._request("POST", f"/internal/webhooks/dlq/{dlq_id}/retry", json_data={"secret": secret})
 
     def get_circuit_breakers(self, endpoint_url: Optional[str] = None) -> Dict[str, Any]:
-        """GET /api/webhooks/circuit-breakers - Inspect circuit breaker states."""
-        return self._request("GET", "/api/webhooks/circuit-breakers", params={"endpointUrl": endpoint_url})
+        """GET /internal/webhooks/circuit-breakers - Inspect circuit breaker states."""
+        return self._request("GET", "/internal/webhooks/circuit-breakers", params={"endpointUrl": endpoint_url})
 
     def reset_circuit_breaker(self, endpoint_url: str) -> Dict[str, Any]:
-        """POST /api/webhooks/circuit-breakers/{endpointUrl}/reset - Reset circuit breaker."""
+        """POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset - Reset circuit breaker."""
         encoded_url = urllib.parse.quote(endpoint_url, safe="")
-        return self._request("POST", f"/api/webhooks/circuit-breakers/{encoded_url}/reset")
+        return self._request("POST", f"/internal/webhooks/circuit-breakers/{encoded_url}/reset")
 
     def get_metrics(self) -> Dict[str, Any]:
-        """GET /api/webhooks/metrics - Get webhook delivery metrics."""
-        return self._request("GET", "/api/webhooks/metrics")
+        """GET /internal/webhooks/metrics - Get webhook delivery metrics."""
+        return self._request("GET", "/internal/webhooks/metrics")
 
     # --- Internal Endpoints ---
 
