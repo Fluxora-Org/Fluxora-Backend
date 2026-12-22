@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { logger } from '../lib/logger.js';
 import type { IWebhookRateLimiter, RateLimitConfig, RateLimitResult, RateLimitDimensions } from '../redis/webhookRateLimit.js';
 import { validateRateLimitConfig, hashDimensions } from '../redis/webhookRateLimit.js';

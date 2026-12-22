@@ -91,7 +91,7 @@ function getSpec(): Record<string, unknown> {
     if (spec.tags) {
       const tags = spec.tags as Array<{ name?: string }>;
       spec.tags = tags.filter(
-        (tag) => !['admin', 'indexer', 'webhooks'].includes(tag.name ?? '')
+        (tag) => !EXCLUDED_TAGS.includes(tag.name ?? '')
       );
     }
 

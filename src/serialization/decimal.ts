@@ -19,8 +19,6 @@
  * @module serialization/decimal
  */
 
-import { SerializationLogger } from '../lib/logger.js';
-
 /**
  * Regular expression for validating decimal string format.
  * Allows: optional sign, digits, optional decimal point with digits
@@ -174,8 +172,7 @@ export interface ValidationResult {
  * @example
  * const result = validateDecimalString(100);
  * if (!result.valid) {
- *   // Use structured logging for error tracking
- *   SerializationLogger.validationFailed('amount', 100, result.error?.code ?? 'UNKNOWN');
+ *   // Pass the validation error to the caller for request-scoped handling.
  * }
  */
 export function validateDecimalString(value: unknown, fieldName?: string): ValidationResult {

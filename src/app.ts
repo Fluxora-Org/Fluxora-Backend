@@ -9,7 +9,7 @@ import { auditRouter } from './routes/audit.js';
 import { adminRouter } from './routes/admin.js';
 import { dlqRouter } from './routes/dlq.js';
 import { authRouter } from './routes/auth.js';
-import { protectRouter, PUBLIC_ROUTE_PATHS } from './routes/protect.js';
+import { protectRouter } from './routes/protect.js';
 import { webhooksRouter, setInboundWebhookDedupCache } from './routes/webhooks.js';
 import { privacyRouter } from './routes/privacy.js';
 import { privacyHeaders, sanitizeResponses, responseSanitizer } from './middleware/pii.js';

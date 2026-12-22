@@ -188,9 +188,9 @@ export class JobQueue {
   /**
    * Creates a new JobQueue instance bound to a Postgres pool.
    *
-   * @param pool - The application's PostgreSQL connection pool.
+   * @param _pool - Retained for compatibility; pg-boss uses the configured connection.
    */
-  constructor(pool: Pool) {
+  constructor(_pool: Pool) {
     const cfg = resolvePoolConfig();
     const bossOptions: ConstructorOptions = {
       connectionString: cfg.connectionString,

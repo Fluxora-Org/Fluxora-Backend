@@ -36,7 +36,6 @@ import {
   notFound,
   serviceUnavailable,
   validationError,
-  tooManyRequests,
 } from '../middleware/errorHandler.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { requireAdminAuth } from '../middleware/adminAuth.js';

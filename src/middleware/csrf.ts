@@ -2,7 +2,6 @@ import type { Request, Response, NextFunction } from 'express';
 import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
 import { errorResponse } from '../utils/response.js';
 import { ApiErrorCode } from './errorHandler.js';
-import { getApiKeyFromRequest } from '../lib/apiKey.js';
 import { warn } from '../lib/logger.js';
 
 /** Cookie name used to deliver the double-submit CSRF token to browser clients. */

@@ -34,8 +34,6 @@ export type BroadcastMessage = StreamBroadcastEvent | DegradedBroadcastEvent;
 
 // ── Module state ─────────────────────────────────────────────────────────────
 
-let hubInitialized = false;
-
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -120,7 +118,6 @@ export function closeWebSocketServer(): Promise<void> {
   return new Promise((resolve) => {
     hub.close(() => {
       info('WebSocket server closed');
-      hubInitialized = false;
       resolve();
     });
   });
