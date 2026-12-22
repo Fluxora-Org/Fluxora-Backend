@@ -10,6 +10,7 @@ import {
   extendZodWithOpenApi,
 } from '@asteasolutions/zod-to-openapi';
 import { ApiKeyCreatedSchema as _ApiKeyCreatedBase } from '../lib/apiKey.js';
+import { Permission } from '../middleware/permissions.js';
 import { API_STREAM_STATUSES } from '../streams/status.js';
 import { FLUXORA_JSONLD_CONTEXT } from '../serialization/jsonld.js';
 import {
@@ -2679,7 +2680,10 @@ registry.registerPath({
       required: true,
       content: {
         'application/json': {
-          schema: z.object({ name: z.string().openapi({ example: 'my-service' }) }),
+          schema: z.object({
+            name: z.string().openapi({ example: 'my-service' }),
+            scopes: z.array(z.nativeEnum(Permission)).optional(),
+          }),
         },
       },
     },
@@ -2696,6 +2700,7 @@ registry.registerPath({
             key: 'flx_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6',
             prefix: 'flx_a1b2',
             createdAt: '2026-01-01T00:00:00.000Z',
+            scopes: ['streams:read', 'streams:write'],
           },
         },
       },
@@ -2725,6 +2730,7 @@ registry.registerPath({
             key: 'flx_newrotatedkey000000000000000000',
             prefix: 'flx_new',
             createdAt: '2026-01-01T00:00:00.000Z',
+            scopes: ['streams:read', 'streams:write'],
           },
         },
       },

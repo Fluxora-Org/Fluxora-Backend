@@ -204,6 +204,7 @@ export interface ApiKeyCreated {
   key: string;
   prefix: string;
   createdAt: string;
+  scopes: string[];
 }
 
 /**
