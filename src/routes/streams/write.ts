@@ -115,16 +115,34 @@ async function createStreamHandler(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const created = await withDbErrors(() => createStreamFromApi(input, requestId));
+  const ttlSeconds = getIdempotencyTtlSeconds();
+  const acquired = await idempotencyStore.start(idempotencyKey, tenantId, ttlSeconds);
+  if (!acquired) {
+    throw new ApiError(
+      409,
+      ApiErrorCode.CONFLICT,
+      'An identical request is already being processed',
+      { hint: 'Retry after the in-flight request completes' },
+    );
+  }
 
-  const stream = toApiStream(created.stream);
-  const responseEnvelope = successResponse(stream, requestId);
-  await idempotencyStore.set(
-    idempotencyKey,
-    tenantId,
-    { version: ENVELOPE_VERSION, requestFingerprint, statusCode: 201, body: responseEnvelope },
-    getIdempotencyTtlSeconds(),
-  );
+  let stream: ReturnType<typeof toApiStream>;
+  let responseEnvelope: ReturnType<typeof successResponse<ReturnType<typeof toApiStream>>>;
+  try {
+    const created = await withDbErrors(() => createStreamFromApi(input, requestId));
+
+    stream = toApiStream(created.stream);
+    responseEnvelope = successResponse(stream, requestId);
+    await idempotencyStore.set(
+      idempotencyKey,
+      tenantId,
+      { version: ENVELOPE_VERSION, requestFingerprint, statusCode: 201, body: responseEnvelope },
+      ttlSeconds,
+    );
+  } catch (err) {
+    await idempotencyStore.release(idempotencyKey, tenantId);
+    throw err;
+  }
 
   SerializationLogger.amountSerialized(2, requestId);
   info('Stream created', { id: stream.id, requestId, correlationId, action: 'created' });
