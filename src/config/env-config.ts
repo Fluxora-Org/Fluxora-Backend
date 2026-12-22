@@ -155,6 +155,8 @@ export interface Config {
   /** Origins allowed to perform browser WebSocket upgrades (WS_ALLOWED_ORIGINS). */
   wsAllowedOrigins?: string[] | undefined;
   wsMaxConnectionsPerIp: number;
+  wsAbuseThreshold: number;
+  wsBanTtlSeconds: number;
   /** Max subscription filters a single WebSocket connection may hold. */
   wsMaxSubscriptionsPerConnection: number;
   /** Max messages queued for a slow WebSocket client before backpressure kicks in. */
@@ -494,6 +496,8 @@ function toConfig(env: ParsedEnv): Config {
     wsAuthRequired: env.WS_AUTH_REQUIRED,
     wsAllowedOrigins: splitCommaSeparated(env.WS_ALLOWED_ORIGINS),
     wsMaxConnectionsPerIp: env.WS_MAX_CONNECTIONS_PER_IP,
+    wsAbuseThreshold: env.WS_ABUSE_THRESHOLD,
+    wsBanTtlSeconds: env.WS_BAN_TTL_S,
     wsMaxSubscriptionsPerConnection: env.WS_MAX_SUBSCRIPTIONS_PER_CONNECTION,
     wsMaxOutboundQueuePerConnection: env.WS_MAX_OUTBOUND_QUEUE_PER_CONNECTION,
     wsMaxOutboundQueueBytesPerConnection: env.WS_MAX_OUTBOUND_QUEUE_BYTES_PER_CONNECTION,
