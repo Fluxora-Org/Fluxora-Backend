@@ -125,10 +125,7 @@ import { resolveConnectionLimit } from '../config/connectionLimits.js';
 import { logger } from '../lib/logger.js';
 import { calculateNextRetryDelay } from '../lib/retry.js';
 import {
-  redisCommandQueueLength,
-  redisConnectionStatus,
   redisQueueLengthWarningsTotal,
-  statusToValue,
   syncRedisGauges,
   recordRedisReconnect,
   recordRedisCommandFailure,

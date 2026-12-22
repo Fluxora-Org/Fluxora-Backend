@@ -23,7 +23,7 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
 
 import pg from 'pg';
 import { logger } from '../lib/logger.js';
-import { getPool, createPool, resolvePoolConfig } from './pool.js';
+import { getPool, resolvePoolConfig } from './pool.js';
 import type { PoolConfig } from './pool.js';
 import { dbReplicationLagSeconds } from '../metrics/dbMetrics.js';
 

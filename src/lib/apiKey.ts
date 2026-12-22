@@ -310,15 +310,13 @@ export async function findRecordByRawKey(rawKey: string): Promise<ApiKeyRecord |
         matchedRecord = candidate;
         // Best-effort update: do not fail authentication if the DB update
         // races or errors — authentication succeeded regardless.
-        try {
-          const newHash = currentDigest;
-          // Persist new hash so subsequent validations succeed with current pepper.
-          // Use repository method that only updates the digest to minimize churn.
-          // eslint-disable-next-line @typescript-eslint/no-floating-promises
-          apiKeyRepository.updateKeyHash(candidate.id, newHash);
-        } catch (err) {
-          // Swallow DB errors: auth must not fail because the rehash write failed.
-        }
+        const newHash = currentDigest;
+        // Persist new hash so subsequent validations succeed with current pepper.
+        // Use repository method that only updates the digest to minimize churn.
+        // Handle asynchronous failures too: auth must not fail if this write fails.
+        void apiKeyRepository.updateKeyHash(candidate.id, newHash).catch(() => {
+          // Best effort only; authentication already succeeded.
+        });
       }
     }
   }

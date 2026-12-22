@@ -41,7 +41,6 @@
 
 import { Counter, Gauge, Histogram } from 'prom-client';
 import { registry } from '../metrics.js';
-import type { StreamHub } from '../ws/hub.js';
 
 /**
  * Default warning threshold for "slow client" classification.
