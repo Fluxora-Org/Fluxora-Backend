@@ -1,6 +1,6 @@
 import { getRuntimeEnv } from '../config/runtime-env.js';
 import type { NextFunction, Request, Response } from 'express';
-import crypto from 'node:crypto';
+import { constantTimeEquals } from '../lib/constantTime.js';
 
 const SERVER_TIMING_HEADER = 'Server-Timing';
 const SERVER_TIMING_ENABLED_ENV = 'SERVER_TIMING_ENABLED';
@@ -116,22 +116,6 @@ interface ServerTimingState {
 }
 
 /**
- * Best-effort constant-time string comparison to prevent timing side channels.
- */
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
-  } catch {
-    let mismatch = 0;
-    for (let i = 0; i < a.length; i++) {
-      mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    }
-    return mismatch === 0;
-  }
-}
-
-/**
  * Returns true if Server-Timing is enabled by environment.
  */
 function isEnabled(env: NodeJS.ProcessEnv | undefined): boolean {
@@ -188,13 +172,13 @@ export function isAuthorizedTimingCaller(req: Request): boolean {
 
     // Check against ADMIN_API_KEY
     const adminKey = getRuntimeEnv().ADMIN_API_KEY;
-    if (adminKey && token.length === adminKey.length && timingSafeEqual(token, adminKey)) {
+    if (adminKey && constantTimeEquals(token, adminKey)) {
       return true;
     }
 
     // Check against SERVER_TIMING_SECRET / SERVER_TIMING_KEY
     const timingSecret = getRuntimeEnv().SERVER_TIMING_SECRET || getRuntimeEnv().SERVER_TIMING_KEY;
-    if (timingSecret && token.length === timingSecret.length && timingSafeEqual(token, timingSecret)) {
+    if (timingSecret && constantTimeEquals(token, timingSecret)) {
       return true;
     }
 
@@ -204,7 +188,7 @@ export function isAuthorizedTimingCaller(req: Request): boolean {
   const timingKeyHeader = req.headers['x-server-timing-key'] ?? req.headers['x-timing-key'];
   if (typeof timingKeyHeader === 'string' && timingKeyHeader.length <= MAX_AUTH_HEADER_LENGTH) {
     const secret = getRuntimeEnv().SERVER_TIMING_SECRET || getRuntimeEnv().SERVER_TIMING_KEY || getRuntimeEnv().ADMIN_API_KEY;
-    if (secret && timingKeyHeader.length === secret.length && timingSafeEqual(timingKeyHeader, secret)) {
+    if (secret && constantTimeEquals(timingKeyHeader, secret)) {
       return true;
     }
   }
