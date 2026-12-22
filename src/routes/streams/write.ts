@@ -211,13 +211,26 @@ async function updateStreamStatusHandler(req: Request, res: Response): Promise<v
   const record = await withDbErrors(() => streamRepository.getById(id));
   if (!record) throw notFound('Stream', id);
 
+  // Tenant ownership check: an authenticated, scoped caller can only transition
+  // their own streams. req.callerAddress is set by enforceStreamScope when
+  // the JWT payload contains an address (non-operator role).
+  if (req.callerAddress && record.sender_address !== req.callerAddress) {
+    // Return 404 to avoid leaking the existence of another tenant's resource.
+    throw notFound('Stream', id);
+  }
+
   assertApiTransition(id, record.status, requestedStatus, { includeRequestedStatus: true });
   const updated = await withStatusConflicts(id, record.status, requestedStatus, () =>
     streamRepository.updateStream(id, { status: requestedStatus }, requestId ?? ''),
   );
 
+  const actor = req.callerAddress ?? req.user?.address ?? req.keyId;
   info('Stream status updated', { id, from: record.status, to: requestedStatus, requestId });
-  recordAuditEvent('STREAM_STATUS_UPDATED', 'stream', id, req.correlationId ?? '');
+  recordAuditEvent('STREAM_STATUS_UPDATED', 'stream', id, req.correlationId ?? '', {
+    from: record.status,
+    to: requestedStatus,
+    ...(actor ? { actor } : {}),
+  });
 
   res.json(successResponse(toApiStream(updated), requestId));
 }
@@ -241,5 +254,13 @@ export function registerWriteRoutes(router: Router): void {
     enforceStreamScope,
     asyncHandler(cancelStreamHandler),
   );
-  router.patch('/:id/status', asyncHandler(updateStreamStatusHandler));
+  router.patch(
+    '/:id/status',
+    authenticate,
+    requireAuth,
+    authenticateApiKey,
+    requireScope('streams:write'),
+    enforceStreamScope,
+    asyncHandler(updateStreamStatusHandler),
+  );
 }

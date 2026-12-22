@@ -984,6 +984,7 @@ registry.registerPath({
   path: '/api/streams/{id}/status',
   summary: 'Transition stream status',
   tags: ['streams'],
+  security: [{ bearerAuth: [] }],
   request: {
     params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
     body: {
@@ -1023,6 +1024,8 @@ registry.registerPath({
       'Updated stream'
     ),
     '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '404': errorResponses['404'],
     '409': errorResponses['409'],
     '503': errorResponses['503'],
