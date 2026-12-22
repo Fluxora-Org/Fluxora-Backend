@@ -119,40 +119,41 @@ describe('Startup Readiness', () => {
       _setPhase('INITIALIZING');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body).toMatchObject({
+      expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
+      expect(res.body.error.details).toMatchObject({
         status: 'unavailable',
         phase: 'INITIALIZING',
       });
-      expect(res.body.timestamp).toBeDefined();
-      expect(res.body.message).toBeDefined();
+      expect(res.body.error.details.timestamp).toBeDefined();
+      expect(res.body.error.message).toBeDefined();
     });
 
     it('should reject requests with 503 during DEPENDENCIES_READY', async () => {
       _setPhase('DEPENDENCIES_READY');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body.phase).toBe('DEPENDENCIES_READY');
+      expect(res.body.error.details.phase).toBe('DEPENDENCIES_READY');
     });
 
     it('should reject requests with 503 during POOL_READY', async () => {
       _setPhase('POOL_READY');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body.phase).toBe('POOL_READY');
+      expect(res.body.error.details.phase).toBe('POOL_READY');
     });
 
     it('should reject requests with 503 during REDIS_READY', async () => {
       _setPhase('REDIS_READY');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body.phase).toBe('REDIS_READY');
+      expect(res.body.error.details.phase).toBe('REDIS_READY');
     });
 
     it('should reject requests with 503 during INDEXER_READY', async () => {
       _setPhase('INDEXER_READY');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body.phase).toBe('INDEXER_READY');
+      expect(res.body.error.details.phase).toBe('INDEXER_READY');
     });
 
     it('should accept requests when READY', async () => {
@@ -168,25 +169,25 @@ describe('Startup Readiness', () => {
     it('should include phase in 503 response', async () => {
       _setPhase('DEPENDENCIES_READY');
       const res = await request(app).get('/');
-      expect(res.body).toMatchObject({
+      expect(res.body.error.details).toMatchObject({
         status: 'unavailable',
         phase: 'DEPENDENCIES_READY',
         timestamp: expect.any(String),
-        message: expect.any(String),
       });
+      expect(res.body.error.message).toEqual(expect.any(String));
     });
 
     it('should include ISO timestamp in 503 response', async () => {
       _setPhase('INITIALIZING');
       const res = await request(app).get('/');
       const iso8601Regex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
-      expect(res.body.timestamp).toMatch(iso8601Regex);
+      expect(res.body.error.details.timestamp).toMatch(iso8601Regex);
     });
 
     it('should include human-readable message in 503 response', async () => {
       _setPhase('INITIALIZING');
       const res = await request(app).get('/');
-      expect(res.body.message).toContain('starting up');
+      expect(res.body.error.message).toContain('starting up');
     });
   });
 
@@ -303,13 +304,13 @@ describe('Startup Readiness', () => {
       _setPhase('SHUTTING_DOWN');
       const res = await request(app).get('/');
       expect(res.status).toBe(503);
-      expect(res.body.phase).toBe('SHUTTING_DOWN');
+      expect(res.body.error.details.phase).toBe('SHUTTING_DOWN');
     });
 
     it('should include shutdown message in 503 response', async () => {
       _setPhase('SHUTTING_DOWN');
       const res = await request(app).get('/');
-      expect(res.body.message).toContain('shutting down');
+      expect(res.body.error.message).toContain('shutting down');
     });
 
     it('should return false for isReady during SHUTTING_DOWN', () => {
@@ -373,7 +374,7 @@ describe('Startup Readiness', () => {
       for (const route of routes) {
         const res = await request(app).get(route);
         expect(res.status).toBe(503);
-        expect(res.body.status).toBe('unavailable');
+        expect(res.body.error.details.status).toBe('unavailable');
       }
     });
 

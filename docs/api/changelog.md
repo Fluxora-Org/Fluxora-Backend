@@ -97,7 +97,12 @@ when the header is omitted; every accepted response echoes the resolved version 
   (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`) and
   `components/responses` to the OpenAPI contract; rate-limit and retry headers are now emitted on
   `429` responses. Version negotiation via the `Accept-Version` header (`v1`, `1`, or `1.0` all
-  resolve to `v1`; header is case-insensitive) is unchanged.
+  resolve to `v1`; header is case-insensitive) is unchanged. All application error responses now use
+  `{ success: false, error: { code, message, details?, requestId? } }`, including webhook-management
+  validation, retired routes, startup readiness, stream-scope failures, and privacy-erasure validation.
+  The `ENDPOINT_RETIRED` code is now registered; retired-route migration links are exposed as
+  `error.details.link`, and startup `phase` and timestamp are retained in `error.details`. `/health*`
+  endpoints retain their probe-specific bodies and are the documented exception.
 
 ### Deprecated
 

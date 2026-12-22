@@ -192,12 +192,14 @@ webhooksRouter.post('/queue', express.json(), async (req, res) => {
       secret.length === 0 ||
       !['low', 'normal', 'high'].includes(priority)
     ) {
-      res.status(400).json({
-        error: {
-          code: 'INVALID_REQUEST',
-          message: 'Missing required fields: event, endpointUrl, secret',
-        },
-      });
+      res.status(400).json(
+        errorResponse(
+          'INVALID_REQUEST',
+          'Missing required fields: event, endpointUrl, secret',
+          undefined,
+          requestId
+        )
+      );
       return;
     }
 
@@ -314,12 +316,14 @@ webhooksRouter.get('/deliveries', (req, res) => {
   const parsed = OffsetPaginationSchema.safeParse(req.query);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
-    res.status(400).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: first?.message ?? 'Invalid pagination parameters',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'VALIDATION_ERROR',
+        first?.message ?? 'Invalid pagination parameters',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -389,12 +393,14 @@ webhooksRouter.get('/outbox', (req, res) => {
     (priority !== undefined && !['low', 'normal', 'high'].includes(String(priority))) ||
     !['ready', 'pending', 'failed'].includes(String(status))
   ) {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_OUTBOX_FILTER',
-        message: 'priority or status filter is invalid',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'INVALID_OUTBOX_FILTER',
+        'priority or status filter is invalid',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -450,12 +456,14 @@ webhooksRouter.get('/dlq', (req, res) => {
   const parsed = OffsetPaginationSchema.safeParse(req.query);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
-    res.status(400).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: first?.message ?? 'Invalid pagination parameters',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'VALIDATION_ERROR',
+        first?.message ?? 'Invalid pagination parameters',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -515,12 +523,14 @@ webhooksRouter.post('/dlq/:dlqId/retry', express.json(), async (req, res) => {
   const { secret } = req.body ?? {};
 
   if (secret !== undefined && typeof secret !== 'string') {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_RETRY_REQUEST',
-        message: 'secret must be a string when provided',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'INVALID_RETRY_REQUEST',
+        'secret must be a string when provided',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -617,12 +627,9 @@ webhooksRouter.get('/circuit-breakers', async (req, res) => {
   const requestId = req.correlationId;
   const endpointUrl = typeof req.query.endpointUrl === 'string' ? req.query.endpointUrl : undefined;
   if (req.query.endpointUrl !== undefined && endpointUrl === undefined) {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_ENDPOINT_URL',
-        message: 'endpointUrl must be a string',
-      },
-    });
+    res.status(400).json(
+      errorResponse('INVALID_ENDPOINT_URL', 'endpointUrl must be a string', undefined, requestId)
+    );
     return;
   }
   if (!endpointUrl) {
@@ -680,6 +687,7 @@ webhooksRouter.get('/circuit-breakers', async (req, res) => {
  */
 webhooksRouter.post('/circuit-breakers/:endpointUrl/reset', async (req, res) => {
   const { endpointUrl } = req.params;
+  const requestId = req.correlationId;
 
   // URL decode the endpoint URL
   let decodedUrl: string;
@@ -687,12 +695,9 @@ webhooksRouter.post('/circuit-breakers/:endpointUrl/reset', async (req, res) => 
     decodedUrl = decodeURIComponent(endpointUrl);
     new URL(decodedUrl);
   } catch {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_ENDPOINT_URL',
-        message: 'endpointUrl must be a valid URL',
-      },
-    });
+    res.status(400).json(
+      errorResponse('INVALID_ENDPOINT_URL', 'endpointUrl must be a valid URL', undefined, requestId)
+    );
     return;
   }
 

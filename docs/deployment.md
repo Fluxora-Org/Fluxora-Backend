@@ -6,6 +6,10 @@ Fluxora checks dependencies before accepting traffic. Postgres is a hard depende
 
 `STARTUP_PROBE_BUDGET_MS` defaults to `30000` and is capped at `60000` ms. This is a shared soft-tier wall-clock budget; retry sleeps and the final in-flight attempt are capped to the remaining window. Set it below the container readiness timeout. `STARTUP_PROBE_POSTGRES_TIMEOUT_MS` (default `5000`), `STARTUP_PROBE_REDIS_TIMEOUT_MS` (default `3000`), and `STARTUP_PROBE_STELLAR_TIMEOUT_MS` (default `5000`) control individual attempts. Logs include the dependency tier and final action; errors are sanitised so credentials and URLs are not emitted.
 
+## Health probe response shapes
+
+The `/health*` endpoints are an intentional exception to the app-wide HTTP `ErrorEnvelope` contract. Their health, liveness, and readiness bodies retain their probe-specific fields so Kubernetes, load balancers, and monitoring clients can consume operational status directly; this exception does not apply to the application-wide startup readiness guard on other routes.
+
 # Canary Routing Deployment
 
 ## Overview

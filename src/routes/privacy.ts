@@ -442,12 +442,14 @@ privacyRouter.delete(
       recipientAddress.length > 256 ||
       !isValidStellarAccountAddress(recipientAddress.trim())
     ) {
-      res.status(400).json({
-        error: {
-          code: 'INVALID_ADDRESS',
-          message: 'recipientAddress must be a valid Stellar account address.',
-        },
-      });
+      res.status(400).json(
+        errorResponse(
+          'INVALID_ADDRESS',
+          'recipientAddress must be a valid Stellar account address.',
+          undefined,
+          req.correlationId
+        )
+      );
       return;
     }
 
