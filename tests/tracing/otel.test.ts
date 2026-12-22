@@ -34,6 +34,7 @@ import {
 } from '../../src/tracing/hooks.js';
 import { SpanBuffer } from '../../src/tracing/builtin.js';
 import { isProbeRequest } from '../../src/tracing/index.js';
+import { parseOtlpHeaders } from '../../src/tracing/index.js';
 
 // ── SDK bootstrap ─────────────────────────────────────────────────────────────
 // These tests use vi.resetModules() to isolate env mutations.
@@ -190,6 +191,41 @@ describe('isProbeRequest', () => {
     undefined,
   ])('does not ignore non-probe request %s', (url) => {
     expect(isProbeRequest(url)).toBe(false);
+describe('parseOtlpHeaders', () => {
+  it('preserves values containing = such as base64 padding', () => {
+    expect(parseOtlpHeaders('Authorization=Basic abc==')).toEqual({
+      Authorization: 'Basic abc==',
+    });
+  });
+
+  it('decodes percent-encoded header values', () => {
+    expect(parseOtlpHeaders('x-key=a%20b')).toEqual({
+      'x-key': 'a b',
+    });
+  });
+
+  it('keeps raw value when percent-decoding fails', () => {
+    expect(parseOtlpHeaders('x-key=%E0%A4%A')).toEqual({
+      'x-key': '%E0%A4%A',
+    });
+  });
+
+  it('returns an empty object for empty or undefined input', () => {
+    expect(parseOtlpHeaders(undefined)).toEqual({});
+    expect(parseOtlpHeaders('')).toEqual({});
+  });
+
+  it('skips malformed pairs and empty keys', () => {
+    expect(parseOtlpHeaders('badheader,=noname,  =also-empty,valid=ok')).toEqual({
+      valid: 'ok',
+    });
+  });
+
+  it('parses two comma-separated pairs with trimmed keys', () => {
+    expect(parseOtlpHeaders('Authorization=Basic abc==, x-key=a%20b')).toEqual({
+      Authorization: 'Basic abc==',
+      'x-key': 'a b',
+    });
   });
 });
 

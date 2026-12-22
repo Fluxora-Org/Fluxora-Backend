@@ -29,14 +29,22 @@ import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
+export function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
   if (!raw) return {};
-  return Object.fromEntries(
-    raw
-      .split(',')
-      .map((pair) => pair.split('=').map((s) => s.trim()))
-      .filter((parts): parts is [string, string] => parts.length === 2 && parts[0].length > 0),
-  );
+  const headers: Record<string, string> = {};
+  for (const pair of raw.split(',')) {
+    const eqIndex = pair.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = pair.slice(0, eqIndex).trim();
+    if (!key) continue;
+    const rawValue = pair.slice(eqIndex + 1).trim();
+    try {
+      headers[key] = decodeURIComponent(rawValue);
+    } catch {
+      headers[key] = rawValue;
+    }
+  }
+  return headers;
 }
 
 function safeUrl(value: string | undefined, fallback: string): string {
