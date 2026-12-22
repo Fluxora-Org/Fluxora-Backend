@@ -60,6 +60,59 @@ describe('POST /api/auth/session — OIDC path', () => {
     expect(res.body.data.user.role).toBe('operator');
   });
 
+  it('rejects an OIDC address override and records the failed attempt', async () => {
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+    (verifyIdToken as any).mockResolvedValue({
+      address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      role: 'viewer',
+      sub: 'user-123',
+      claims: {},
+    });
+
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.11')
+      .send({ idToken: 'verified-token', address: 'GATTACKER' });
+
+    expect(res.status).toBe(400);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(store.recordFailure).toHaveBeenCalledWith('203.0.113.11');
+    expect(store.recordFailure).toHaveBeenCalledWith('GATTACKER');
+    expect(store.resetAttempts).not.toHaveBeenCalled();
+  });
+
+  it('rejects an OIDC role override even when the token verifies', async () => {
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+    (verifyIdToken as any).mockResolvedValue({
+      address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      role: 'viewer',
+      sub: 'user-123',
+      claims: {},
+    });
+
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.12')
+      .send({ idToken: 'verified-token', role: 'operator' });
+
+    expect(res.status).toBe(400);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(store.recordFailure).toHaveBeenCalledWith('203.0.113.12');
+    expect(store.resetAttempts).not.toHaveBeenCalled();
+  });
+
   it('rejects with 401 when OIDC verification fails — error matches canonical shape', async () => {
     (verifyIdToken as any).mockRejectedValue(new Error('Token verification failed'));
 

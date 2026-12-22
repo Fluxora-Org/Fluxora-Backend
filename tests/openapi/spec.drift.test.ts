@@ -25,6 +25,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { app } from '../../src/app.js';
+import { MAX_CURSOR_LENGTH } from '../../src/validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../../src/validation/stellarAddress.js';
 
 // ── Spec fixture ──────────────────────────────────────────────────────────────
 
@@ -525,6 +527,20 @@ describe('Route parameters are documented', () => {
     const names = params.map((p) => p['name']);
     expect(names).toContain('limit');
     expect(names).toContain('cursor');
+  });
+
+  it('GET /api/streams documents cursor and Stellar filter constraints', () => {
+    const pathItem = getPaths()['/api/streams'] as Record<string, unknown>;
+    const op = pathItem?.['get'] as Record<string, unknown>;
+    const params = (op?.['parameters'] ?? []) as Array<Record<string, unknown>>;
+    const byName = (name: string) => params.find((param) => param['name'] === name);
+    const cursorSchema = byName('cursor')?.['schema'] as Record<string, unknown>;
+    expect(cursorSchema?.['maxLength']).toBe(MAX_CURSOR_LENGTH);
+
+    for (const field of ['sender', 'recipient']) {
+      const schema = byName(field)?.['schema'] as Record<string, unknown>;
+      expect(schema?.['pattern']).toBe(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX.source);
+    }
   });
 
   it('GET /admin/dlq documents limit and offset query parameters', () => {

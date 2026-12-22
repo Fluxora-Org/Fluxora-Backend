@@ -115,10 +115,12 @@ export class StreamPaginator {
 
 **Fields**:
 
-- `data`: Array of `Stream` objects
-- `has_more`: Boolean indicating if more pages are available
-- `next_cursor`: Opaque cursor for next page (optional)
-- `meta`: Response metadata (optional)
+- `data`: Object containing the page shape:
+  - `streams`: Array of `Stream` objects for this page
+  - `has_more`: Boolean indicating if more pages are available
+  - `next_cursor`: Opaque cursor for next page (`null` on the last page)
+  - `total`: Total match count (only when `include_total=true`)
+- `meta`: Response metadata (optional, may carry `next_cursor` for backward compatibility)
 
 ## Security Considerations
 

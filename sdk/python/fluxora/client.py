@@ -12,12 +12,24 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
+from typing import Optional, Dict, Any, Union, List, cast
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
 
 from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
+from .models import (
+    CancelStreamResponse,
+    CreateStreamRequest,
+    HealthResponse,
+    LivenessResponse,
+    ReadinessResponse,
+    RootResponse,
+    SessionResponse,
+    Stream,
+    StreamListResponse,
+)
 from .pagination import StreamPaginator
 
 
@@ -106,7 +118,7 @@ class FluxoraClient:
         self.timeout = timeout
         self.retry = self._normalize_retry(retry)
         self.headers: Dict[str, str] = {
-            "User-Agent": "FluxoraPythonSDK/0.1.0",
+            "User-Agent": "FluxoraPythonSDK/1.0.0",
             "Accept": "application/json",
         }
 
@@ -248,6 +260,31 @@ class FluxoraClient:
                     )
                 )
 
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp_bytes = resp.read()
+                if not resp_bytes:
+                    return {}
+                return cast(Dict[str, Any], json.loads(resp_bytes.decode("utf-8")))
+        except urllib.error.HTTPError as err:
+            err_bytes = err.read()
+            err_data = {}
+            if err_bytes:
+                try:
+                    err_data = json.loads(err_bytes.decode("utf-8"))
+                except Exception:
+                    err_data = {"message": err_bytes.decode("utf-8", errors="ignore")}
+
+            req_id = err.headers.get("x-request-id") or err_data.get("meta", {}).get("requestId")
+            raw_error = err_data.get("error")
+            err_code = raw_error if isinstance(raw_error, str) else "HTTP_ERROR"
+            err_msg = err_data.get("message") or err_data.get("error", {}).get("message") if isinstance(err_data.get("error"), dict) else str(err.reason)
+
+            # Handle 409 Idempotency Conflict per src/validation/idempotency.ts
+            if err.code == 409 or err_code == "idempotency_conflict":
+                stored_hash = err_data.get("stored_hash")
+                incoming_hash = err_data.get("incoming_hash")
+                raise IdempotencyConflictError(
                 is_in_flight_conflict = (
                     err.code == 409
                     and not is_idempotency_conflict
@@ -321,40 +358,41 @@ class FluxoraClient:
 
     # --- System Endpoints ---
 
-    def get_root(self) -> Dict[str, Any]:
+    def get_root(self) -> RootResponse:
         """GET / - Service metadata and version information."""
-        return self._request("GET", "/")
+        return cast(RootResponse, self._request("GET", "/"))
 
-    def get_health(self) -> Dict[str, Any]:
+    def get_health(self) -> HealthResponse:
         """GET /health - Service health status."""
-        return self._request("GET", "/health")
+        return cast(HealthResponse, self._request("GET", "/health"))
 
-    def get_health_ready(self) -> Dict[str, Any]:
+    def get_health_ready(self) -> ReadinessResponse:
         """GET /health/ready - Service readiness probe."""
-        return self._request("GET", "/health/ready")
+        return cast(ReadinessResponse, self._request("GET", "/health/ready"))
 
-    def get_health_live(self) -> Dict[str, Any]:
+    def get_health_live(self) -> LivenessResponse:
         """GET /health/live - Service liveness probe."""
-        return self._request("GET", "/health/live")
+        return cast(LivenessResponse, self._request("GET", "/health/live"))
 
     # --- Auth Endpoints ---
 
-    def create_session(self, address: str, role: str = "viewer") -> Dict[str, Any]:
+    def create_session(self, address: str, role: str = "viewer") -> SessionResponse:
         """
         POST /api/auth/session - Issue JWT session token for a Stellar address.
 
         :param address: Stellar G-address public key.
         :param role: Role string ('operator' or 'viewer').
         """
-        return self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        response = self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        return cast(SessionResponse, response)
 
     # --- Stream Endpoints ---
 
     def create_stream(
         self,
-        stream_data: Dict[str, Any],
+        stream_data: CreateStreamRequest,
         idempotency_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
+    ) -> Stream:
         """
         POST /api/streams - Create a streaming payment with mandatory Idempotency-Key.
 
@@ -363,7 +401,8 @@ class FluxoraClient:
         """
         key = idempotency_key or generate_idempotency_key()
         headers = {"Idempotency-Key": key}
-        return self._request("POST", "/api/streams", json_data=stream_data, headers=headers)
+        response = self._request("POST", "/api/streams", json_data=stream_data, headers=headers)
+        return cast(Stream, response.get("data", response))
 
     def list_streams(
         self,
@@ -373,6 +412,8 @@ class FluxoraClient:
         sender: Optional[str] = None,
         recipient: Optional[str] = None,
         include_total: bool = False,
+    ) -> StreamPaginator[Stream]:
+        max_pages: int = 10000,
     ) -> StreamPaginator[Dict[str, Any]]:
         """
         GET /api/streams - List streams using cursor pagination per paginationSchema.ts.
@@ -383,10 +424,11 @@ class FluxoraClient:
         :param sender: Filter by sender Stellar address.
         :param recipient: Filter by recipient Stellar address.
         :param include_total: Whether to compute total match count.
+        :param max_pages: Safety cap on the number of pages fetched (default 10000).
         :return: StreamPaginator instance.
         """
-        def fetch_page(**kw) -> Dict[str, Any]:
-            params = {
+        def fetch_page(**kw: Any) -> StreamListResponse:
+            params: Dict[str, Any] = {
                 "limit": kw.get("limit", limit),
                 "cursor": kw.get("cursor"),
                 "status": kw.get("status"),
@@ -395,7 +437,7 @@ class FluxoraClient:
             }
             if kw.get("include_total"):
                 params["include_total"] = "true"
-            return self._request("GET", "/api/streams", params=params)
+            return cast(StreamListResponse, self._request("GET", "/api/streams", params=params))
 
         return StreamPaginator(
             fetch_page=fetch_page,
@@ -404,11 +446,16 @@ class FluxoraClient:
             sender=sender,
             recipient=recipient,
             include_total=include_total,
+            max_pages=max_pages,
         )
 
-    def get_stream(self, stream_id: str) -> Dict[str, Any]:
+    def get_stream(self, stream_id: str) -> Stream:
         """GET /api/streams/{streamId} - Get stream details by ID."""
-        return self._request("GET", f"/api/streams/{stream_id}")
+        response = self._request("GET", f"/api/streams/{stream_id}")
+        data = response.get("data", response)
+        if isinstance(data, dict) and "stream" in data:
+            return cast(Stream, data["stream"])
+        return cast(Stream, data)
 
     def poll_stream_events(
         self,
@@ -417,11 +464,14 @@ class FluxoraClient:
         timeout: int = 30,
     ) -> Dict[str, Any]:
         """GET /api/streams/{streamId}/poll - Long-polling stream updates."""
-        params = {"timeout": timeout}
+        params: Dict[str, Any] = {"timeout": timeout}
         if since:
             params["since"] = since
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
+    def cancel_stream(self, stream_id: str) -> CancelStreamResponse:
+        """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
+        return cast(CancelStreamResponse, self._request("DELETE", f"/api/streams/{stream_id}/poll"))
     def cancel_stream(self, stream_id: str, retry: bool = False) -> Dict[str, Any]:
         """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
         return self._request("DELETE", f"/api/streams/{stream_id}/poll", allow_retry=retry)

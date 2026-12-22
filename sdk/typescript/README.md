@@ -1,6 +1,6 @@
 # @fluxora/sdk — TypeScript Client SDK
 
-> **Version**: 0.1.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
+> **Version**: 1.0.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
 > Do not edit by hand — run `pnpm generate:sdk:ts` to regenerate.
 
 Typed TypeScript client for the [Fluxora Backend API](../../docs/api.md).

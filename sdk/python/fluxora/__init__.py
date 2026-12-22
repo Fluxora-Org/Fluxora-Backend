@@ -15,8 +15,26 @@ from .exceptions import (
     ValidationError,
 )
 from .fixtures import OPENAPI_FIXTURES
+from .models import (
+    AcceptedResponse,
+    CancelStreamResponse,
+    CreateStreamRequest,
+    ErrorResponse,
+    EventReplayResponse,
+    HealthResponse,
+    LivenessResponse,
+    ReadinessResponse,
+    ResponseMeta,
+    RootResponse,
+    SessionResponse,
+    Stream,
+    StreamEventRecord,
+    StreamListResponse,
+    StreamResponse,
+    SuccessResponse,
+)
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "FluxoraClient",
@@ -30,4 +48,20 @@ __all__ = [
     "IdempotencyConflictError",
     "ValidationError",
     "OPENAPI_FIXTURES",
+    "AcceptedResponse",
+    "CancelStreamResponse",
+    "CreateStreamRequest",
+    "ErrorResponse",
+    "EventReplayResponse",
+    "HealthResponse",
+    "LivenessResponse",
+    "ReadinessResponse",
+    "ResponseMeta",
+    "RootResponse",
+    "SessionResponse",
+    "Stream",
+    "StreamEventRecord",
+    "StreamListResponse",
+    "StreamResponse",
+    "SuccessResponse",
 ]
