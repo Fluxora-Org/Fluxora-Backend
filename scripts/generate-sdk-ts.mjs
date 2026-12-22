@@ -1835,7 +1835,7 @@ export class FluxoraClient {
    */
   async getStream(streamId: string): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
-    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${streamId}\`);
+    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${encodeURIComponent(streamId)}\`);
     return res.data.stream;
   }
 
@@ -1879,6 +1879,7 @@ export class FluxoraClient {
       'DELETE',
       \`/api/streams/\${streamId}\`,
       { retry: options?.retry },
+      \`/api/streams/\${encodeURIComponent(streamId)}\`,
     );
     return res.data;
   }
@@ -1904,6 +1905,8 @@ export class FluxoraClient {
       'PATCH',
       \`/api/streams/\${streamId}/status\`,
       { body: { status: newStatus }, retry: options?.retry },
+      \`/api/streams/\${encodeURIComponent(streamId)}/status\`,
+      { body: { status: newStatus } },
     );
     return res.data;
   }
@@ -1942,7 +1945,7 @@ export class FluxoraClient {
    */
   async getPrivacyConsent(address: string): Promise<PrivacyConsent> {
     if (!address) throw new ValidationError('address is required');
-    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${address}\`);
+    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${encodeURIComponent(address)}\`);
     return res.data.consent;
   }
 
@@ -1962,7 +1965,7 @@ export class FluxoraClient {
   async getWebhookDelivery(id: string): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'GET',
-      \`/internal/webhooks/\${id}\`,
+      \`/internal/webhooks/\${encodeURIComponent(id)}\`,
     );
     return res.data;
   }

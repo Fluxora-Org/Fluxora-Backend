@@ -456,6 +456,7 @@ class FluxoraClient:
         if isinstance(data, dict) and "stream" in data:
             return cast(Stream, data["stream"])
         return cast(Stream, data)
+        return self._request("GET", f"/api/streams/{urllib.parse.quote(stream_id, safe='')}")
 
     def poll_stream_events(
         self,
@@ -467,7 +468,7 @@ class FluxoraClient:
         params: Dict[str, Any] = {"timeout": timeout}
         if since:
             params["since"] = since
-        return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
+        return self._request("GET", f"/api/streams/{urllib.parse.quote(stream_id, safe='')}/poll", params=params)
 
     def cancel_stream(self, stream_id: str) -> CancelStreamResponse:
         """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
@@ -475,6 +476,7 @@ class FluxoraClient:
     def cancel_stream(self, stream_id: str, retry: bool = False) -> Dict[str, Any]:
         """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
         return self._request("DELETE", f"/api/streams/{stream_id}/poll", allow_retry=retry)
+        return self._request("DELETE", f"/api/streams/{urllib.parse.quote(stream_id, safe='')}/poll")
 
     # --- Webhook Endpoints ---
 
@@ -497,6 +499,8 @@ class FluxoraClient:
     def get_webhook_delivery(self, delivery_id: str) -> Dict[str, Any]:
         """GET /internal/webhooks/deliveries/{deliveryId} - Get webhook status."""
         return self._request("GET", f"/internal/webhooks/deliveries/{delivery_id}")
+        """GET /api/webhooks/deliveries/{deliveryId} - Get webhook status."""
+        return self._request("GET", f"/api/webhooks/deliveries/{urllib.parse.quote(delivery_id, safe='')}")
 
     def list_outbox(self, priority: Optional[str] = None, status: str = "ready") -> Dict[str, Any]:
         """GET /internal/webhooks/outbox - List webhook outbox items."""
@@ -509,6 +513,8 @@ class FluxoraClient:
     def retry_dlq(self, dlq_id: str, secret: str) -> Dict[str, Any]:
         """POST /internal/webhooks/dlq/{dlqId}/retry - Retry dead-letter queue item."""
         return self._request("POST", f"/internal/webhooks/dlq/{dlq_id}/retry", json_data={"secret": secret})
+        """POST /api/webhooks/dlq/{dlqId}/retry - Retry dead-letter queue item."""
+        return self._request("POST", f"/api/webhooks/dlq/{urllib.parse.quote(dlq_id, safe='')}/retry", json_data={"secret": secret})
 
     def get_circuit_breakers(self, endpoint_url: Optional[str] = None) -> Dict[str, Any]:
         """GET /internal/webhooks/circuit-breakers - Inspect circuit breaker states."""
@@ -518,6 +524,7 @@ class FluxoraClient:
         """POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset - Reset circuit breaker."""
         encoded_url = urllib.parse.quote(endpoint_url, safe="")
         return self._request("POST", f"/internal/webhooks/circuit-breakers/{encoded_url}/reset")
+        return self._request("POST", f"/api/webhooks/circuit-breakers/{urllib.parse.quote(endpoint_url, safe='')}/reset")
 
     def get_metrics(self) -> Dict[str, Any]:
         """GET /internal/webhooks/metrics - Get webhook delivery metrics."""
