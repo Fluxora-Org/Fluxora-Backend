@@ -1062,6 +1062,113 @@ registry.registerPath({
 });
 
 // ── Stream export, SSE, long-poll and JSON-LD ─────────────────────────────────
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/auth/csrf',
+  summary: 'Issue double-submit CSRF token',
+  description:
+    'Rotates and returns a new CSRF token, sets the `fluxora_csrf` cookie (`SameSite=Lax`, `Secure` in production), and responds with `Cache-Control: no-store`.',
+  tags: ['auth'],
+  responses: {
+    '200': {
+      description: 'CSRF token issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            token: z.string(),
+          }),
+          example: { token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' },
+        },
+      },
+    },
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/api/auth/session',
+  summary: 'Create session (get JWT)',
+  tags: ['auth'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            address: z
+              .string()
+              .optional()
+              .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+            role: z.enum(['operator', 'viewer']).optional().openapi({ example: 'viewer' }),
+            idToken: z.string().optional().openapi({ description: 'External OIDC ID token' }),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    '200': {
+      description: 'JWT issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            token: z.string(),
+            user: z.object({ address: z.string(), role: z.string() }),
+          }),
+          example: { token: 'eyJ...', user: { address: 'GAAZI4...', role: 'viewer' } },
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Audit ─────────────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/audit',
+  summary: 'List audit log entries',
+  tags: ['audit'],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    '200': successResponse(
+      z.object({
+        entries: z.array(z.record(z.string(), z.unknown())),
+        total: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-01-01T00:00:00.000Z',
+              action: 'stream.create',
+              resourceType: 'stream',
+              resourceId: 'stream-abc123',
+              correlationId: 'req_abc123',
+              meta: null,
+            },
+          ],
+          total: 1,
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Audit entries'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Privacy ───────────────────────────────────────────────────────────────────
 
 /**
  * Envelope shared by SSE `stream_update` frames and long-poll bodies.
