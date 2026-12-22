@@ -30,6 +30,8 @@ import { getRuntimeEnv } from './config/runtime-env.js';
 
 import { app } from './app.js';
 import { addShutdownHook, gracefulShutdown } from './shutdown.js';
+import { app, registerProcessShutdownHooks } from './app.js';
+import { gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
 import { webhookDispatcher } from './webhooks/service.js';
 import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
@@ -332,6 +334,7 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       ],
     });
 
+    registerProcessShutdownHooks(app);
     server = app.listen(cfg.port, () => {
       // Start the transactional webhook outbox only after the HTTP server is
       // listening and the startup dependency probes (including Postgres) pass.
