@@ -449,7 +449,7 @@ outbound HTTP request automatically produces a child span — no manual
 | Library | Instrumentation class | Spans produced |
 |---------|-----------------------|----------------|
 | `pg` (Pool/Client) | `PgInstrumentation` | `pg.query` with `db.statement`, `db.parameters` attributes |
-| `http` / `https` | `HttpInstrumentation` | `HTTP <method>` for outbound requests; inbound server spans (suppressed for `/health` and `/metrics`) |
+| `http` / `https` | `HttpInstrumentation` | `HTTP <method>` for outbound requests; inbound server spans (suppressed for `/health`, `/health/*` except `/health/deployment`, `/metrics`, and `/grpc.health.v1.Health/*`) |
 | Express | `ExpressInstrumentation` | Route-handler and middleware spans |
 | ioredis | `IORedisInstrumentation` | `redis.<command>` spans |
 

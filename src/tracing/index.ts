@@ -49,6 +49,41 @@ function safeUrl(value: string | undefined, fallback: string): string {
   }
 }
 
+/**
+ * Determine whether an incoming HTTP request URL is an internal health probe
+ * or metrics scrape that should be excluded from HTTP auto-instrumentation.
+ *
+ * Ignored paths (query strings and trailing slashes are stripped before matching):
+ * - `/health` and `/health/*` (e.g. `/health/ready`, `/health/live`)
+ * - `/metrics` (e.g. Prometheus scrapes like `/metrics?format=prometheus`)
+ * - `/grpc.health.v1.Health/*` (gRPC health check HTTP/2 paths)
+ *
+ * Intentionally NOT ignored:
+ * - `/health/deployment` — operator deployment-parity checklist endpoint that
+ *   runs live dependency checks and should remain traced for diagnostics.
+ * - Lookalike paths such as `/healthz-not` or `/metrics-extra`.
+ */
+export function isProbeRequest(url: string | undefined): boolean {
+  if (!url) return false;
+
+  const queryIdx = url.indexOf('?');
+  const hashIdx = url.indexOf('#');
+  let end = url.length;
+  if (queryIdx !== -1 && queryIdx < end) end = queryIdx;
+  if (hashIdx !== -1 && hashIdx < end) end = hashIdx;
+
+  const rawPath = url.slice(0, end);
+  const pathname = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+
+  if (pathname === '/health/deployment') return false;
+  if (pathname === '/health' || pathname.startsWith('/health/')) return true;
+  if (pathname === '/metrics') return true;
+  if (pathname.startsWith('/grpc.health.v1.Health/')) return true;
+
+  return false;
+}
+
+import { addShutdownHook } from '../shutdown.js';
 import { getTracer, initializeTracer } from './hooks.js';
 
 // ── SDK singleton ─────────────────────────────────────────────────────────────
@@ -97,9 +132,8 @@ export function startTracing(): boolean {
       instrumentations: [
         // Propagates W3C traceparent on inbound HTTP and outbound fetch/http calls.
         new HttpInstrumentation({
-          // Suppress internal health-check noise.
-          ignoreIncomingRequestHook: (req) =>
-            req.url === '/health' || req.url === '/metrics',
+          // Suppress internal health-check and metrics-scrape noise.
+          ignoreIncomingRequestHook: (req) => isProbeRequest(req.url),
         }),
         // Auto-instruments Express route handlers and middleware.
         new ExpressInstrumentation(),
