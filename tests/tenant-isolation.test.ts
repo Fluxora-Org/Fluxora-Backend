@@ -25,12 +25,30 @@
  * All tests run without a live database (pg pool and repositories are mocked).
  */
 
+import request from 'supertest';
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
+import type { ApiKeyRecord } from '../src/db/types.js';
 
 // ── Mock the DB pool BEFORE any src imports resolve ─────────────────────────
 
 const mockFindWithCursor = vi.fn();
 const mockGetById = vi.fn();
+const inMemoryApiKeys = new Map<string, ApiKeyRecord>();
+
+vi.mock('../src/db/repositories/apiKeyRepository.js', () => ({
+  apiKeyRepository: {
+    insert: vi.fn(async (record: ApiKeyRecord) => {
+      inMemoryApiKeys.set(record.id, record);
+    }),
+    findActiveByPrefix: vi.fn(async (prefix: string) =>
+      Array.from(inMemoryApiKeys.values()).filter((k) => k.prefix === prefix && k.active),
+    ),
+    getById: vi.fn(async (id: string) => inMemoryApiKeys.get(id)),
+    rotate: vi.fn(),
+    revoke: vi.fn(),
+    listAll: vi.fn(async () => Array.from(inMemoryApiKeys.values())),
+  },
+}));
 
 vi.mock('../src/db/repositories/streamRepository.js', () => ({
   streamRepository: {
@@ -58,10 +76,16 @@ vi.mock('../src/db/repositories/streamRepository.js', () => ({
 }));
 
 vi.mock('../src/db/pool.js', () => ({
+  createPool: vi.fn(() => ({
+    query: vi.fn().mockResolvedValue({ rows: [] }),
+    on: vi.fn(),
+    end: vi.fn(),
+  })),
   getPool: vi.fn(() => ({})),
   query: vi.fn().mockResolvedValue({ rows: [] }),
   PoolExhaustedError: class PoolExhaustedError extends Error { name = 'PoolExhaustedError'; },
   DuplicateEntryError: class DuplicateEntryError extends Error { name = 'DuplicateEntryError'; },
+  QueryTimeoutError: class QueryTimeoutError extends Error { name = 'QueryTimeoutError'; },
 }));
 
 vi.mock('../src/db/replicaPool.js', () => ({
@@ -96,7 +120,14 @@ vi.mock('../src/redis/jwtRevocationStore.js', () => ({
 
 // ── Application imports ───────────────────────────────────────────────────────
 
+import app from '../src/app.js';
 import { initializeConfig } from '../src/config/env.js';
+import { generateToken } from '../src/lib/auth.js';
+import { createApiKey } from '../src/lib/apiKey.js';
+import { Permission } from '../src/middleware/auth.js';
+import { weakEntityTag } from '../src/utils/conditionalGet.js';
+import { getActiveSseConnectionCount } from '../src/streams/sseConnectionLimiter.js';
+import { getActiveLongPollConnectionCount } from '../src/streams/longPoll.js';
 import {
   setTenantContext,
   resetTenantContext,
@@ -161,6 +192,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  inMemoryApiKeys.clear();
   resetTenantContext();
 
   // Default: getById returns the correct stream for each ID
@@ -474,5 +506,284 @@ describe('Criterion 5 — Documentation alignment: failure modes are tested', ()
     expect(thrownError).not.toBeNull();
     expect(thrownError?.name).toBe('CrossTenantNotGrantedError');
     expect(thrownError?.message).toMatch(/cross-tenant access is forbidden/i);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Route-level stream read auth & tenant isolation
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Stream read routes — JWT auth, tenant isolation, and API-key compatibility', () => {
+  const OPERATOR_ADDRESS = 'GOPERATOR0000000000000000000000000000000000000000000000000';
+
+  function makeViewerToken(address: string): string {
+    return generateToken({
+      address,
+      role: 'viewer',
+      permissions: [Permission.STREAMS_READ],
+    });
+  }
+
+  function makeOperatorToken(): string {
+    return generateToken({
+      address: OPERATOR_ADDRESS,
+      role: 'operator',
+      permissions: [Permission.STREAMS_READ, Permission.STREAMS_WRITE],
+    });
+  }
+
+  /**
+   * Open an SSE request and resolve with the HTTP status once the first chunk
+   * or end of response arrives, immediately destroying the stream on 200 so
+   * the connection closes cleanly without hanging.
+   */
+  function requestSse(path: string, headers: Record<string, string>) {
+    return request(app)
+      .get(path)
+      .set(headers)
+      .buffer(false)
+      .parse((res, callback) => {
+        if (res.statusCode === 200) {
+          res.once('data', (chunk) => {
+            res.destroy();
+            callback(null, chunk.toString());
+          });
+        } else {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += chunk.toString();
+          });
+          res.on('end', () => callback(null, body));
+        }
+      });
+  }
+
+  describe('GET /api/streams (list) and GET /api/streams/export', () => {
+    it('allows JWT viewer A to list their own streams', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams?sender=${TENANT_A_ADDRESS}`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.streams).toHaveLength(1);
+      expect(res.body.data.streams[0].id).toBe(STREAM_A.id);
+    });
+
+    it('rejects JWT viewer A listing without sender/recipient filter (403)', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get('/api/streams')
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(403);
+    });
+
+    it('rejects JWT viewer A listing Tenant B streams (403)', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams?sender=${TENANT_B_ADDRESS}`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(403);
+    });
+
+    it('rejects JWT viewer A on full export (403)', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get('/api/streams/export')
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(403);
+    });
+  });
+
+  describe('GET /api/streams/:id', () => {
+    it('returns 200 for JWT viewer A reading their own stream (sender)', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_A.id}`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.stream.id).toBe(STREAM_A.id);
+    });
+
+    it('returns 404 for JWT viewer A reading Tenant B stream', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(404);
+    });
+
+    it('returns 404 (not 304) for JWT viewer A even with matching If-None-Match ETag', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const etag = weakEntityTag(STREAM_B);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}`)
+        .set('Authorization', `Bearer ${tokenA}`)
+        .set('If-None-Match', etag);
+
+      expect(res.status).toBe(404);
+    });
+
+    it('returns 200 for JWT viewer who is the stream recipient', async () => {
+      const recipientToken = makeViewerToken(STREAM_B.recipient_address);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}`)
+        .set('Authorization', `Bearer ${recipientToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.stream.id).toBe(STREAM_B.id);
+    });
+
+    it('returns 200 for JWT operator bypassing tenant scope', async () => {
+      const operatorToken = makeOperatorToken();
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}`)
+        .set('Authorization', `Bearer ${operatorToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.stream.id).toBe(STREAM_B.id);
+    });
+
+    it('allows API-key-only read as before', async () => {
+      const { key } = await createApiKey('test-reader', ['streams:read']);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}`)
+        .set('X-API-Key', key);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.stream.id).toBe(STREAM_B.id);
+    });
+  });
+
+  describe('GET /api/streams/:id/export.jsonld', () => {
+    it('returns 404 for JWT viewer A on Tenant B stream', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/export.jsonld`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(404);
+    });
+
+    it('returns 404 (not 304) for JWT viewer A even with matching If-None-Match ETag', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const etag = weakEntityTag(STREAM_B);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/export.jsonld`)
+        .set('Authorization', `Bearer ${tokenA}`)
+        .set('If-None-Match', etag);
+
+      expect(res.status).toBe(404);
+    });
+
+    it('returns 200 for JWT viewer who is the stream recipient', async () => {
+      const recipientToken = makeViewerToken(STREAM_B.recipient_address);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/export.jsonld`)
+        .set('Authorization', `Bearer ${recipientToken}`);
+
+      expect(res.status).toBe(200);
+    });
+
+    it('returns 200 for JWT operator', async () => {
+      const operatorToken = makeOperatorToken();
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/export.jsonld`)
+        .set('Authorization', `Bearer ${operatorToken}`);
+
+      expect(res.status).toBe(200);
+    });
+
+    it('allows API-key-only read as before', async () => {
+      const { key } = await createApiKey('test-reader-jsonld', ['streams:read']);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/export.jsonld`)
+        .set('X-API-Key', key);
+
+      expect(res.status).toBe(200);
+    });
+  });
+
+  describe('GET /api/streams/:id/events (SSE)', () => {
+    it('returns 404 for JWT viewer A on Tenant B stream without holding a connection slot', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await requestSse(`/api/streams/${STREAM_B.id}/events`, {
+        Authorization: `Bearer ${tokenA}`,
+      });
+
+      expect(res.status).toBe(404);
+      expect(getActiveSseConnectionCount()).toBe(0);
+    });
+
+    it('returns 200 for JWT viewer who is the stream recipient', async () => {
+      const recipientToken = makeViewerToken(STREAM_B.recipient_address);
+      const res = await requestSse(`/api/streams/${STREAM_B.id}/events`, {
+        Authorization: `Bearer ${recipientToken}`,
+      });
+
+      expect(res.status).toBe(200);
+    });
+
+    it('returns 200 for JWT operator', async () => {
+      const operatorToken = makeOperatorToken();
+      const res = await requestSse(`/api/streams/${STREAM_B.id}/events`, {
+        Authorization: `Bearer ${operatorToken}`,
+      });
+
+      expect(res.status).toBe(200);
+    });
+
+    it('allows API-key-only SSE read as before', async () => {
+      const { key } = await createApiKey('test-reader-sse', ['streams:read']);
+      const res = await requestSse(`/api/streams/${STREAM_B.id}/events`, {
+        'X-API-Key': key,
+      });
+
+      expect(res.status).toBe(200);
+    });
+  });
+
+  describe('GET /api/streams/:id/poll (long-poll)', () => {
+    it('returns 404 for JWT viewer A on Tenant B stream without holding a connection slot', async () => {
+      const tokenA = makeViewerToken(TENANT_A_ADDRESS);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/poll?timeout=1`)
+        .set('Authorization', `Bearer ${tokenA}`);
+
+      expect(res.status).toBe(404);
+      expect(getActiveLongPollConnectionCount()).toBe(0);
+    });
+
+    it('returns 200 for JWT viewer who is the stream recipient', async () => {
+      const recipientToken = makeViewerToken(STREAM_B.recipient_address);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/poll?timeout=1`)
+        .set('Authorization', `Bearer ${recipientToken}`);
+
+      expect(res.status).toBe(200);
+    });
+
+    it('returns 200 for JWT operator', async () => {
+      const operatorToken = makeOperatorToken();
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/poll?timeout=1`)
+        .set('Authorization', `Bearer ${operatorToken}`);
+
+      expect(res.status).toBe(200);
+    });
+
+    it('allows API-key-only long-poll read as before', async () => {
+      const { key } = await createApiKey('test-reader-poll', ['streams:read']);
+      const res = await request(app)
+        .get(`/api/streams/${STREAM_B.id}/poll?timeout=1`)
+        .set('X-API-Key', key);
+
+      expect(res.status).toBe(200);
+    });
   });
 });

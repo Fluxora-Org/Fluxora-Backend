@@ -13,8 +13,12 @@ import {
   validationError,
 } from '../../middleware/errorHandler.js';
 import { requireIdempotencyKey, parseIdempotencyKeyHeader } from '../../middleware/requestProtection.js';
-import { authenticate, requireAuth, authenticateApiKey, requireScope } from '../../middleware/auth.js';
+import { authenticate, authenticateApiKey, requirePrincipal, requireScope } from '../../middleware/auth.js';
 import { recordAuditEvent } from '../../lib/auditLog.js';
+import { authenticate, requireAuth, authenticateApiKey, requireScope } from '../../middleware/auth.js';
+import { recordAuditEventToDb } from '../../lib/auditLog.js';
+import { raiseAlert } from '../../lib/alerts.js';
+import { logger } from '../../lib/logger.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { createStreamFromApi } from '../../db/repositories/streamApiQueries.js';
 import { issueWriteFencePin, WRITE_FENCE_HEADER } from '../../db/writeFencePin.js';
@@ -33,11 +37,96 @@ import {
   withDbErrors,
   withStatusConflicts,
 } from './guards.js';
+/**
+ * Return a stable, non-secret identity for the principal that performed a
+ * stream mutation. API-key identifiers are safe to retain; raw credentials
+ * are never included in audit metadata.
+ */
+export function auditActor(req: Request): {
+  actor: string;
+  actorType: 'jwt' | 'api_key';
+  role?: string;
+} {
+  if (req.keyId !== undefined) {
+    return {
+      actor: `key:${req.keyId}`,
+      actorType: 'api_key',
+      ...(req.user?.role ? { role: req.user.role } : {}),
+    };
+  }
+
+  return {
+    actor: req.user?.address ?? req.callerAddress ?? 'unknown',
+    actorType: 'jwt',
+    ...(req.user?.role ? { role: req.user.role } : {}),
+  };
+}
+
+/**
+ * Persist the audit row after the stream mutation has committed. Audit
+ * failures are surfaced to operators but must not turn a successful stream
+ * mutation into a failed HTTP request.
+ */
+export async function persistStreamAudit(
+  req: Request,
+  action: 'STREAM_CREATED' | 'STREAM_CANCELLED' | 'STREAM_STATUS_UPDATED',
+  resourceId: string,
+  meta?: Record<string, unknown>,
+): Promise<void> {
+  const principal = auditActor(req);
+  const correlationId = req.correlationId ?? '';
+  try {
+    await recordAuditEventToDb(action, 'stream', resourceId, correlationId, {
+      ...principal,
+      ...meta,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error('Failed to persist stream lifecycle audit event', correlationId, {
+      action,
+      resourceId,
+      actor: principal.actor,
+      actorType: principal.actorType,
+      error: message,
+    });
+    raiseAlert({
+      name: 'stream_audit_persistence_failed',
+      severity: 'critical',
+      message: 'A stream lifecycle audit event could not be persisted',
+      correlationId,
+      context: { action, resourceId, actor: principal.actor, actorType: principal.actorType },
+    });
+  }
+}
+
 import {
   getIdempotencyStore,
   getIdempotencyTtlSeconds,
   isIdempotencyHealthy,
 } from './state.js';
+
+/**
+ * Derive a principal-typed idempotency tenant namespace (`jwt:<address>` or
+ * `key:<keyId>`) so JWT and API-key callers never share or mix namespaces.
+ */
+function resolveIdempotencyTenant(req: Request): string {
+  if (req.principal?.kind === 'jwt') {
+    return `jwt:${req.principal.address}`;
+  }
+  if (req.principal?.kind === 'api_key') {
+    return `key:${req.principal.keyId}`;
+  }
+  if (req.keyId) {
+    return `key:${req.keyId}`;
+  }
+  if (req.user?.address) {
+    return `jwt:${req.user.address}`;
+  }
+  if (req.callerAddress) {
+    return `jwt:${req.callerAddress}`;
+  }
+  return 'anonymous';
+}
 
 /**
  * POST /api/streams
@@ -70,10 +159,9 @@ async function createStreamHandler(req: Request, res: Response): Promise<void> {
   // Tenant scope for the idempotency key must come from the authenticated
   // principal, never from the request body: `input.sender` is caller-supplied,
   // so falling back to it would let an unverified field decide whose
-  // idempotency namespace a write lands in. `callerAddress` is the same
-  // principal the ownership check further down uses, and `keyId` keeps
-  // distinct API keys in distinct namespaces.
-  const tenantId = req.callerAddress ?? req.keyId ?? req.user?.address ?? 'anonymous';
+  // idempotency namespace a write lands in. Prefixing with `jwt:` or `key:`
+  // keeps JWT and API-key principals in strictly separate namespaces.
+  const tenantId = resolveIdempotencyTenant(req);
   const idempotencyStore = getIdempotencyStore();
   const existingResponse = await idempotencyStore.get(idempotencyKey, tenantId);
 
@@ -115,20 +203,38 @@ async function createStreamHandler(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const created = await withDbErrors(() => createStreamFromApi(input, requestId));
+  const ttlSeconds = getIdempotencyTtlSeconds();
+  const acquired = await idempotencyStore.start(idempotencyKey, tenantId, ttlSeconds);
+  if (!acquired) {
+    throw new ApiError(
+      409,
+      ApiErrorCode.CONFLICT,
+      'An identical request is already being processed',
+      { hint: 'Retry after the in-flight request completes' },
+    );
+  }
 
-  const stream = toApiStream(created.stream);
-  const responseEnvelope = successResponse(stream, requestId);
-  await idempotencyStore.set(
-    idempotencyKey,
-    tenantId,
-    { version: ENVELOPE_VERSION, requestFingerprint, statusCode: 201, body: responseEnvelope },
-    getIdempotencyTtlSeconds(),
-  );
+  let stream: ReturnType<typeof toApiStream>;
+  let responseEnvelope: ReturnType<typeof successResponse<ReturnType<typeof toApiStream>>>;
+  try {
+    const created = await withDbErrors(() => createStreamFromApi(input, requestId));
+
+    stream = toApiStream(created.stream);
+    responseEnvelope = successResponse(stream, requestId);
+    await idempotencyStore.set(
+      idempotencyKey,
+      tenantId,
+      { version: ENVELOPE_VERSION, requestFingerprint, statusCode: 201, body: responseEnvelope },
+      ttlSeconds,
+    );
+  } catch (err) {
+    await idempotencyStore.release(idempotencyKey, tenantId);
+    throw err;
+  }
 
   SerializationLogger.amountSerialized(2, requestId);
   info('Stream created', { id: stream.id, requestId, correlationId, action: 'created' });
-  recordAuditEvent('STREAM_CREATED', 'stream', stream.id, correlationId ?? '', {
+  await persistStreamAudit(req, 'STREAM_CREATED', stream.id, {
     depositAmount: input.depositAmount,
     ratePerSecond: input.ratePerSecond,
     sender: input.sender,
@@ -183,7 +289,7 @@ async function cancelStreamHandler(req: Request, res: Response): Promise<void> {
   );
 
   info('Stream cancelled', { id, requestId });
-  recordAuditEvent('STREAM_CANCELLED', 'stream', id, req.correlationId ?? '');
+  await persistStreamAudit(req, 'STREAM_CANCELLED', id);
 
   res.json(successResponse({ message: 'Stream cancelled', id }, requestId));
 }
@@ -226,6 +332,7 @@ async function updateStreamStatusHandler(req: Request, res: Response): Promise<v
 
   const actor = req.callerAddress ?? req.user?.address ?? req.keyId;
   info('Stream status updated', { id, from: record.status, to: requestedStatus, requestId });
+  await persistStreamAudit(req, 'STREAM_STATUS_UPDATED', id, { from: record.status, to: requestedStatus });
   recordAuditEvent('STREAM_STATUS_UPDATED', 'stream', id, req.correlationId ?? '', {
     from: record.status,
     to: requestedStatus,
@@ -239,8 +346,8 @@ export function registerWriteRoutes(router: Router): void {
   router.post(
     '/',
     authenticate,
-    requireAuth,
     authenticateApiKey,
+    requirePrincipal,
     requireScope('streams:write'),
     requireIdempotencyKey,
     asyncHandler(createStreamHandler),
@@ -248,8 +355,8 @@ export function registerWriteRoutes(router: Router): void {
   router.delete(
     '/:id',
     authenticate,
-    requireAuth,
     authenticateApiKey,
+    requirePrincipal,
     requireScope('streams:write'),
     enforceStreamScope,
     asyncHandler(cancelStreamHandler),

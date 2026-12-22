@@ -490,3 +490,51 @@ describe('Guard applied consistently — every protected route rejects without c
     });
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. CSRF protection on /api/admin and /api/rate-limits mutations
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('CSRF protection on protected router mutations', () => {
+  it('PUT /api/admin/pause returns 403 when cookie is sent without X-CSRF-Token', async () => {
+    const res = await authed(request(app).put('/api/admin/pause'))
+      .set('Cookie', 'session=abc123')
+      .send({ streamCreation: true });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('FORBIDDEN');
+    expect(res.body.error.message).toMatch(/CSRF/i);
+  });
+
+  it('PUT /api/admin/pause passes when cookie and X-CSRF-Token match', async () => {
+    const csrfRes = await request(app).get('/api/auth/csrf');
+    expect(csrfRes.status).toBe(200);
+    const token: string = csrfRes.body.data.token;
+
+    const res = await authed(request(app).put('/api/admin/pause'))
+      .set('Cookie', `session=abc123; fluxora_csrf=${token}`)
+      .set('X-CSRF-Token', token)
+      .send({ streamCreation: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+  });
+
+  it('PUT /api/admin/pause allows bearer-only requests without cookies', async () => {
+    const res = await authed(request(app).put('/api/admin/pause'))
+      .send({ streamCreation: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+  });
+
+  it('PUT /api/rate-limits/config returns 403 when cookie is sent without X-CSRF-Token', async () => {
+    const res = await authed(request(app).put('/api/rate-limits/config'))
+      .set('Cookie', 'session=abc123')
+      .send({ windowMs: 60000, max: 100 });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('FORBIDDEN');
+    expect(res.body.error.message).toMatch(/CSRF/i);
+  });
+});
