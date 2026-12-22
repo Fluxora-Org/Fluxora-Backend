@@ -57,7 +57,10 @@ describe('OIDC provider — verifyIdToken (end-to-end, mocked JWKS)', () => {
     expect(result.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
     expect(result.role).toBe('operator');
     expect(result.sub).toBe('user-123');
-    expect(fetchMock).toHaveBeenCalledWith(`${ISSUER}/.well-known/jwks.json`);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${ISSUER}/.well-known/jwks.json`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('rejects a token whose subject is not a Stellar address and has no Stellar claim', async () => {

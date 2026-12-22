@@ -26,8 +26,20 @@ interface CachedJwks {
   expiresAt: number;
 }
 
+/** Default timeout (ms) for HTTP JWKS fetches. */
+export const DEFAULT_JWKS_FETCH_TIMEOUT_MS = 5_000;
+
+/** Default cooldown window (ms) between forced JWKS refreshes on unknown kid. */
+export const DEFAULT_JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
+
 // In-memory cache for JWKS
 const jwksMemoryCache = new Map<string, CachedJwks>();
+
+// In-flight forced JWKS refresh promises keyed by normalized issuer URL
+const inFlightForcedRefreshes = new Map<string, Promise<JwksResponse>>();
+
+// Timestamp (ms) of the last forced JWKS refresh triggered by an unknown kid
+let lastForcedRefreshAt: number | null = null;
 
 // In-memory cache for replay prevention
 // Stores replayKey -> expiration timestamp (ms)
@@ -155,12 +167,21 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
  */
 export async function getJwks(
   issuerUrl: string,
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; timeoutMs?: number } = {}
 ): Promise<JwksResponse> {
   const normalizedIssuer = issuerUrl.replace(/\/$/, '');
   const jwksUrl = `${normalizedIssuer}/.well-known/jwks.json`;
   const redisKey = `fluxora:jwks:${normalizedIssuer}`;
   const now = Date.now();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_JWKS_FETCH_TIMEOUT_MS;
+
+  // Coalesce concurrent forced refreshes for the same issuer
+  if (options.forceRefresh) {
+    const existingRefresh = inFlightForcedRefreshes.get(normalizedIssuer);
+    if (existingRefresh) {
+      return existingRefresh;
+    }
+  }
 
   // 1. Check in-memory cache
   if (!options.forceRefresh) {
@@ -194,60 +215,77 @@ export async function getJwks(
     }
   }
 
-  // 3. Fetch from HTTP endpoint
-  info(`Fetching JWKS from external provider: ${jwksUrl}`);
-  let response: globalThis.Response;
-  try {
-    response = await fetch(jwksUrl);
-  } catch (err) {
-    const msg = `JWKS fetch request failed: ${err instanceof Error ? err.message : String(err)}`;
-    error(msg);
-    throw new Error(msg);
-  }
-
-  if (!response.ok) {
-    const msg = `JWKS fetch failed with HTTP status ${response.status}`;
-    error(msg);
-    throw new Error(msg);
-  }
-
-  let jwks: JwksResponse;
-  try {
-    jwks = (await response.json()) as JwksResponse;
-  } catch (err) {
-    const msg = `JWKS response is not valid JSON: ${err instanceof Error ? err.message : String(err)}`;
-    error(msg);
-    throw new Error(msg);
-  }
-
-  if (!jwks || !Array.isArray(jwks.keys)) {
-    const msg = 'Invalid JWKS format returned from identity provider';
-    error(msg);
-    throw new Error(msg);
-  }
-
-  // TTL is 24 hours (86400 seconds)
-  const ttlSeconds = 86400;
-
-  // 4. Cache in memory
-  jwksMemoryCache.set(normalizedIssuer, {
-    jwks,
-    expiresAt: now + ttlSeconds * 1000,
-  });
-
-  // 5. Cache in Redis
-  try {
-    const redis = await getOidcRedisClient();
-    if (redis) {
-      await redis.set(redisKey, JSON.stringify(jwks), { ex: ttlSeconds });
+  const fetchAndCache = async (): Promise<JwksResponse> => {
+    // 3. Fetch from HTTP endpoint
+    info(`Fetching JWKS from external provider: ${jwksUrl}`);
+    let response: globalThis.Response;
+    try {
+      response = await fetch(jwksUrl, { signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+      const msg = `JWKS fetch request failed: ${err instanceof Error ? err.message : String(err)}`;
+      error(msg);
+      throw new Error(msg);
     }
-  } catch (err) {
-    warn('Failed to cache JWKS in Redis', {
-      error: err instanceof Error ? err.message : String(err),
+
+    if (!response.ok) {
+      const msg = `JWKS fetch failed with HTTP status ${response.status}`;
+      error(msg);
+      throw new Error(msg);
+    }
+
+    let jwks: JwksResponse;
+    try {
+      jwks = (await response.json()) as JwksResponse;
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        const msg = `JWKS fetch request failed: ${err.message}`;
+        error(msg);
+        throw new Error(msg);
+      }
+      const msg = `JWKS response is not valid JSON: ${err instanceof Error ? err.message : String(err)}`;
+      error(msg);
+      throw new Error(msg);
+    }
+
+    if (!jwks || !Array.isArray(jwks.keys)) {
+      const msg = 'Invalid JWKS format returned from identity provider';
+      error(msg);
+      throw new Error(msg);
+    }
+
+    // TTL is 24 hours (86400 seconds)
+    const ttlSeconds = 86400;
+
+    // 4. Cache in memory
+    jwksMemoryCache.set(normalizedIssuer, {
+      jwks,
+      expiresAt: Date.now() + ttlSeconds * 1000,
     });
+
+    // 5. Cache in Redis
+    try {
+      const redis = await getOidcRedisClient();
+      if (redis) {
+        await redis.set(redisKey, JSON.stringify(jwks), { ex: ttlSeconds });
+      }
+    } catch (err) {
+      warn('Failed to cache JWKS in Redis', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return jwks;
+  };
+
+  if (options.forceRefresh) {
+    const refreshPromise = fetchAndCache().finally(() => {
+      inFlightForcedRefreshes.delete(normalizedIssuer);
+    });
+    inFlightForcedRefreshes.set(normalizedIssuer, refreshPromise);
+    return refreshPromise;
   }
 
-  return jwks;
+  return fetchAndCache();
 }
 
 /**
@@ -382,8 +420,28 @@ export async function verifyIdToken(idToken: string): Promise<{
   let jwks = await getJwks(issuerUrl);
   let jwk = jwks.keys.find((k) => k.kid === kid);
 
-  // If signing key not found, force-refresh the JWKS once in case of recent key rotation
+  // If signing key not found, force-refresh the JWKS once per cooldown window in case of recent key rotation
   if (!jwk) {
+    const normalizedIssuer = issuerUrl.replace(/\/$/, '');
+    const now = Date.now();
+    const hasInFlightRefresh = inFlightForcedRefreshes.has(normalizedIssuer);
+    const cooldownElapsed =
+      lastForcedRefreshAt === null || now - lastForcedRefreshAt > DEFAULT_JWKS_FORCE_REFRESH_COOLDOWN_MS;
+
+    if (!hasInFlightRefresh && !cooldownElapsed) {
+      warn('Throttled JWKS force-refresh for unknown kid within cooldown window', {
+        kid,
+        issuerUrl,
+        cooldownMs: DEFAULT_JWKS_FORCE_REFRESH_COOLDOWN_MS,
+        elapsedMs: now - (lastForcedRefreshAt ?? 0),
+      });
+      throw new Error(`Signing key not found for kid: ${kid}`);
+    }
+
+    if (!hasInFlightRefresh) {
+      lastForcedRefreshAt = now;
+    }
+
     info(`Signing key not found in cache for kid: ${kid}. Force-refreshing JWKS...`);
     jwks = await getJwks(issuerUrl, { forceRefresh: true });
     jwk = jwks.keys.find((k) => k.kid === kid);
@@ -430,6 +488,8 @@ export async function verifyIdToken(idToken: string): Promise<{
 export async function _resetOidcProviderForTest(): Promise<void> {
   stopReplayCacheSweepTimer();
   jwksMemoryCache.clear();
+  inFlightForcedRefreshes.clear();
+  lastForcedRefreshAt = null;
   memoryReplayCache.clear();
   if (redisClient) {
     try {
