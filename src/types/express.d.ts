@@ -39,6 +39,11 @@ declare global {
        * Present only when a valid API key was presented on the request.
        */
       keyScopes?: string[];
+      /**
+       * Attached by requirePrincipal middleware; the single resolved
+       * authentication principal (either a JWT user or an API key).
+       */
+      principal?: import('../middleware/auth.js').Principal;
       /** Attached by authLockoutMiddleware; the AuthAttemptStore instance for recording auth failures. */
       authAttemptStore?: import('../redis/authAttemptStore.js').AuthAttemptStore;
     }

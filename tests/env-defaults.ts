@@ -9,13 +9,15 @@
  * imports are evaluated in source order.
  */
 
+/** Offline placeholder database URL used when no live database is configured. */
+export const OFFLINE_DATABASE_URL = 'postgresql://localhost/fluxora_test';
+
 process.env.NODE_ENV = process.env.NODE_ENV ?? 'test';
 process.env.RATE_LIMIT_ENABLED = process.env.RATE_LIMIT_ENABLED ?? 'false';
 // Disable Redis in tests to prevent connection attempts to a non-existent server.
 // Tests that need Redis semantics use FakeRedisClient or InMemoryIdempotencyStore directly.
 process.env.REDIS_ENABLED = process.env.REDIS_ENABLED ?? 'false';
-process.env.DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgresql://localhost/fluxora_test';
+process.env.DATABASE_URL = process.env.DATABASE_URL ?? OFFLINE_DATABASE_URL;
 process.env.JWT_SECRET =
   process.env.JWT_SECRET ?? 'a-very-long-secret-key-for-testing-only-12345';
 process.env.INDEXER_WORKER_TOKEN =

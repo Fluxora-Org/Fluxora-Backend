@@ -20,7 +20,7 @@ import { WorkerPool, BATCH_HASH_THRESHOLD, resolveWorkerUrl, type WorkerPoolOpti
 import type { HashTaskMessage, HashResultMessage } from './pgcryptoWorker.js';
 
 export const PGCRYPTO_KEY_MIN_LENGTH = 32;
-export const PGP_SYM_ENCRYPT_OPTIONS = 'cipher-algo=aes256,compress-algo=0,armor';
+export const PGP_SYM_ENCRYPT_OPTIONS = 'cipher-algo=aes256,compress-algo=0';
 export const PGP_MESSAGE_PREFIX = '-----BEGIN PGP MESSAGE-----';
 
 export interface PgcryptoKeySet {
@@ -51,7 +51,7 @@ export function computeAddressHashes(address: string, keys: PgcryptoKeySet): {
  * Build a pgcrypto encryption expression for a plaintext address parameter.
  */
 export function pgpEncryptAddressParam(addressParamIndex: number, keyParamIndex: number): string {
-  return `pgp_sym_encrypt($${addressParamIndex}, $${keyParamIndex}, '${PGP_SYM_ENCRYPT_OPTIONS}')`;
+  return `armor(pgp_sym_encrypt($${addressParamIndex}, $${keyParamIndex}, '${PGP_SYM_ENCRYPT_OPTIONS}'))`;
 }
 
 /**

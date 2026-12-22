@@ -32,9 +32,9 @@ export function rowToStreamEventRecord(
   const toIsoString = (column: string): string => r.requireDate(column).toISOString();
 
   return {
-    eventId: r.requireString('vent_id'),
+    eventId: r.requireString('event_id'),
     ledger: r.requireInt('ledger', { min: 0 }),
-    ledgerHash: r.optionalString('vent_id'),
+    ledgerHash: r.optionalString('ledger_hash'),
     contractId: r.requireString('contract_id'),
     topic: r.requireString('topic'),
     txHash: r.requireString('tx_hash'),
@@ -347,7 +347,26 @@ export class PostgresContractEventStore implements ContractEventStore {
 
   async getEvents(filter: StreamEventReplayFilter = {}): Promise<StreamEventReplayResult> {
     const limit = Math.min(filter.limit ?? 100, 1000);
-    const offset = filter.offset ?? 0;
+
+    // When a cursor is provided, resolve it to its (ledger, event_id) position
+    // first. An unknown cursor means the event was evicted (reorg or pruning)
+    // and the caller must resync — the same contract as InMemoryContractEventStore.
+    let cursorLedger: number | undefined;
+    if (filter.afterEventId !== undefined) {
+      const cursorResult = await this.client.query<{ ledger: number }>(
+        `SELECT ledger FROM ${this.tableName} WHERE event_id = $1 LIMIT 1`,
+        [filter.afterEventId],
+      );
+      if (cursorResult.rows.length === 0) {
+        throw new StaleCursorError(filter.afterEventId);
+      }
+      cursorLedger = cursorResult.rows[0]!.ledger;
+    }
+
+    // offset is only meaningful for page-number style pagination. When a keyset
+    // cursor is in use the position is already encoded in (cursorLedger, afterEventId).
+    const offset = cursorLedger !== undefined ? 0 : (filter.offset ?? 0);
+
     const clauses: string[] = [];
     const values: unknown[] = [];
 
@@ -375,9 +394,12 @@ export class PostgresContractEventStore implements ContractEventStore {
       values.push(filter.toHappenedAt);
       clauses.push(`happened_at <= $${values.length}`);
     }
-    if (filter.afterEventId !== undefined) {
+    if (cursorLedger !== undefined && filter.afterEventId !== undefined) {
+      // Keyset predicate: resume strictly after (cursorLedger, afterEventId) in
+      // the canonical (ledger ASC, event_id ASC) order.
+      values.push(cursorLedger);
       values.push(filter.afterEventId);
-      clauses.push(`event_id > $${values.length}`);
+      clauses.push(`(ledger > $${values.length - 1} OR (ledger = $${values.length - 1} AND event_id > $${values.length}))`);
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -394,7 +416,7 @@ export class PostgresContractEventStore implements ContractEventStore {
     );
     const events = dataResult.rows.map((row) => rowToStreamEventRecord(row, this.tableName));
     const lastEvent = events[events.length - 1];
-    const nextCursor = events.length === limit && total > offset + limit && lastEvent
+    const nextCursor = events.length === limit && total > limit && lastEvent
       ? lastEvent.eventId
       : undefined;
 

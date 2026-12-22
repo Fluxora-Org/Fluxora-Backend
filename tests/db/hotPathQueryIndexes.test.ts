@@ -24,10 +24,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pg from 'pg';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const OFFLINE_TEST_DATABASE_URL = 'postgresql://localhost/fluxora_test';
-const hasExplicitDatabaseUrl = Boolean(DATABASE_URL && DATABASE_URL !== OFFLINE_TEST_DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 /** Definition of hot-path queries and their expected indexes. */
 export const HOT_PATH_QUERIES = [
@@ -204,11 +201,11 @@ describe('Hot-Path Query Indexes — Offline Contract', () => {
 // Live Database Integration Tests (Skipped if DATABASE_URL is not set)
 // ---------------------------------------------------------------------------
 
-describe.skipIf(!hasExplicitDatabaseUrl)('Hot-Path Query Indexes — Live DB Integration', () => {
+describeLiveDb('Hot-Path Query Indexes — Live DB Integration', () => {
   let client: pg.Client;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     await client.connect();
 
     // Verify tables exist
