@@ -251,8 +251,8 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
         });
     });
 
-    process.on('SIGTERM', () => void gracefulShutdown(server!, 'SIGTERM'));
-    process.on('SIGINT',  () => void gracefulShutdown(server!, 'SIGINT'));
+    process.on('SIGTERM', () => void gracefulShutdown(server!, 'SIGTERM', cfg.shutdownTimeoutMs));
+    process.on('SIGINT', () => void gracefulShutdown(server!, 'SIGINT', cfg.shutdownTimeoutMs));
   })().catch((err) => {
     logger.error('startup:fatal', undefined, {
       error: err instanceof Error ? err.message : String(err),
