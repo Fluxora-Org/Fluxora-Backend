@@ -10,7 +10,6 @@
  */
 import type { Request, Response, Router } from 'express';
 import { asyncHandler, notFound, validationError } from '../../middleware/errorHandler.js';
-import { authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { STALE_CURSOR_ERROR_CODE, StaleCursorError } from '../../indexer/store.js';
 import { getClientIp } from '../../ws/connectionLimiter.js';
@@ -23,7 +22,13 @@ import { resolveLongPollConnectionLimits, tryAcquireLongPollConnection } from '.
 import { streamUpdateEnvelope } from '../../serialization/stream.js';
 import { successResponse } from '../../utils/response.js';
 import { warn } from '../../lib/logger.js';
-import { parseLastEventIdHeader, parseLongPollTimeoutMs, rethrowDbError } from './guards.js';
+import {
+  assertCallerMayRead,
+  parseLastEventIdHeader,
+  parseLongPollTimeoutMs,
+  rethrowDbError,
+  streamReadAuth,
+} from './guards.js';
 import {
   getReplayEventStore,
   rejectOverLimitConnection,
@@ -67,6 +72,12 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
   if (!record) {
     connection.cleanup('not_found');
     throw notFound('Stream', id);
+  }
+  try {
+    assertCallerMayRead(req.callerAddress, record);
+  } catch (err) {
+    connection.cleanup('not_found');
+    throw err;
   }
 
   let sinceEventId: string | undefined;
@@ -145,5 +156,5 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
 }
 
 export function registerLongPollRoutes(router: Router): void {
-  router.get('/:id/poll', authenticateApiKey, requireScope('streams:read'), asyncHandler(pollStreamHandler));
+  router.get('/:id/poll', ...streamReadAuth, asyncHandler(pollStreamHandler));
 }

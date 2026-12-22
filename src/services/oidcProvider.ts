@@ -5,6 +5,7 @@ import { getConfig } from '../config/env.js';
 import { createRedisClient, type RedisClient } from '../redis/client.js';
 import { addShutdownHook } from '../shutdown.js';
 import { info, warn, error } from '../lib/logger.js';
+import { isValidStellarAccountAddress } from '../validation/stellarAddress.js';
 
 interface JwksKey {
   kty: string;
@@ -142,7 +143,11 @@ export function stopReplayCacheSweepTimer(): void {
 
 if (getRuntimeEnv().NODE_ENV !== 'test') {
   startReplayCacheSweepTimer();
-  addShutdownHook(() => stopReplayCacheSweepTimer());
+  addShutdownHook(() => stopReplayCacheSweepTimer(), {
+    phase: 'workers',
+    name: 'oidc-replay-cache-sweep-stop',
+    timeoutMs: 1_000,
+  });
 }
 
 /**
@@ -397,15 +402,18 @@ export async function verifyIdToken(idToken: string): Promise<{
   // 3b. Verify token signature and claims (also re-validates aud via jwt library)
   const verifiedPayload = verifyWithJwk(idToken, jwk, issuerUrl, audience);
 
-  // 4. Token replay prevention
-  await preventReplay(idToken, exp);
-
-  // 5. Extract claims
+  // 4. Extract and validate the account identity from the verified claims.
   const sub = verifiedPayload.sub;
   const email = verifiedPayload.email;
-  // Fall back chain for address: custom claim 'stellar_address', standard claim 'address', then 'sub'
+  // Fall back chain for address: custom claim 'stellar_address', standard claim 'address', then 'sub'.
   const address = verifiedPayload.stellar_address || verifiedPayload.address || sub;
+  if (!isValidStellarAccountAddress(address)) {
+    throw new Error('ID token does not contain a valid Stellar account address');
+  }
   const role = verifiedPayload.role === 'operator' ? 'operator' : 'viewer';
+
+  // 5. Token replay prevention
+  await preventReplay(idToken, exp);
 
   return {
     address,

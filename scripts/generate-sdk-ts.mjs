@@ -260,9 +260,11 @@ Zero external runtime dependencies; uses the standard Web \`fetch\` API.
 | **Full type safety** | Every request/response is typed from \`openapi.yaml\` |
 | **Cursor pagination** | \`StreamPaginator\` wraps keyset cursors behind an ergonomic async generator |
 | **Idempotency** | UUID v4 key generation + canonical SHA-256 body hashing matching the server |
-| **Typed error hierarchy** | \`FluxoraApiError\`, \`IdempotencyConflictError\`, \`ValidationError\` |
+| **Typed error hierarchy** | \`FluxoraApiError\`, \`IdempotencyConflictError\`, \`TimeoutError\`, \`ValidationError\` |
 | **Client-side validation** | Input guards throw \`ValidationError\` before any network round-trip |
 | **Auth support** | Bearer JWT + static API key |
+| **Deterministic dispatch** | Opt-in bounded retries (\`maxAttempts: 1\` by default); query params and JSON bodies are sent in caller insertion order |
+| **Timeouts & abort** | Optional \`timeoutMs\` and per-call \`AbortSignal\` support |
 | **Deterministic dispatch** | No hidden retries; query params and JSON bodies are sent in caller insertion order |
 
 ---
@@ -291,6 +293,7 @@ import {
 const client = new FluxoraClient({
   baseUrl: 'http://localhost:3000',
   bearerToken: process.env.FLUXORA_TOKEN,
+  timeoutMs: 30_000, // default 30s (matches Python SDK)
 });
 
 // Health probe
@@ -319,7 +322,7 @@ for await (const s of paginator.autoPaginate()) {
 ## Error handling
 
 \`\`\`typescript
-import { FluxoraApiError, IdempotencyConflictError, ValidationError } from '@fluxora/sdk';
+import { FluxoraApiError, IdempotencyConflictError, TimeoutError, ValidationError } from '@fluxora/sdk';
 
 try {
   await client.createStream(payload, 'my-idempotency-key');
@@ -327,6 +330,8 @@ try {
   if (err instanceof IdempotencyConflictError) {
     // Same key, different payload — generate a new key
     console.error('Conflict:', err.storedHash, err.incomingHash);
+  } else if (err instanceof TimeoutError) {
+    console.error('Request timed out:', err.message);
   } else if (err instanceof FluxoraApiError) {
     console.error(\`HTTP \${err.statusCode} [\${err.code}]: \${err.message}\`);
     // err.requestId — correlate with server logs
@@ -336,14 +341,29 @@ try {
 }
 \`\`\`
 
+## Timeouts and cancellation
+
+Pass \`timeoutMs\` to set a default client timeout (30s matches the Python SDK). Each public method also accepts an optional final \`{ signal }\` argument for per-call cancellation.
+
+\`\`\`typescript
+const client = new FluxoraClient({ timeoutMs: 30_000 });
+
+const stream = await client.getStream('stream-123', { signal: AbortSignal.timeout(5_000) });
+
+// Caller-initiated aborts rethrow the original AbortError.
+const controller = new AbortController();
+const pending = client.listStreams().nextPage(); // inherits client timeout
+controller.abort();
+\`\`\`
+
 ---
 
 ## Idempotency
 
 POST /api/streams requires an \`Idempotency-Key\` header. The SDK handles this automatically:
 
-- If you omit \`idempotencyKey\`, the SDK auto-generates a UUID v4.
-- The SDK does **not** retry requests internally. If your application retries, supply and reuse the **same key** for every attempt of the same logical create operation.
+- If you omit \`idempotencyKey\`, the SDK auto-generates a UUID v4 once per \`createStream()\` call and reuses it across any enabled retry attempts.
+- Retries are **off by default** (\`retry.maxAttempts = 1\`). Enable opt-in retries via \`new FluxoraClient({ retry: { maxAttempts: 3 } })\` or supply and reuse your own key across caller-managed retries.
 - Reusing a key with a **different body** throws \`IdempotencyConflictError\`.
 
 \`\`\`typescript
@@ -352,6 +372,29 @@ const stream = await client.createStream(payload, key);
 // On retry:
 const same = await client.createStream(payload, key); // replays cached response
 \`\`\`
+
+---
+
+## Retries
+
+Retries are **opt-in** and default to a single attempt (\`maxAttempts: 1\`) for backward compatibility.
+
+\`\`\`typescript
+const client = new FluxoraClient({
+  baseUrl: 'http://localhost:3000',
+  retry: {
+    maxAttempts: 3,       // total attempts including the initial request
+    baseDelayMs: 250,     // base delay for full-jitter exponential backoff
+    maxDelayMs: 10_000,   // upper cap for both backoff and Retry-After
+    retryOn: [429, 503],  // retryable HTTP status codes
+  },
+});
+\`\`\`
+
+- **Safe & idempotent only**: \`GET\`/\`HEAD\` and \`POST\` requests carrying an \`Idempotency-Key\` (such as \`createStream\`) are eligible for retry. \`PATCH\` and \`DELETE\` are never retried unless opted in per call (\`{ retry: true }\`).
+- **\`Retry-After\`**: Delta-seconds and HTTP-date values are honoured and capped by \`maxDelayMs\`; otherwise full-jitter exponential backoff is used.
+- **In-flight 409**: \`409 CONFLICT\` with the server's in-flight hint is retried for idempotent \`POST\`s; \`409 IDEMPOTENCY_CONFLICT\` is never retried.
+- **Network errors**: Transient \`fetch\` network errors are retried for \`GET\`/\`HEAD\` requests.
 
 ---
 
@@ -391,6 +434,8 @@ surface is intentionally small:
 | \`bearerToken\` | \`string\` | — | JWT from \`createSession()\` |
 | \`apiKey\` | \`string\` | — | Static API key (\`X-API-Key\` header) |
 | \`headers\` | \`Record<string, string>\` | — | Extra headers merged into every request |
+| \`retry\` | \`RetryConfig\` | \`{ maxAttempts: 1 }\` | Opt-in bounded retry policy with \`Retry-After\` support |
+| \`timeoutMs\` | \`number\` | — | Default request timeout in ms; omit to disable (30_000 matches the Python SDK) |
 
 ### Stream methods
 
@@ -400,6 +445,8 @@ surface is intentionally small:
 | \`getStream(id)\` | GET /api/streams/:id |
 | \`subscribeStreamEvents(streamId, options?)\` | Resumable SSE updates as an \`AsyncIterable\` |
 | \`listStreams(params?)\` | Returns a \`StreamPaginator\` |
+| \`pollStreamEvents(id, { since?, timeoutSeconds?, signal? })\` | GET /api/streams/:id/poll — returns update envelope or \`null\` on timeout |
+| \`exportStreams({ resumeFrom?, signal? })\` | GET /api/streams/export — async iterator of streams with \`resumeCursor\` |
 | \`cancelStream(id)\` | DELETE /api/streams/:id |
 | \`updateStreamStatus(id, status)\` | PATCH /api/streams/:id/status |
 
@@ -417,7 +464,7 @@ surface is intentionally small:
 | \`putPrivacyConsent(consent)\` | PUT /api/privacy/consent |
 | \`getPrivacyConsent(address)\` | GET /api/privacy/consent/:address |
 | \`queueWebhook(payload)\` | POST /internal/webhooks/queue |
-| \`getWebhookDelivery(id)\` | GET /internal/webhooks/:id |
+| \`getWebhookDelivery(id)\` | GET /internal/webhooks/deliveries/:id |
 
 ---
 
@@ -448,6 +495,22 @@ while (page) {
 
 Cursors are **opaque base64url tokens** — never construct or decode them.
 See [\`docs/openapi/README.md\`](../../docs/openapi/README.md) for full cursor semantics.
+
+---
+
+## Long-poll and NDJSON export
+
+\`\`\`typescript
+// Long-poll for the next stream update (null when the hold window elapses)
+const update = await client.pollStreamEvents('stream-123', { since: 'evt-1', timeoutSeconds: 10 });
+
+// Iterate an NDJSON export, resuming from the last cursor if interrupted
+const exportIter = client.exportStreams({ resumeFrom: lastCursor });
+for await (const stream of exportIter) {
+  process(stream);
+}
+const nextCursor = exportIter.resumeCursor;
+\`\`\`
 
 ---
 
@@ -745,6 +808,35 @@ export interface ListStreamsParams {
   /** Maximum pages to auto-paginate (default 10 000). */
   maxPages?: number;
 }
+
+// ── Long-poll / Export ────────────────────────────────────────────────────────
+
+/** Envelope returned by GET /api/streams/:id/poll when an update is available. */
+export interface StreamUpdateEnvelope {
+  type: 'stream_update';
+  streamId: string;
+  eventId: string;
+  payload: unknown;
+  correlationId?: string;
+}
+
+export interface PollStreamEventsOptions {
+  /** Event ID cursor for historical resumption replay. */
+  since?: string;
+  /** Maximum hold duration in seconds (1-30). */
+  timeoutSeconds?: number;
+}
+
+export interface ExportStreamsOptions {
+  /** Opaque resumption cursor from a previous export line. */
+  resumeFrom?: string;
+}
+
+/** Async iterable of exported streams that also exposes the latest resumption cursor. */
+export interface StreamExportIterator extends AsyncIterable<Stream> {
+  /** Latest resumption cursor seen during iteration, or null if none. */
+  resumeCursor: string | null;
+}
 `;
 }
 
@@ -907,6 +999,30 @@ export class ValidationError extends FluxoraClientError {
   }
 }
 
+// ── Timeout / Abort ───────────────────────────────────────────────────────────
+
+/**
+ * Thrown when a request exceeds the configured \`timeoutMs\` or an abort signal
+ * fires due to a timeout.
+ *
+ * A caller-initiated abort (a signal passed via request options that was aborted
+ * by the caller) is rethrown as the original abort reason, not as \`TimeoutError\`.
+ */
+export class TimeoutError extends FluxoraClientError {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly requestId?: string;
+  public readonly method?: string;
+  public readonly path?: string;
+
+  constructor(message: string, requestId?: string, method?: string, path?: string) {
+    super(message);
+    this.name = 'TimeoutError';
+    this.statusCode = 0;
+    this.code = 'TIMEOUT';
+    this.requestId = requestId;
+    this.method = method;
+    this.path = path;
 /** Raised when an SSE replay cursor has expired and the caller must resync. */
 export class StaleCursorError extends FluxoraClientError {
   public readonly code = 'STALE_CURSOR' as const;
@@ -1429,6 +1545,7 @@ function generateClient() {
  * @module @fluxora/sdk/client
  */
 
+import { FluxoraApiError, IdempotencyConflictError, TimeoutError, ValidationError } from './errors.js';
 import { FluxoraApiError, IdempotencyConflictError, ValidationError } from './errors.js';
 import { subscribeSseEvents } from './sse.js';
 import type { StreamUpdateEnvelope, SubscribeStreamEventsOptions } from './sse.js';
@@ -1447,9 +1564,72 @@ import type {
   PrivacyConsentResponse,
   WebhookDelivery,
   ListStreamsParams,
+  StreamUpdateEnvelope,
+  PollStreamEventsOptions,
+  ExportStreamsOptions,
+  StreamExportIterator,
 } from './types.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
+
+/**
+ * Opt-in retry policy configuration.
+ *
+ * Retries are disabled by default (\`maxAttempts: 1\`) for backward compatibility.
+ */
+export interface RetryConfig {
+  /** Maximum total attempts including the initial request. Defaults to \`1\` (no retries). */
+  maxAttempts?: number;
+  /** Base delay in milliseconds for full-jitter exponential backoff. Defaults to \`250\`. */
+  baseDelayMs?: number;
+  /** Maximum delay cap in milliseconds (also caps \`Retry-After\`). Defaults to \`10000\`. */
+  maxDelayMs?: number;
+  /** HTTP status codes eligible for retry. Defaults to \`[429, 503]\`. */
+  retryOn?: number[];
+}
+
+/**
+ * Parse a \`Retry-After\` header value (delta-seconds or HTTP-date) into milliseconds,
+ * capped by \`maxDelayMs\`. Returns \`null\` when absent or unparseable.
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  maxDelayMs: number,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\\d+(\\.\\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxDelayMs, Math.max(0, Math.round(seconds * 1000)));
+    }
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const deltaMs = Math.max(0, parsedDate - nowMs);
+    return Math.min(maxDelayMs, deltaMs);
+  }
+
+  return null;
+}
+
+/**
+ * Full-jitter exponential backoff matching \`calculateNextRetryDelay\` in \`src/lib/retry.ts\`.
+ */
+export function calculateBackoffDelayMs(
+  attemptIndex: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  random: () => number = Math.random,
+): number {
+  const exponential = baseDelayMs * Math.pow(2, attemptIndex);
+  const capped = Math.min(maxDelayMs, exponential);
+  return Math.max(0, Math.round(random() * capped));
+}
 
 /**
  * Client initialisation options.
@@ -1483,6 +1663,21 @@ export interface FluxoraClientConfig {
    * Per-request headers take precedence over these.
    */
   headers?: Record<string, string>;
+  /**
+   * Opt-in bounded retry policy. Defaults to \`maxAttempts: 1\` (retries disabled).
+   */
+  retry?: RetryConfig;
+   * Default request timeout in milliseconds. When set, requests abort with a
+   * \`TimeoutError\` after this duration. Matches the Python SDK default (30 s)
+   * when callers pass \`30000\`. Omit to disable the client-side timeout.
+   */
+  timeoutMs?: number;
+}
+
+/** Per-request options supported by all public methods. */
+export interface RequestOptions {
+  /** AbortSignal to cancel an in-flight request. */
+  signal?: AbortSignal;
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────
@@ -1498,6 +1693,8 @@ export class FluxoraClient {
   private apiKey?: string;
   private bearerToken?: string;
   private headers: Record<string, string>;
+  private retryConfig: Required<RetryConfig>;
+  private timeoutMs?: number;
 
   constructor(config: FluxoraClientConfig = {}) {
     this.baseUrl = (config.baseUrl ?? 'http://localhost:3000').replace(/\\/+$/, '');
@@ -1508,6 +1705,15 @@ export class FluxoraClient {
       Accept: 'application/json',
       ...config.headers,
     };
+    this.retryConfig = {
+      maxAttempts: Math.max(1, Math.floor(config.retry?.maxAttempts ?? 1)),
+      baseDelayMs: Math.max(0, config.retry?.baseDelayMs ?? 250),
+      maxDelayMs: Math.max(0, config.retry?.maxDelayMs ?? 10_000),
+      retryOn: config.retry?.retryOn ? [...config.retry.retryOn] : [429, 503],
+    };
+    this.timeoutMs = typeof config.timeoutMs === 'number' && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
+      ? config.timeoutMs
+      : undefined;
   }
 
   /**
@@ -1535,14 +1741,15 @@ export class FluxoraClient {
    * On non-2xx responses the method throws:
    * - \`IdempotencyConflictError\` for 409 \`IDEMPOTENCY_CONFLICT\`
    * - \`FluxoraApiError\` for all other non-2xx responses
+   * - \`TimeoutError\` when the configured timeout elapses
    *
-   * The dispatcher intentionally performs exactly one \`fetch\` call. Retry,
-   * timeout, and abort policies belong to the caller or runtime \`fetch\`
-   * implementation so SDK behavior remains deterministic across deploys.
+   * The dispatcher performs exactly one \`fetch\` call. Retry policy belongs to
+   * the caller. A per-call \`AbortSignal\` and/or client \`timeoutMs\` can be
+   * provided; caller-initiated aborts are rethrown as-is.
    *
    * @param method  - HTTP verb (GET, POST, DELETE, PATCH, PUT).
    * @param path    - Request path (e.g. \`'/api/streams'\`).
-   * @param options - Optional query params, body, and extra headers.
+   * @param options - Optional query params, body, headers, and abort signal.
    */
   private async request<T>(
     method: string,
@@ -1551,6 +1758,8 @@ export class FluxoraClient {
       params?: Record<string, unknown>;
       body?: unknown;
       headers?: Record<string, string>;
+      retry?: boolean;
+      signal?: AbortSignal;
     } = {},
   ): Promise<T> {
     let url = \`\${this.baseUrl}\${path}\`;
@@ -1574,75 +1783,210 @@ export class FluxoraClient {
       headers['Content-Type'] = 'application/json';
     }
 
-    const response = await fetch(url, {
-      method: method.toUpperCase(),
-      headers,
-      body: bodyPayload,
-    });
+    const upperMethod = method.toUpperCase();
+    const hasIdempotencyKey = Object.entries(headers).some(
+      ([k, v]) => k.toLowerCase() === 'idempotency-key' && typeof v === 'string' && v.trim().length > 0,
+    );
+    const isSafeMethod = upperMethod === 'GET' || upperMethod === 'HEAD';
+    const isIdempotentPost = upperMethod === 'POST' && hasIdempotencyKey;
+    const isOptInMutation = (upperMethod === 'PATCH' || upperMethod === 'DELETE') && options.retry === true;
+    const canRetryMethod = isSafeMethod || isIdempotentPost || isOptInMutation;
+    const { maxAttempts, baseDelayMs, maxDelayMs, retryOn } = this.retryConfig;
 
-    let data: unknown = {};
-    const text = await response.text();
-    if (text) {
-      try { data = JSON.parse(text); } catch { data = { message: text }; }
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: upperMethod,
+          headers,
+          body: bodyPayload,
+        });
+      } catch (networkErr) {
+        if (isSafeMethod && attempt < maxAttempts) {
+          const delayMs = calculateBackoffDelayMs(attempt - 1, baseDelayMs, maxDelayMs);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw networkErr;
+      }
+    const { signal, timedOut } = this.composeSignal(options.signal);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: method.toUpperCase(),
+        headers,
+        body: bodyPayload,
+        signal,
+      });
+    } catch (err) {
+      if (this.isAbortError(err)) {
+        if (timedOut()) {
+          throw new TimeoutError(\`Request timed out after \${this.timeoutMs}ms\`, undefined, method, path);
+        }
+        throw err;
+      }
+      throw err;
     }
 
-    if (!response.ok) {
-      const d = data as Record<string, unknown>;
-      const errObj = d['error'] as Record<string, unknown> | undefined;
-      const requestId =
-        response.headers.get('x-request-id') ??
-        ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined) ??
-        (errObj?.['requestId'] as string | undefined);
-      const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
-      const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+      let data: unknown = {};
+      const text = await response.text();
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = { message: text }; }
+      }
 
-      if (response.status === 409 && errorCode === 'IDEMPOTENCY_CONFLICT') {
-        throw new IdempotencyConflictError(
+      if (!response.ok) {
+        const d = data as Record<string, unknown>;
+        const errObj = d['error'] as Record<string, unknown> | undefined;
+        const requestId =
+          response.headers.get('x-request-id') ??
+          ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined) ??
+          (errObj?.['requestId'] as string | undefined);
+        const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
+        const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+        const details = errObj?.['details'] ?? d['details'];
+
+        if (response.status === 409 && errorCode === 'IDEMPOTENCY_CONFLICT') {
+          throw new IdempotencyConflictError(
+            response.status,
+            'IDEMPOTENCY_CONFLICT',
+            errorMessage,
+            (d['stored_hash'] ?? (d['details'] as Record<string, unknown>)?.['stored_hash']) as string | undefined,
+            (d['incoming_hash'] ?? (d['details'] as Record<string, unknown>)?.['incoming_hash']) as string | undefined,
+            d,
+            requestId,
+          );
+        }
+
+        const hint =
+          typeof (details as Record<string, unknown> | undefined)?.['hint'] === 'string'
+            ? ((details as Record<string, unknown>)['hint'] as string)
+            : '';
+        const isInFlightConflict =
+          response.status === 409 &&
+          isIdempotentPost &&
+          errorCode === 'CONFLICT' &&
+          (hint.toLowerCase().includes('in-flight') ||
+            errorMessage.toLowerCase().includes('already being processed'));
+
+        const isRetryableStatus = retryOn.includes(response.status) || isInFlightConflict;
+
+        if (canRetryMethod && isRetryableStatus && attempt < maxAttempts) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), maxDelayMs);
+          const delayMs =
+            retryAfterMs !== null
+              ? retryAfterMs
+              : calculateBackoffDelayMs(attempt - 1, baseDelayMs, maxDelayMs);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+
+        throw new FluxoraApiError(
           response.status,
-          'IDEMPOTENCY_CONFLICT',
+          errorCode,
           errorMessage,
-          (d['stored_hash'] ?? (d['details'] as Record<string, unknown>)?.['stored_hash']) as string | undefined,
-          (d['incoming_hash'] ?? (d['details'] as Record<string, unknown>)?.['incoming_hash']) as string | undefined,
-          d,
+          details,
           requestId,
         );
       }
 
-      throw new FluxoraApiError(
-        response.status,
-        errorCode,
-        errorMessage,
-        errObj?.['details'] ?? (d as Record<string, unknown>)['details'],
-        requestId,
-      );
+      return data as T;
     }
 
-    return data as T;
+    throw new FluxoraApiError(0, 'RETRY_EXHAUSTED', 'Request failed after maximum retry attempts');
+  }
+
+  private isAbortError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { name?: unknown; code?: unknown };
+    return e.name === 'AbortError' || e.name === 'TimeoutError' || e.code === 20;
+  }
+
+  private composeSignal(callerSignal?: AbortSignal): { signal?: AbortSignal; timedOut: () => boolean } {
+    const timeoutMs = this.timeoutMs;
+    if (typeof timeoutMs !== 'number' || !(timeoutMs > 0)) {
+      return { signal: callerSignal, timedOut: () => false };
+    }
+
+    const ctor = typeof AbortSignal !== 'undefined'
+      ? AbortSignal as unknown as {
+          timeout?: (ms: number) => AbortSignal;
+          any?: (signals: AbortSignal[]) => AbortSignal;
+        }
+      : undefined;
+    const timeoutSignal = typeof ctor?.timeout === 'function' ? ctor.timeout(timeoutMs) : undefined;
+
+    if (callerSignal && timeoutSignal && typeof ctor?.any === 'function') {
+      const combined = ctor.any([callerSignal, timeoutSignal]);
+      return { signal: combined, timedOut: () => timeoutSignal.aborted && !callerSignal.aborted };
+    }
+    if (!callerSignal && timeoutSignal) {
+      return { signal: timeoutSignal, timedOut: () => timeoutSignal.aborted };
+    }
+
+    const controller = new AbortController();
+    let didTimeout = false;
+    const onAbort = () => {
+      if (!controller.signal.aborted) controller.abort((callerSignal as unknown as { reason?: unknown })?.reason);
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort((callerSignal as unknown as { reason?: unknown }).reason);
+      } else {
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutSignal) {
+      const onTimeout = () => {
+        didTimeout = true;
+        if (!controller.signal.aborted) controller.abort((timeoutSignal as unknown as { reason?: unknown }).reason);
+      };
+      if (timeoutSignal.aborted) onTimeout();
+      else timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+    } else {
+      timeoutId = setTimeout(() => {
+        didTimeout = true;
+        if (!controller.signal.aborted) {
+          const reason = typeof DOMException !== 'undefined'
+            ? new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+            : Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+          controller.abort(reason);
+        }
+      }, timeoutMs);
+      if (typeof (timeoutId as unknown as { unref?: () => void })?.unref === 'function') (timeoutId as unknown as { unref: () => void }).unref();
+    }
+    controller.signal.addEventListener('abort', () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (callerSignal) callerSignal.removeEventListener('abort', onAbort);
+    }, { once: true });
+
+    return { signal: controller.signal, timedOut: () => didTimeout && !callerSignal?.aborted };
   }
 
   // ── System Endpoints ───────────────────────────────────────────────────────
 
   /** GET / — API root metadata. */
-  async getRoot(): Promise<RootResponse> {
-    const res = await this.request<{ success?: boolean; data?: RootResponse } & RootResponse>('GET', '/');
+  async getRoot(options: RequestOptions = {}): Promise<RootResponse> {
+    const res = await this.request<{ success?: boolean; data?: RootResponse } & RootResponse>('GET', '/', options);
     return (res.data ?? res) as RootResponse;
   }
 
   /** GET /health — Liveness probe. Returns 503 during graceful shutdown. */
-  async getHealth(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health');
+  async getHealth(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health', options);
     return (res.data ?? res) as HealthResponse;
   }
 
   /** GET /health/ready — Readiness probe. Returns 503 if any dependency is unhealthy. */
-  async getHealthReady(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/ready');
+  async getHealthReady(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/ready', options);
     return (res.data ?? res) as HealthResponse;
   }
 
   /** GET /health/live — Detailed liveness report. */
-  async getHealthLive(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/live');
+  async getHealthLive(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/live', options);
     return (res.data ?? res) as HealthResponse;
   }
 
@@ -1658,10 +2002,11 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`address\` is empty.
    * @throws {FluxoraApiError} On 400 (invalid address format).
    */
-  async createSession(address: string, role = 'viewer'): Promise<AuthSessionResponse> {
+  async createSession(address: string, role = 'viewer', options: RequestOptions = {}): Promise<AuthSessionResponse> {
     if (!address) throw new ValidationError('address is required for createSession');
     return this.request<AuthSessionResponse>('POST', '/api/auth/session', {
       body: { address, role },
+      ...options,
     });
   }
 
@@ -1709,7 +2054,7 @@ export class FluxoraClient {
    * });
    * \`\`\`
    */
-  async createStream(input: CreateStreamInput, idempotencyKey?: string): Promise<Stream> {
+  async createStream(input: CreateStreamInput, idempotencyKey?: string, options: RequestOptions = {}): Promise<Stream> {
     if (!input?.sender || !input.recipient || !input.depositAmount || !input.ratePerSecond) {
       throw new ValidationError(
         'CreateStreamInput must include sender, recipient, depositAmount, and ratePerSecond',
@@ -1719,6 +2064,7 @@ export class FluxoraClient {
     const res = await this.request<StreamCreateResponse>('POST', '/api/streams', {
       body: input,
       headers: { 'Idempotency-Key': key },
+      ...options,
     });
     return res.data;
   }
@@ -1730,9 +2076,10 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`streamId\` is empty.
    * @throws {FluxoraApiError} On 404 (not found) or 503.
    */
-  async getStream(streamId: string): Promise<Stream> {
+  async getStream(streamId: string, options: RequestOptions = {}): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
-    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${streamId}\`);
+    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${encodeURIComponent(streamId)}\`);
+    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${streamId}\`, options);
     return res.data.stream;
   }
 
@@ -1751,10 +2098,11 @@ export class FluxoraClient {
    * }
    * \`\`\`
    */
-  listStreams(params: ListStreamsParams = {}): StreamPaginator {
+  listStreams(params: ListStreamsParams = {}, options: RequestOptions = {}): StreamPaginator {
     return new StreamPaginator(
       (p) => this.request<StreamListResponse>('GET', '/api/streams', {
         params: p as Record<string, unknown>,
+        ...options,
       }),
       params,
     );
@@ -1767,11 +2115,18 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`streamId\` is empty.
    * @throws {FluxoraApiError} On 404, 409 (already completed/cancelled), or 503.
    */
-  async cancelStream(streamId: string): Promise<{ message: string; id: string }> {
+  async cancelStream(
+    streamId: string,
+    options?: { retry?: boolean },
+  ): Promise<{ message: string; id: string }> {
+  async cancelStream(streamId: string, options: RequestOptions = {}): Promise<{ message: string; id: string }> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<{ success: boolean; data: { message: string; id: string } }>(
       'DELETE',
       \`/api/streams/\${streamId}\`,
+      { retry: options?.retry },
+      \`/api/streams/\${encodeURIComponent(streamId)}\`,
+      options,
     );
     return res.data;
   }
@@ -1781,6 +2136,7 @@ export class FluxoraClient {
    *
    * @param streamId  - The stream identifier.
    * @param newStatus - Target status (\`active\`, \`paused\`, \`completed\`, or \`cancelled\`).
+   * @param options   - Optional per-call options (set \`retry: true\` to opt in to retries).
    * @returns Updated stream record.
    *
    * @throws {ValidationError} When \`streamId\` is empty.
@@ -1789,12 +2145,17 @@ export class FluxoraClient {
   async updateStreamStatus(
     streamId: string,
     newStatus: 'active' | 'paused' | 'completed' | 'cancelled',
+    options?: { retry?: boolean },
+    options: RequestOptions = {},
   ): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<StreamCreateResponse>(
       'PATCH',
       \`/api/streams/\${streamId}/status\`,
+      { body: { status: newStatus }, retry: options?.retry },
+      \`/api/streams/\${encodeURIComponent(streamId)}/status\`,
       { body: { status: newStatus } },
+      { body: { status: newStatus }, ...options },
     );
     return res.data;
   }
@@ -1802,13 +2163,13 @@ export class FluxoraClient {
   // ── Privacy Endpoints ──────────────────────────────────────────────────────
 
   /** GET /api/privacy/policy — Retrieve the PII policy document. */
-  async getPrivacyPolicy(): Promise<Record<string, unknown>> {
-    return this.request('GET', '/api/privacy/policy');
+  async getPrivacyPolicy(options: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.request('GET', '/api/privacy/policy', options);
   }
 
   /** GET /api/privacy/retention — Retrieve the data retention schedule. */
-  async getPrivacyRetention(): Promise<Record<string, unknown>> {
-    return this.request('GET', '/api/privacy/retention');
+  async getPrivacyRetention(options: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.request('GET', '/api/privacy/retention', options);
   }
 
   /**
@@ -1820,9 +2181,10 @@ export class FluxoraClient {
     analytics_optout: boolean;
     marketing_optout: boolean;
     biometric_processing_consent: boolean;
-  }): Promise<PrivacyConsent> {
+  }, options: RequestOptions = {}): Promise<PrivacyConsent> {
     const res = await this.request<PrivacyConsentResponse>('PUT', '/api/privacy/consent', {
       body: consent,
+      ...options,
     });
     return res.data.consent;
   }
@@ -1831,31 +2193,187 @@ export class FluxoraClient {
    * GET /api/privacy/consent/:address — Fetch a user's current consent record.
    * @throws {ValidationError} When \`address\` is empty.
    */
-  async getPrivacyConsent(address: string): Promise<PrivacyConsent> {
+  async getPrivacyConsent(address: string, options: RequestOptions = {}): Promise<PrivacyConsent> {
     if (!address) throw new ValidationError('address is required');
-    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${address}\`);
+    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${encodeURIComponent(address)}\`);
+    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${address}\`, options);
     return res.data.consent;
   }
 
   // ── Webhook Endpoints ──────────────────────────────────────────────────────
 
   /** POST /internal/webhooks/queue — Queue a webhook delivery. */
-  async queueWebhook(payload: Record<string, unknown>): Promise<WebhookDelivery> {
+  async queueWebhook(payload: Record<string, unknown>, options: RequestOptions = {}): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'POST',
       '/internal/webhooks/queue',
-      { body: payload },
+      { body: payload, ...options },
     );
     return res.data;
   }
 
-  /** GET /internal/webhooks/:id — Retrieve a webhook delivery record. */
+  /**
+   * GET /internal/webhooks/deliveries/:id — Retrieve a webhook delivery record.
+   *
+   * @param id - The delivery identifier.
+   * @throws {ValidationError} When \`id\` is empty.
+   * @throws {FluxoraApiError} On 404 (not found) or 503.
+   */
   async getWebhookDelivery(id: string): Promise<WebhookDelivery> {
+    if (!id) throw new ValidationError('id is required');
+    const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
+      'GET',
+      \`/internal/webhooks/\${encodeURIComponent(id)}\`,
+      \`/internal/webhooks/deliveries/\${encodeURIComponent(id)}\`,
+  /** GET /internal/webhooks/:id — Retrieve a webhook delivery record. */
+  async getWebhookDelivery(id: string, options: RequestOptions = {}): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'GET',
       \`/internal/webhooks/\${id}\`,
+      options,
     );
     return res.data;
+  }
+
+  // ── Stream Poll / Export ───────────────────────────────────────────────────
+
+  /**
+   * GET /api/streams/:id/poll — Long-poll for a stream update.
+   *
+   * Returns the update envelope when an event arrives, or \`null\` when the poll
+   * window elapses without an update.
+   */
+  async pollStreamEvents(
+    streamId: string,
+    options: (PollStreamEventsOptions & RequestOptions) = {},
+  ): Promise<StreamUpdateEnvelope | null> {
+    if (!streamId) throw new ValidationError('streamId is required');
+    const { signal, since, timeoutSeconds } = options;
+    const res = await this.request<{ success: boolean; data: StreamUpdateEnvelope | null }>(
+      'GET',
+      \`/api/streams/\${encodeURIComponent(streamId)}/poll\`,
+      {
+        params: { since, timeout: timeoutSeconds },
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return res.data ?? null;
+  }
+
+  /**
+   * GET /api/streams/export — Stream NDJSON export as an async iterable.
+   *
+   * Yields stream records. The returned iterator exposes \`resumeCursor\` with the
+   * latest cursor seen in the export, so callers can resume after interruption.
+   */
+  exportStreams(options: (ExportStreamsOptions & RequestOptions) = {}): StreamExportIterator {
+    const { signal, resumeFrom } = options;
+    const iterator = this.createExportIterator(resumeFrom, signal);
+    return iterator;
+  }
+
+  private createExportIterator(resumeFrom?: string, signal?: AbortSignal): StreamExportIterator {
+    const client = this;
+    let resumeCursor: string | null = resumeFrom ?? null;
+    const iterable: StreamExportIterator = {
+      get resumeCursor() {
+        return resumeCursor;
+      },
+      async *[Symbol.asyncIterator](): AsyncGenerator<Stream, void, unknown> {
+        let url = \`\${client.baseUrl}/api/streams/export\`;
+        if (resumeFrom) {
+          const qs = new URLSearchParams();
+          qs.set('resume_from', resumeFrom);
+          url += \`?\${qs.toString()}\`;
+        }
+
+        const headers: Record<string, string> = { ...client.headers, Accept: 'application/x-ndjson' };
+        if (client.bearerToken) headers['Authorization'] = \`Bearer \${client.bearerToken}\`;
+        if (client.apiKey) headers['X-API-Key'] = client.apiKey;
+
+        const { signal: composed, timedOut } = client.composeSignal(signal);
+
+        let response: Response;
+        try {
+          response = await fetch(url, { method: 'GET', headers, signal: composed });
+        } catch (err) {
+          if (client.isAbortError(err)) {
+            if (timedOut()) {
+              throw new TimeoutError(\`Request timed out after \${client.timeoutMs}ms\`, undefined, 'GET', '/api/streams/export');
+            }
+            throw err;
+          }
+          throw err;
+        }
+
+        if (!response.ok) {
+          const text = await response.text();
+          let data: unknown = {};
+          if (text) {
+            try { data = JSON.parse(text); } catch { data = { message: text }; }
+          }
+          const d = data as Record<string, unknown>;
+          const errObj = d['error'] as Record<string, unknown> | undefined;
+          const requestId = response.headers.get('x-request-id') ?? ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined);
+          const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
+          const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+          throw new FluxoraApiError(response.status, errorCode, errorMessage, errObj?.['details'] ?? d['details'], requestId);
+        }
+
+        if (!response.body) return;
+        const body = response.body as ReadableStream<Uint8Array> | null;
+        const reader = body && typeof (body as unknown as { getReader?: () => ReadableStreamDefaultReader<Uint8Array> }).getReader === 'function'
+          ? (body as unknown as { getReader: () => ReadableStreamDefaultReader<Uint8Array> }).getReader()
+          : null;
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processLine = (line: string): Stream | null => {
+          const trimmed = line.trim();
+          if (!trimmed) return null;
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (typeof parsed['resumption_cursor'] === 'string') {
+            resumeCursor = parsed['resumption_cursor'] as string;
+            return null;
+          }
+          return parsed as unknown as Stream;
+        };
+
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf('\\n')) >= 0) {
+              const line = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 1);
+              const item = processLine(line);
+              if (item) yield item;
+            }
+          }
+          buffer += decoder.decode();
+        } else {
+          const text = await response.text();
+          buffer = text;
+          let idx;
+          while ((idx = buffer.indexOf('\\n')) >= 0) {
+            const line = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 1);
+            const item = processLine(line);
+            if (item) yield item;
+          }
+        }
+
+        if (buffer.length > 0) {
+          const line = buffer;
+          buffer = '';
+          const item = processLine(line);
+          if (item) yield item;
+        }
+      },
+    };
+    return iterable;
   }
 }
 `;

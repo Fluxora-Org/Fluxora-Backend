@@ -440,3 +440,21 @@ published, versioned schemas live in `src/webhooks/payloadSchemas.ts`
   mismatch is classified poison (non-retryable), not transient.
 - Schemas are strict: unknown keys are rejected, so adding a field is itself
   a schema change (additive, no bump, but the fixtures must be updated).
+
+
+## Outbox dispatcher startup
+
+The application starts the webhook outbox dispatcher from the HTTP server's
+listen callback, after the startup dependency probes (including the required
+PostgreSQL probe) have completed. The dispatcher then polls the
+`webhook_outbox` table until graceful shutdown, where the existing shutdown
+hook calls `webhookDispatcher.stop()` and waits for any in-flight batch.
+
+Outbound delivery is enabled when both `WEBHOOK_URL` and `WEBHOOK_SECRET`
+are configured. If either value is missing, the dispatcher remains disabled
+and logs a warning; no separate enable flag is required. To disable outbound
+webhook delivery, unset either required variable and restart the service.
+
+Each application instance starts its dispatcher. The outbox claim query uses
+PostgreSQL row locking with `FOR UPDATE SKIP LOCKED`, allowing concurrent
+instances to claim separate rows without requiring indexer-leader election.
