@@ -16,7 +16,13 @@ additional app instances does not add duplicate teardown work.
 
 Fluxora checks dependencies before accepting traffic. Postgres is a hard dependency: one `SELECT 1` probe fails fast and terminates the process. Redis and Stellar RPC are soft dependencies: `PING` and `getLatestLedger` retry with jittered backoff, then the service starts degraded if their shared budget is consumed.
 
+After the probes pass, startup runs `checkPendingMigrations()` before binding the port. If files in `migrations/` have not been applied, it logs the pending names and the process exits non-zero instead of serving against a stale schema. Migrations are not run automatically at startup, apply them first with `pnpm run migrate`.
+
 `STARTUP_PROBE_BUDGET_MS` defaults to `30000` and is capped at `60000` ms. This is a shared soft-tier wall-clock budget; retry sleeps and the final in-flight attempt are capped to the remaining window. Set it below the container readiness timeout. `STARTUP_PROBE_POSTGRES_TIMEOUT_MS` (default `5000`), `STARTUP_PROBE_REDIS_TIMEOUT_MS` (default `3000`), and `STARTUP_PROBE_STELLAR_TIMEOUT_MS` (default `5000`) control individual attempts. Logs include the dependency tier and final action; errors are sanitised so credentials and URLs are not emitted.
+
+## Deployment parity report (`GET /health/deployment`)
+
+`GET /health/deployment` returns the staging-to-production deployment checklist report (configured auth, Redis, workers, indexer freshness, and live dependency health). Because this report exposes operational configuration and triggers a full dependency check, it is gated by `requireAdminAuth` and requires an `Authorization: Bearer <ADMIN_API_KEY>` header. Anonymous requests receive `401 Unauthorized` without running dependency probes. The liveness and readiness probe endpoints (`/health`, `/health/ready`, and `/health/live`) remain public.
 
 # Canary Routing Deployment
 

@@ -47,17 +47,30 @@ describe('OIDC provider — verifyIdToken (end-to-end, mocked JWKS)', () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ keys: [jwk] }) });
 
     const idToken = jwt.sign(
-      { sub: 'user-123', stellar_address: 'GABC...XYZ', role: 'operator', email: 'a@example.com' },
+      { sub: 'user-123', stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', role: 'operator', email: 'a@example.com' },
       privatePem,
       { algorithm: 'RS256', issuer: ISSUER, audience: AUDIENCE, keyid: KID, expiresIn: '5m' },
     );
 
     const result = await verifyIdToken(idToken);
 
-    expect(result.address).toBe('GABC...XYZ');
+    expect(result.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
     expect(result.role).toBe('operator');
     expect(result.sub).toBe('user-123');
     expect(fetchMock).toHaveBeenCalledWith(`${ISSUER}/.well-known/jwks.json`);
+  });
+
+  it('rejects a token whose subject is not a Stellar address and has no Stellar claim', async () => {
+    const { jwk, privatePem } = generateKeyPairAndJwk();
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ keys: [jwk] }) });
+
+    const idToken = jwt.sign(
+      { sub: 'user@example.com', role: 'viewer' },
+      privatePem,
+      { algorithm: 'RS256', issuer: ISSUER, audience: AUDIENCE, keyid: KID, expiresIn: '5m' },
+    );
+
+    await expect(verifyIdToken(idToken)).rejects.toThrow(/valid Stellar account address/i);
   });
 
   it('rejects a token signed with a key not present in the JWKS', async () => {
@@ -92,7 +105,7 @@ describe('OIDC provider — verifyIdToken (end-to-end, mocked JWKS)', () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ keys: [jwk] }) });
 
     const idToken = jwt.sign(
-      { sub: 'user-999', stellar_address: 'GXYZ' },
+      { sub: 'user-999', stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF' },
       privatePem,
       { algorithm: 'RS256', issuer: ISSUER, audience: AUDIENCE, keyid: KID, expiresIn: '5m' },
     );

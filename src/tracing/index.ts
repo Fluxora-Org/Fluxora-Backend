@@ -1,4 +1,3 @@
-import { getRuntimeEnv } from '../config/runtime-env.js';
 /**
  * OpenTelemetry SDK bootstrap for Fluxora Backend.
  *
@@ -50,6 +49,40 @@ function safeUrl(value: string | undefined, fallback: string): string {
   }
 }
 
+/**
+ * Determine whether an incoming HTTP request URL is an internal health probe
+ * or metrics scrape that should be excluded from HTTP auto-instrumentation.
+ *
+ * Ignored paths (query strings and trailing slashes are stripped before matching):
+ * - `/health` and `/health/*` (e.g. `/health/ready`, `/health/live`)
+ * - `/metrics` (e.g. Prometheus scrapes like `/metrics?format=prometheus`)
+ * - `/grpc.health.v1.Health/*` (gRPC health check HTTP/2 paths)
+ *
+ * Intentionally NOT ignored:
+ * - `/health/deployment` — operator deployment-parity checklist endpoint that
+ *   runs live dependency checks and should remain traced for diagnostics.
+ * - Lookalike paths such as `/healthz-not` or `/metrics-extra`.
+ */
+export function isProbeRequest(url: string | undefined): boolean {
+  if (!url) return false;
+
+  const queryIdx = url.indexOf('?');
+  const hashIdx = url.indexOf('#');
+  let end = url.length;
+  if (queryIdx !== -1 && queryIdx < end) end = queryIdx;
+  if (hashIdx !== -1 && hashIdx < end) end = hashIdx;
+
+  const rawPath = url.slice(0, end);
+  const pathname = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+
+  if (pathname === '/health/deployment') return false;
+  if (pathname === '/health' || pathname.startsWith('/health/')) return true;
+  if (pathname === '/metrics') return true;
+  if (pathname.startsWith('/grpc.health.v1.Health/')) return true;
+
+  return false;
+}
+
 import { addShutdownHook } from '../shutdown.js';
 import { getTracer, initializeTracer } from './hooks.js';
 
@@ -58,38 +91,49 @@ import { getTracer, initializeTracer } from './hooks.js';
 let sdk: NodeSDK | null = null;
 
 /**
+ * Dependency-free access to the tracing-related environment variables.
+ *
+ * Reads straight from `process.env` so that the preload module
+ * (`src/instrumentation.ts`) never pulls in `src/config/env.ts` (which
+ * validates every secret) or the logger.
+ */
+function getTracingEnv(): Record<string, string | undefined> {
+  return process.env;
+}
+
+/**
  * Start the OpenTelemetry SDK.
  *
  * Idempotent — calling it more than once is a no-op.
  * Returns true if the SDK was started, false if disabled or already running.
  */
 export function startTracing(): boolean {
-  if (getRuntimeEnv().OTEL_SDK_DISABLED === 'true') return false;
+  const env = getTracingEnv();
+  if (env.OTEL_SDK_DISABLED === 'true') return false;
   if (sdk !== null) return false;
 
   try {
     const endpoint = safeUrl(
-      getRuntimeEnv().OTEL_EXPORTER_OTLP_ENDPOINT,
+      env.OTEL_EXPORTER_OTLP_ENDPOINT,
       'http://localhost:4318',
     );
 
     const exporter = new OTLPTraceExporter({
       url: `${endpoint}/v1/traces`,
-      headers: parseOtlpHeaders(getRuntimeEnv().OTEL_EXPORTER_OTLP_HEADERS),
+      headers: parseOtlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS),
     });
 
     sdk = new NodeSDK({
       resource: resourceFromAttributes({
-        [ATTR_SERVICE_NAME]: getRuntimeEnv().OTEL_SERVICE_NAME ?? 'fluxora-backend',
-        [ATTR_SERVICE_VERSION]: getRuntimeEnv().npm_package_version ?? '0.0.0',
+        [ATTR_SERVICE_NAME]: env.OTEL_SERVICE_NAME ?? 'fluxora-backend',
+        [ATTR_SERVICE_VERSION]: env.npm_package_version ?? '0.0.0',
       }),
       traceExporter: exporter,
       instrumentations: [
         // Propagates W3C traceparent on inbound HTTP and outbound fetch/http calls.
         new HttpInstrumentation({
-          // Suppress internal health-check noise.
-          ignoreIncomingRequestHook: (req) =>
-            req.url === '/health' || req.url === '/metrics',
+          // Suppress internal health-check and metrics-scrape noise.
+          ignoreIncomingRequestHook: (req) => isProbeRequest(req.url),
         }),
         // Auto-instruments Express route handlers and middleware.
         new ExpressInstrumentation(),
@@ -125,6 +169,20 @@ export function startTracing(): boolean {
     sdk = null;
     return false;
   }
+}
+
+/**
+ * Register the tracing flush hook with the application shutdown registry.
+ *
+ * Kept out of {@link startTracing} so the preload module does not
+ * transitively import `src/shutdown.ts` → logger → config. Call this from
+ * `src/index.ts` after the application has started.
+ */
+export async function registerTracingShutdownHook(): Promise<void> {
+  const { addShutdownHook } = await import('../shutdown.js');
+  addShutdownHook(async () => {
+    await stopTracing();
+  });
 }
 
 /**
@@ -171,7 +229,8 @@ import type { SamplingConfig } from './hooks.js';
  * @returns A fully-typed {@link SamplingConfig} representing the current config.
  */
 export function getSamplingConfig(): SamplingConfig {
-  const strategy = (getRuntimeEnv().TRACING_SAMPLING_STRATEGY ?? 'head') as string;
+  const env = getTracingEnv();
+  const strategy = (env.TRACING_SAMPLING_STRATEGY ?? 'head') as string;
 
   // Shared helpers
   const parseRate = (raw: string | undefined, fallback: number): number => {
@@ -188,7 +247,7 @@ export function getSamplingConfig(): SamplingConfig {
     return fallback;
   };
 
-  const globalRate = parseRate(getRuntimeEnv().TRACING_SAMPLE_RATE, 1);
+  const globalRate = parseRate(env.TRACING_SAMPLE_RATE, 1);
 
   if (strategy === 'always') return { strategy: 'always' };
   if (strategy === 'never') return { strategy: 'never' };
@@ -196,13 +255,13 @@ export function getSamplingConfig(): SamplingConfig {
   if (strategy === 'tail') {
     return {
       strategy: 'tail',
-      sampleRate: parseRate(getRuntimeEnv().TRACING_HEAD_SAMPLE_RATE, globalRate),
-      keepErrorSpans: parseBool(getRuntimeEnv().TRACING_TAIL_KEEP_ERRORS, true),
+      sampleRate: parseRate(env.TRACING_HEAD_SAMPLE_RATE, globalRate),
+      keepErrorSpans: parseBool(env.TRACING_TAIL_KEEP_ERRORS, true),
     };
   }
 
   // Default: head-based sampling
-  const headRate = parseRate(getRuntimeEnv().TRACING_HEAD_SAMPLE_RATE, globalRate);
+  const headRate = parseRate(env.TRACING_HEAD_SAMPLE_RATE, globalRate);
 
   const parseOverrides = (raw: string | undefined, name: string): Record<string, number> | undefined => {
     if (!raw || raw.trim().length === 0) return undefined;
@@ -227,8 +286,8 @@ export function getSamplingConfig(): SamplingConfig {
     return undefined;
   };
 
-  const perRouteOverrides = parseOverrides(getRuntimeEnv().TRACING_PER_ROUTE_OVERRIDES, 'TRACING_PER_ROUTE_OVERRIDES');
-  const perTenantOverrides = parseOverrides(getRuntimeEnv().TRACING_PER_TENANT_OVERRIDES, 'TRACING_PER_TENANT_OVERRIDES');
+  const perRouteOverrides = parseOverrides(env.TRACING_PER_ROUTE_OVERRIDES, 'TRACING_PER_ROUTE_OVERRIDES');
+  const perTenantOverrides = parseOverrides(env.TRACING_PER_TENANT_OVERRIDES, 'TRACING_PER_TENANT_OVERRIDES');
 
   const config: SamplingConfig = {
     strategy: 'head',
@@ -262,17 +321,18 @@ export function getOTelBatchConfig(): OTelBatchConfig {
     return Number.isFinite(n) && n >= min ? n : fallback;
   };
 
+  const env = getTracingEnv();
   return {
     maxExportBatchSize: parseNum(
-      getRuntimeEnv().OTEL_BSP_MAX_EXPORT_BATCH_SIZE ?? getRuntimeEnv().TRACING_BATCH_MAX_SIZE,
+      env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE ?? env.TRACING_BATCH_MAX_SIZE,
       512,
     ),
     scheduledDelayMillis: parseNum(
-      getRuntimeEnv().OTEL_BSP_SCHEDULED_DELAY_MILLIS ?? getRuntimeEnv().TRACING_BATCH_TIMEOUT_MS,
+      env.OTEL_BSP_SCHEDULED_DELAY_MILLIS ?? env.TRACING_BATCH_TIMEOUT_MS,
       5000,
     ),
     maxQueueSize: parseNum(
-      getRuntimeEnv().OTEL_BSP_MAX_QUEUE_SIZE ?? getRuntimeEnv().TRACING_BATCH_QUEUE_SIZE,
+      env.OTEL_BSP_MAX_QUEUE_SIZE ?? env.TRACING_BATCH_QUEUE_SIZE,
       2048,
     ),
   };

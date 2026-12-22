@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config';
+import { coverageConfigDefaults, defineConfig } from 'vitest/config';
 import path from 'path';
 
 export default defineConfig({
@@ -24,7 +24,13 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      exclude: ['src/index.ts'],
+      exclude: [
+        ...coverageConfigDefaults.exclude,
+        'src/index.ts',
+        'src/**/*.test.ts',
+        'src/**/__test__/**',
+        'src/db/migrations/templates/**',
+      ],
       thresholds: {
         lines: 80,
         functions: 80,

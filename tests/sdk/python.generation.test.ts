@@ -28,7 +28,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
+import { parse } from 'yaml';
 
 const ROOT_DIR = process.cwd();
 const SDK_DIR   = path.resolve(ROOT_DIR, 'sdk/python');
@@ -467,6 +468,28 @@ describe('fluxora/pagination.py', () => {
   it('tracks page count internally', () => {
     expect(content).toContain('_page_count');
   });
+
+  it('reads streams from data page', () => {
+    expect(content).toContain('page.get("streams"');
+    expect(content).toContain('res.get("data"');
+  });
+
+  it('reads has_more from data page', () => {
+    expect(content).toContain('page.get("has_more"');
+  });
+
+  it('reads next_cursor from data page', () => {
+    expect(content).toContain('page.get("next_cursor"');
+  });
+
+  it('supports max_pages safety guard', () => {
+    expect(content).toContain('max_pages');
+    expect(content).toContain('_max_pages');
+  });
+
+  it('exposes total', () => {
+    expect(content).toContain('self.total');
+  });
 });
 
 // =============================================================================
@@ -477,31 +500,30 @@ describe('fluxora/models.py', () => {
   let content: string;
   beforeAll(() => { content = read('fluxora/models.py'); });
 
-  it('defines ResponseMeta dataclass', () => {
+  it('defines ResponseMeta TypedDict', () => {
     expect(content).toContain('class ResponseMeta');
   });
 
-  it('defines Stream dataclass', () => {
+  it('defines Stream TypedDict', () => {
     expect(content).toContain('class Stream');
   });
 
-  it('defines CreateStreamRequest dataclass', () => {
+  it('defines CreateStreamRequest TypedDict', () => {
     expect(content).toContain('class CreateStreamRequest');
   });
 
-  it('defines WebhookDelivery dataclass', () => {
-    expect(content).toContain('class WebhookDelivery');
+  it('uses TypedDict instead of dataclasses', () => {
+    expect(content).toContain('from typing import TypedDict');
+    expect(content).not.toContain('@dataclass');
   });
 
-  it('uses @dataclass decorator', () => {
-    expect(content).toContain('@dataclass');
-  });
-
-  it('Stream has id, sender, recipient, amount, asset, status fields', () => {
+  it('Stream has the OpenAPI wire fields', () => {
     expect(content).toContain('sender');
     expect(content).toContain('recipient');
-    expect(content).toContain('amount');
-    expect(content).toContain('asset');
+    expect(content).toContain('depositAmount');
+    expect(content).toContain('ratePerSecond');
+    expect(content).toContain('startTime');
+    expect(content).toContain('endTime');
     expect(content).toContain('status');
   });
 
@@ -511,6 +533,31 @@ describe('fluxora/models.py', () => {
 
   it('uses Optional type annotations', () => {
     expect(content).toContain('Optional[');
+  });
+
+  it('generates a model for every components.schemas entry', () => {
+    const spec = parse(fs.readFileSync(path.resolve(ROOT_DIR, 'openapi.yaml'), 'utf8'));
+    const schemaNames = Object.keys(spec.components.schemas).sort();
+    for (const name of schemaNames) {
+      expect(content).toMatch(
+        new RegExp(`(?:class ${name}(?:\\(|:)|^${name} = )`, 'm'),
+      );
+    }
+  });
+
+  it('Stream keys exactly match the OpenAPI Stream properties', () => {
+    const spec = parse(fs.readFileSync(path.resolve(ROOT_DIR, 'openapi.yaml'), 'utf8'));
+    const expected = Object.keys(spec.components.schemas.Stream.properties).sort();
+    const output = execFileSync(
+      process.platform === 'win32' ? 'python' : 'python3',
+      [
+        '-c',
+        'import json; from fluxora.models import Stream; '
+          + 'print(json.dumps(sorted(Stream.__required_keys__ | Stream.__optional_keys__)))',
+      ],
+      { cwd: SDK_DIR, encoding: 'utf8' },
+    );
+    expect(JSON.parse(output)).toEqual(expected);
   });
 });
 
@@ -532,8 +579,8 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('base_url: str = "http://localhost:3000"');
     });
 
-    it('sets User-Agent header to FluxoraPythonSDK/0.1.0', () => {
-      expect(content).toContain('"User-Agent": "FluxoraPythonSDK/0.1.0"');
+    it('sets User-Agent header to the generated SDK version', () => {
+      expect(content).toContain('"User-Agent": "FluxoraPythonSDK/1.0.0"');
     });
 
     it('defaults timeout to 30 seconds', () => {
@@ -559,6 +606,7 @@ describe('fluxora/client.py', () => {
     it('get_health() → GET /health', () => {
       expect(content).toContain('def get_health(self)');
       expect(content).toContain('"/health"');
+      expect(content).toContain('def get_health(self) -> HealthResponse');
     });
 
     it('get_health_ready() → GET /health/ready', () => {
@@ -582,6 +630,9 @@ describe('fluxora/client.py', () => {
     it('create_session accepts address and role parameters', () => {
       expect(content).toContain('address: str');
       expect(content).toContain('role: str');
+      expect(content).toContain(
+        'create_session(self, address: str, role: str = "viewer") -> SessionResponse',
+      );
     });
   });
 
@@ -590,6 +641,8 @@ describe('fluxora/client.py', () => {
     it('create_stream() sends Idempotency-Key header', () => {
       expect(content).toContain('def create_stream(');
       expect(content).toContain('"Idempotency-Key": key');
+      expect(content).toContain('stream_data: CreateStreamRequest');
+      expect(content).toContain(') -> Stream');
     });
 
     it('create_stream auto-generates key when omitted', () => {
@@ -599,6 +652,7 @@ describe('fluxora/client.py', () => {
     it('list_streams() returns StreamPaginator', () => {
       expect(content).toContain('def list_streams(');
       expect(content).toContain('StreamPaginator(');
+      expect(content).toContain(') -> StreamPaginator[Stream]');
     });
 
     it('list_streams() respects cursor pagination params', () => {
@@ -609,6 +663,7 @@ describe('fluxora/client.py', () => {
     it('get_stream() → GET /api/streams/{id}', () => {
       expect(content).toContain('def get_stream(');
       expect(content).toContain('f"/api/streams/{stream_id}"');
+      expect(content).toContain('def get_stream(self, stream_id: str) -> Stream');
     });
 
     it('poll_stream_events() supports since and timeout params', () => {
@@ -620,41 +675,160 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('def cancel_stream(');
       expect(content).toContain('"DELETE"');
     });
+
+    it('cancel_stream() hits /api/streams/{id} (not /poll)', () => {
+      expect(content).toContain('f"/api/streams/{stream_id}"');
+      // Must NOT hit the /poll sub-path for cancellation
+      expect(content).not.toMatch(/cancel_stream[\s\S]{0,200}\/poll/);
+    });
+
+    it('update_stream_status() → PATCH /api/streams/{id}/status', () => {
+      expect(content).toContain('def update_stream_status(');
+      expect(content).toContain('"PATCH"');
+      expect(content).toContain('f"/api/streams/{stream_id}/status"');
+    });
+
+    it('update_stream_status() sends status in request body', () => {
+      expect(content).toContain('json_data={"status": new_status}');
+    });
+
+    it('update_stream_status() validates new_status against allowed values', () => {
+      expect(content).toContain('"active", "paused", "completed", "cancelled"');
+      expect(content).toContain('ValidationError');
+    });
+
+    it('update_stream_status() raises ValidationError for empty stream_id', () => {
+      expect(content).toContain('stream_id is required');
+    });
+
+    it('update_stream_status() unwraps response data to match TS SDK', () => {
+      expect(content).toContain('res.get("data", res)');
+    });
+
+    it('get_stream() raises ValidationError for empty stream_id', () => {
+      expect(content).toContain('stream_id is required');
+    });
+
+    it('get_stream() unwraps data["stream"] to match TS SDK', () => {
+      expect(content).toContain('.get("stream",');
+    });
+  });
+
+  // ── Privacy endpoints ───────────────────────────────────────────────────────
+  describe('Privacy endpoints', () => {
+    it('get_privacy_policy() → GET /api/privacy/policy', () => {
+      expect(content).toContain('def get_privacy_policy(self)');
+      expect(content).toContain('"/api/privacy/policy"');
+    });
+
+    it('get_privacy_policy() returns raw response (no envelope unwrap)', () => {
+      // The policy endpoint is not wrapped in successResponse; must return as-is.
+      expect(content).toContain('return self._request("GET", "/api/privacy/policy")');
+    });
+
+    it('get_privacy_retention() → GET /api/privacy/retention', () => {
+      expect(content).toContain('def get_privacy_retention(self)');
+      expect(content).toContain('"/api/privacy/retention"');
+    });
+
+    it('get_privacy_retention() returns raw response (no envelope unwrap)', () => {
+      expect(content).toContain('return self._request("GET", "/api/privacy/retention")');
+    });
+
+    it('put_privacy_consent() → PUT /api/privacy/consent', () => {
+      expect(content).toContain('def put_privacy_consent(');
+      expect(content).toContain('"PUT"');
+      expect(content).toContain('"/api/privacy/consent"');
+    });
+
+    it('put_privacy_consent() sends required consent fields', () => {
+      expect(content).toContain('"analytics_optout": analytics_optout');
+      expect(content).toContain('"marketing_optout": marketing_optout');
+      expect(content).toContain('"biometric_processing_consent": biometric_processing_consent');
+    });
+
+    it('put_privacy_consent() unwraps data["consent"] to match TS SDK', () => {
+      expect(content).toContain('.get("consent",');
+    });
+
+    it('get_privacy_consent() → GET /api/privacy/consent/{address}', () => {
+      expect(content).toContain('def get_privacy_consent(');
+      expect(content).toContain('"GET"');
+      expect(content).toContain('f"/api/privacy/consent/{address}"');
+    });
+
+    it('get_privacy_consent() raises ValidationError for empty address', () => {
+      expect(content).toContain('address is required');
+    });
+
+    it('get_privacy_consent() unwraps data["consent"] to match TS SDK', () => {
+      // Both put and get consent share the same unwrap pattern
+      const consentUnwraps = (content.match(/\.get\("consent",/g) || []).length;
+      expect(consentUnwraps).toBeGreaterThanOrEqual(2);
+    });
   });
 
   // ── Webhook endpoints ───────────────────────────────────────────────────────
-  describe('Webhook endpoints', () => {
-    it('queue_webhook() → POST /api/webhooks/queue', () => {
-      expect(content).toContain('def queue_webhook(');
+  describe("Webhook endpoints", () => {
+    // Resolve the generated section only when each test executes.
+    // beforeAll initializes content before individual tests run.
+    const getWebhookSection = () => {
+      const webhookStart = content.indexOf("    # --- Webhook Endpoints ---");
+      const internalStart = content.indexOf("    # --- Internal Endpoints ---");
+
+      if (webhookStart < 0 || internalStart <= webhookStart) {
+        return "";
+      }
+
+      return content.slice(webhookStart, internalStart);
+    };
+
+    it("uses the mounted /internal/webhooks prefix exclusively", () => {
+      const webhookSection = getWebhookSection();
+
+      expect(webhookSection).not.toBe("");
+      expect(webhookSection).not.toContain("/api/webhooks");
     });
 
-    it('get_webhook_delivery() → GET .../deliveries/{id}', () => {
-      expect(content).toContain('def get_webhook_delivery(');
+    it("queue_webhook() → POST /internal/webhooks/queue", () => {
+      expect(getWebhookSection()).toContain("def queue_webhook(");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", \"/internal/webhooks/queue\", json_data=payload)");
     });
 
-    it('list_outbox() → GET /api/webhooks/outbox', () => {
-      expect(content).toContain('def list_outbox(');
+    it("get_webhook_delivery() → GET /internal/webhooks/deliveries/{deliveryId}", () => {
+      expect(getWebhookSection()).toContain("def get_webhook_delivery(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", f\"/internal/webhooks/deliveries/{delivery_id}\")");
     });
 
-    it('list_dlq() → GET /api/webhooks/dlq', () => {
-      expect(content).toContain('def list_dlq(');
+    it("list_outbox() → GET /internal/webhooks/outbox", () => {
+      expect(getWebhookSection()).toContain("def list_outbox(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/outbox\", params={\"priority\": priority, \"status\": status})");
     });
 
-    it('retry_dlq() → POST .../retry', () => {
-      expect(content).toContain('def retry_dlq(');
+    it("list_dlq() → GET /internal/webhooks/dlq", () => {
+      expect(getWebhookSection()).toContain("def list_dlq(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/dlq\", params={\"limit\": limit})");
     });
 
-    it('get_circuit_breakers() → GET .../circuit-breakers', () => {
-      expect(content).toContain('def get_circuit_breakers(');
+    it("retry_dlq() → POST /internal/webhooks/dlq/{dlqId}/retry", () => {
+      expect(getWebhookSection()).toContain("def retry_dlq(");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", f\"/internal/webhooks/dlq/{dlq_id}/retry\", json_data={\"secret\": secret})");
     });
 
-    it('reset_circuit_breaker() URL-encodes the endpoint URL', () => {
-      expect(content).toContain('def reset_circuit_breaker(');
-      expect(content).toContain('urllib.parse.quote(');
+    it("get_circuit_breakers() → GET /internal/webhooks/circuit-breakers", () => {
+      expect(getWebhookSection()).toContain("def get_circuit_breakers(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/circuit-breakers\", params={\"endpointUrl\": endpoint_url})");
     });
 
-    it('get_metrics() → GET /api/webhooks/metrics', () => {
-      expect(content).toContain('def get_metrics(');
+    it("reset_circuit_breaker() → POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset", () => {
+      expect(getWebhookSection()).toContain("def reset_circuit_breaker(");
+      expect(getWebhookSection()).toContain("encoded_url = urllib.parse.quote(endpoint_url, safe=\"\")");
+      expect(getWebhookSection()).toContain("return self._request(\"POST\", f\"/internal/webhooks/circuit-breakers/{encoded_url}/reset\")");
+    });
+
+    it("get_metrics() → GET /internal/webhooks/metrics", () => {
+      expect(getWebhookSection()).toContain("def get_metrics(");
+      expect(getWebhookSection()).toContain("return self._request(\"GET\", \"/internal/webhooks/metrics\")");
     });
   });
 
@@ -746,5 +920,26 @@ describe('Version consistency', () => {
     expect(tomlVer).toBeDefined();
     expect(initVer).toBeDefined();
     expect(tomlVer).toBe(initVer);
+  });
+});
+
+// =============================================================================
+// 14. Opt-in Retry Support
+// =============================================================================
+
+describe('Opt-in retry generation', () => {
+  it('exports RetryConfig from __init__.py and client.py', () => {
+    expect(read('fluxora/__init__.py')).toContain('RetryConfig');
+    const client = read('fluxora/client.py');
+    expect(client).toContain('class RetryConfig:');
+    expect(client).toContain('max_attempts: int = 1');
+    expect(client).toContain('def parse_retry_after_ms(');
+    expect(client).toContain('def calculate_backoff_delay_ms(');
+  });
+
+  it('documents opt-in retries in README.md', () => {
+    const readme = read('README.md');
+    expect(readme).toContain('## Retries');
+    expect(readme).toContain('RetryConfig');
   });
 });
