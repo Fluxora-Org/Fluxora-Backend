@@ -46,6 +46,9 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
 
   if (rejectUnauthorizedRealtimeRequest(req, res)) return;
 
+  const sinceEventId = parseLastEventIdHeader(req.query['since'], 'since');
+  let timeoutMs = parseLongPollTimeoutMs(req.query['timeout']);
+
   const clientIp = getClientIp(req);
   const longPollLimits = resolveLongPollConnectionLimits();
   const apiKey = (req.headers['x-api-key'] as string | undefined) ?? undefined;
@@ -69,15 +72,6 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
     throw notFound('Stream', id);
   }
 
-  let sinceEventId: string | undefined;
-  let timeoutMs: number;
-  try {
-    sinceEventId = parseLastEventIdHeader(req.query['since']);
-    timeoutMs = parseLongPollTimeoutMs(req.query['timeout']);
-  } catch (err) {
-    connection.cleanup('validation_error');
-    throw err;
-  }
   timeoutMs = Math.min(timeoutMs, MAX_LONG_POLL_HOLD_MS, longPollLimits.maxConnectionDurationMs);
 
   // Answer immediately if a stored event after `since` is already waiting.

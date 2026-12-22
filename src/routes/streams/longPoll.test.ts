@@ -157,6 +157,18 @@ describe('GET /api/streams/:id/poll', () => {
       error: { code: 'VALIDATION_ERROR', message: 'timeout must be a positive integer' },
     });
     expect(getActiveLongPollConnectionCount()).toBe(0);
+    expect(streamRepository.getById).not.toHaveBeenCalled();
+  });
+
+  it('returns a validation error for an invalid since cursor before reading the stream', async () => {
+    const res = await poll().query({ since: '' }).expect(400);
+
+    expect(res.body).toMatchObject({
+      success: false,
+      error: { code: 'VALIDATION_ERROR', message: 'since must not be empty or whitespace-only' },
+    });
+    expect(getActiveLongPollConnectionCount()).toBe(0);
+    expect(streamRepository.getById).not.toHaveBeenCalled();
   });
 
   it('rejects a request without an authenticated principal before reading the stream', async () => {
