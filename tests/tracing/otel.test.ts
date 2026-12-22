@@ -33,6 +33,7 @@ import {
   recordWsBroadcast,
 } from '../../src/tracing/hooks.js';
 import { SpanBuffer } from '../../src/tracing/builtin.js';
+import { isProbeRequest } from '../../src/tracing/index.js';
 import { parseOtlpHeaders } from '../../src/tracing/index.js';
 
 // ── SDK bootstrap ─────────────────────────────────────────────────────────────
@@ -156,6 +157,40 @@ describe('OTLP header parsing', () => {
   });
 });
 
+// ── Probe / scrape request filtering ─────────────────────────────────────────
+
+describe('isProbeRequest', () => {
+  it.each([
+    '/health',
+    '/health/',
+    '/health/ready',
+    '/health/live',
+    '/health/ready?verbose=1',
+    '/health/live?foo=bar',
+    '/metrics',
+    '/metrics/',
+    '/metrics?x=1',
+    '/metrics?format=prometheus#section',
+    '/grpc.health.v1.Health/Check',
+    '/grpc.health.v1.Health/Watch',
+  ])('ignores probe/scrape request %s', (url) => {
+    expect(isProbeRequest(url)).toBe(true);
+  });
+
+  it.each([
+    '/api/streams',
+    '/api/streams?limit=10',
+    '/healthz-not',
+    '/healthcheck',
+    '/metrics-extra',
+    '/metrics/custom',
+    '/api/health',
+    '/health/deployment',
+    '/health/deployment?format=json',
+    '',
+    undefined,
+  ])('does not ignore non-probe request %s', (url) => {
+    expect(isProbeRequest(url)).toBe(false);
 describe('parseOtlpHeaders', () => {
   it('preserves values containing = such as base64 padding', () => {
     expect(parseOtlpHeaders('Authorization=Basic abc==')).toEqual({

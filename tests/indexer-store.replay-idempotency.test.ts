@@ -61,42 +61,71 @@ function makeRecord(
   };
 }
 
-/** Build a PostgresContractEventStore backed by a mock PgClient that tracks
- *  inserted event IDs and duplicate event IDs per-call. */
+/** Build a PostgresContractEventStore backed by a mock PgClient that models
+ *  the `contract_event_dedup` claim table: eventId -> ledger it was claimed at.
+ *  Claims are released by the rollbackBeforeLedger statement, which deletes
+ *  matching dedup rows for every evicted contract_events row. */
 function buildMockPostgresStore() {
-  const allClaimedIds = new Set<string>();
+  const claims = new Map<string, number>();
   let lastInsertedIds: string[] = [];
   let lastDuplicateIds: string[] = [];
   const client = {
     query: async <T>(sql: string, values?: unknown[]) => {
+      if (sql.includes('DELETE FROM contract_event_dedup')) {
+        // rollbackBeforeLedger($1 = fork ledger): evict claims for all events
+        // stored at or above the fork so canonical re-ingest is not deduped.
+        const fork = values?.[0] as number;
+        for (const [id, ledger] of claims) {
+          if (ledger >= fork) claims.delete(id);
+        }
+        return { rows: [] as T[], rowCount: 0 };
+      }
       if (sql.includes('INSERT INTO contract_event_dedup')) {
-        // Simulate: first invocation of the same eventId wins, subsequent ones lose.
+        // Restored batch path: claim event IDs in the dedup sentinel first.
+        // Values layout: 12 columns per event; event_id at index % 12 === 0,
+        // ledger at index % 12 === 1.
         lastInsertedIds = [];
         lastDuplicateIds = [];
-        const eventIds = (values ?? []).filter(
-          (_: unknown, index: number) => index % 12 === 0,
-        ) as string[];
-        const winners = eventIds.filter((id) => {
-          if (allClaimedIds.has(id)) {
+        const winners: string[] = [];
+        for (let i = 0; i < (values?.length ?? 0); i += 12) {
+          const id = values![i] as string;
+          const ledger = values![i + 1] as number;
+          if (claims.has(id)) {
             lastDuplicateIds.push(id);
-            return false;
+          } else {
+            claims.set(id, ledger);
+            lastInsertedIds.push(id);
+            winners.push(id);
           }
-          allClaimedIds.add(id);
-          lastInsertedIds.push(id);
-          return true;
-        });
+        }
         return { rows: winners.map((event_id) => ({ event_id })) as T[], rowCount: winners.length };
       }
-      if (sql.includes('RETURNING event_id')) {
-        // Return previously tracked winners for the canonical row insert.
-        return { rows: lastInsertedIds.map((event_id) => ({ event_id })) as T[], rowCount: lastInsertedIds.length };
+      if (sql.includes('INSERT INTO contract_events') && sql.includes('RETURNING event_id')) {
+        // Current per-event path: values[0] = event_id, values[1] = ledger.
+        // ON CONFLICT (event_id) DO NOTHING — a claimed id returns no rows.
+        const eventId = values?.[0] as string;
+        const ledger = values?.[1] as number;
+        lastInsertedIds = [];
+        lastDuplicateIds = [];
+        if (claims.has(eventId)) {
+          lastDuplicateIds.push(eventId);
+          return { rows: [] as T[], rowCount: 0 };
+        }
+        claims.set(eventId, ledger);
+        lastInsertedIds.push(eventId);
+        return { rows: [{ event_id: eventId }] as T[], rowCount: 1 };
       }
       return { rows: [] as T[], rowCount: 0 };
     },
   };
 
   const store = new PostgresContractEventStore(client);
-  return { store, getInsertedIds: () => lastInsertedIds, getDuplicateIds: () => lastDuplicateIds, allClaimedIds };
+  return {
+    store,
+    getInsertedIds: () => lastInsertedIds,
+    getDuplicateIds: () => lastDuplicateIds,
+    get allClaimedIds() { return new Set(claims.keys()); },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -965,6 +994,36 @@ describe('Ledger replay idempotency — chain reorganisation (#1523)', () => {
     expect(result.insertedEventIds).toEqual([forkEventId]);
     expect(result.duplicateEventIds).toEqual([]);
     expect(store.all()).toHaveLength(1);
+  });
+
+  it('AC2: rollback evicts dedup claims so the same eventId can be re-ingested (Postgres)', async () => {
+    // Regression for #2107: rollbackBeforeLedger must delete the matching
+    // contract_event_dedup claims, otherwise canonical re-ingest after a
+    // reorg is reported as a duplicate and never written.
+    const { store: pgStore } = buildMockPostgresStore();
+
+    const event = makeRecord('tx-pg-same-id-0', 750, {
+      txHash: 'tx-pg-same-id',
+      eventIndex: 0,
+      ledgerHash: 'hash-750-fork',
+    });
+
+    const first = await pgStore.insertMany([event]);
+    expect(first.insertedEventIds).toEqual(['tx-pg-same-id-0']);
+
+    // Sanity: a plain replay before rollback is deduplicated
+    const dup = await pgStore.insertMany([event]);
+    expect(dup.insertedEventIds).toEqual([]);
+    expect(dup.duplicateEventIds).toEqual(['tx-pg-same-id-0']);
+
+    await pgStore.rollbackBeforeLedger(750);
+
+    // The same eventId (same tx, same index) on the canonical fork must be
+    // accepted again — its dedup claim was removed with the evicted row.
+    const canonical = { ...event, ledgerHash: 'hash-750-canon' };
+    const reingest = await pgStore.insertMany([canonical]);
+    expect(reingest.insertedEventIds).toEqual(['tx-pg-same-id-0']);
+    expect(reingest.duplicateEventIds).toEqual([]);
   });
 
   it('AC1: Postgres store deduplicates a replayed ledger via the dedup sentinel', async () => {

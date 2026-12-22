@@ -13,7 +13,7 @@
 import http from 'node:http';
 import { vi } from 'vitest';
 import request from 'supertest';
-import { app } from '../src/app.js';
+import { app, createApp, registerProcessShutdownHooks } from '../src/app.js';
 import {
   gracefulShutdown,
   isShuttingDown,
@@ -121,6 +121,69 @@ describe('isShuttingDown()', () => {
 // ─── gracefulShutdown() ───────────────────────────────────────────────────────
 
 describe('gracefulShutdown()', () => {
+  it('runs hooks in phase order', async () => {
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const executionOrder: string[] = [];
+
+    addShutdownHook(() => { executionOrder.push('redis-quit'); }, {
+      phase: 'stores',
+      name: 'redis-quit-test',
+    });
+    addShutdownHook(() => { executionOrder.push('intake'); }, {
+      phase: 'intake',
+      name: 'intake-test',
+    });
+    addShutdownHook(() => { executionOrder.push('jobs-stop'); }, {
+      phase: 'workers',
+      name: 'jobs-stop-test',
+    });
+
+    await gracefulShutdown(server, 'SIGTERM', 5_000);
+
+    expect(executionOrder).toEqual(['intake', 'jobs-stop', 'redis-quit']);
+  });
+
+  it('times out a named hook and continues with later phases', async () => {
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const executionOrder: string[] = [];
+    const { logger } = await import('../src/lib/logger.js');
+    const errorSpy = vi.spyOn(logger, 'error');
+
+    addShutdownHook(() => new Promise<void>(() => {}), {
+      phase: 'workers',
+      name: 'stalled-worker',
+      timeoutMs: 20,
+    });
+    addShutdownHook(() => { executionOrder.push('stores'); }, {
+      phase: 'stores',
+      name: 'store-test',
+      timeoutMs: 100,
+    });
+
+    await gracefulShutdown(server, 'SIGTERM', 5_000);
+
+    expect(executionOrder).toEqual(['stores']);
+    expect(errorSpy).toHaveBeenCalledWith(
+      'Shutdown hook timed out',
+      undefined,
+      expect.objectContaining({ hookName: 'stalled-worker', phase: 'workers', timeoutMs: 20 }),
+    );
+    errorSpy.mockRestore();
+  });
+
+  it('registers process shutdown hooks once when multiple apps are built', async () => {
+    const shutdown = await import('../src/shutdown.js');
+    const addHookSpy = vi.spyOn(shutdown, 'addShutdownHook');
+    const apps = [createApp(), createApp(), createApp()];
+
+    expect(addHookSpy).not.toHaveBeenCalled();
+    for (const appInstance of apps) registerProcessShutdownHooks(appInstance);
+    expect(addHookSpy).toHaveBeenCalledTimes(11);
+    addHookSpy.mockRestore();
+  });
+
   it('closes the server and resolves the promise', async () => {
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, resolve));

@@ -4,7 +4,7 @@ import { authApiKeyLookupDurationSeconds } from '../metrics/businessMetrics.js';
 import { verifyToken } from '../lib/auth.js';
 import { warn } from '../lib/logger.js';
 import { recordAuditEvent } from '../lib/auditLog.js';
-import crypto from 'crypto';
+import { constantTimeEquals } from '../lib/constantTime.js';
 import { errorResponse } from '../utils/response.js';
 import { ApiErrorCode } from '../errors.js';
 
@@ -22,10 +22,8 @@ import { ApiErrorCode } from '../errors.js';
  *   - Buffer allocation (which triggers timingSafeEqual)
  *
  * By rejecting oversized headers early, the service avoids unnecessary
- * computation on obviously malformed requests. Timing-safe comparison via
- * `timingSafeEqual` is preserved for valid-length bearer tokens because
- * that comparison is the only way to prevent timing side-channels that
- * could leak the admin key.
+ * computation on obviously malformed requests. Credential comparison uses
+ * fixed-size SHA-256 digests so different secret lengths do not short-circuit.
  */
 const MAX_AUTHORIZATION_HEADER_LENGTH = 8192;
 
@@ -145,8 +143,7 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
     return;
   }
 
-  // Constant-time-ish comparison to reduce timing side-channels.
-  if (token.length === adminKey.length && timingSafeEqual(token, adminKey)) {
+  if (constantTimeEquals(token, adminKey)) {
     req.user = { address: '', role: 'admin' };
     recordOutcome('success');
     next();
@@ -182,23 +179,4 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
   });
   res.status(403).json(errorResponse(ApiErrorCode.FORBIDDEN, 'Invalid admin credentials.', undefined, req.correlationId ?? req.id));
   return;
-}
-
-/**
- * Best-effort constant-time string comparison.
- * Uses Node's crypto.timingSafeEqual when available, falls back to
- * a byte-by-byte OR accumulator.
- */
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-
-  try {
-    return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
-  } catch {
-    let mismatch = 0;
-    for (let i = 0; i < a.length; i++) {
-      mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
-    }
-    return mismatch === 0;
-  }
 }

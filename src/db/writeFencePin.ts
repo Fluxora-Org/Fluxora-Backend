@@ -66,6 +66,7 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
  */
 
 import crypto from 'crypto';
+import { loadConfig } from '../config/env-config.js';
 import { dbWriteFenceRejectedTotal } from '../metrics/dbMetrics.js';
 import { logger } from '../lib/logger.js';
 
@@ -118,10 +119,8 @@ function rejectWriteFence(reason: WriteFenceRejectReason): false {
  * explicitly set to `"0"` (disables pinning).
  */
 function readTtlSeconds(): number {
-  const raw = getRuntimeEnv()['RYW_PIN_TTL_SECONDS'];
-  if (!raw) return DEFAULT_TTL_SECONDS;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_TTL_SECONDS;
+  const ttl = loadConfig().rywPinTtlSeconds;
+  return Number.isFinite(ttl) && ttl >= 0 ? ttl : DEFAULT_TTL_SECONDS;
 }
 
 /**

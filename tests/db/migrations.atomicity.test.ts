@@ -23,14 +23,18 @@
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Migration, runner } from 'node-pg-migrate';
 import type { MigrationBuilder, RunnerOption } from 'node-pg-migrate';
 import pg from 'pg';
+import { LIVE_DATABASE_URL, isLiveDb } from '../helpers/liveDb.js';
 
-const databaseUrl = process.env['MIGRATION_ATOMICITY_DATABASE_URL'];
+const migrationAtomicityDatabaseUrl = process.env['MIGRATION_ATOMICITY_DATABASE_URL'];
+const databaseUrl = migrationAtomicityDatabaseUrl ?? LIVE_DATABASE_URL;
+const liveSuiteEnabled = isLiveDb || Boolean(migrationAtomicityDatabaseUrl);
 
 const LEDGER_TABLE = 'atomicity_pgmigrations';
 const TX_PROBE_TABLE = 'atomicity_tx_probe';
@@ -43,8 +47,19 @@ const silentLogger = {
   error: () => undefined,
 };
 
+const requireFromTest = createRequire(import.meta.url);
+
 function writeMigration(directory: string, name: string, source: string): void {
-  fs.writeFileSync(path.join(directory, `${name}.js`), source);
+  const filePath = path.join(directory, `${name}.js`);
+  fs.writeFileSync(filePath, source);
+  // node-pg-migrate loads migration files with createRequire(), so a corrected
+  // rewrite of the same filename would otherwise replay the cached first
+  // version. Drop the cache entry so the next apply reads the new source.
+  try {
+    delete requireFromTest.cache[requireFromTest.resolve(filePath)];
+  } catch {
+    // Entry was never loaded; nothing to evict.
+  }
 }
 
 describe('migration atomicity runtime contract', () => {
@@ -146,7 +161,7 @@ describe('migration transaction wrapping (offline)', () => {
   });
 });
 
-describe.skipIf(!databaseUrl)('migration atomicity (live PostgreSQL)', () => {
+describe.skipIf(!liveSuiteEnabled)('migration atomicity (live PostgreSQL)', () => {
   let migrationsDir: string;
   let client: pg.Client;
 
