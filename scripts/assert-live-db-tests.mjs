@@ -1,43 +1,149 @@
 #!/usr/bin/env node
-"use strict";
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const fs = require("fs");
+export const LIVE_DB_TITLE_PATTERN = /live (db|postgresql)/i;
 
-const reportPath = process.argv[2] || "live-db-vitest.json";
-if (!process.env.DATABASE_URL) {
-  console.error("Live database tests require DATABASE_URL in CI.");
-  process.exit(1);
+const SKIPPED_STATUSES = new Set(['pending', 'skipped', 'todo']);
+
+function normalizePath(filePath) {
+  return String(filePath || '').replace(/\\/g, '/');
 }
 
-let report;
-try {
-  report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
-} catch (error) {
-  console.error("Unable to read Vitest JSON report: " + error.message);
-  process.exit(1);
+function matchesSuitePath(reportFileName, expectedSuite) {
+  const normalizedFile = normalizePath(reportFileName);
+  const normalizedExpected = normalizePath(expectedSuite).replace(/^\.\//, '');
+  return (
+    normalizedFile === normalizedExpected ||
+    normalizedFile.endsWith('/' + normalizedExpected)
+  );
 }
 
-const assertions = (report.testResults || []).flatMap(function (file) {
-  return file.assertionResults || [];
-});
-const liveAssertions = assertions.filter(function (test) {
-  return (test.ancestorTitles || []).some(function (title) {
-    return title.includes("live DB");
-  });
-});
-const skipped = liveAssertions.filter(function (test) {
-  return test.status === "pending" || test.status === "skipped" || test.status === "todo";
-});
-const passed = liveAssertions.filter(function (test) {
-  return test.status === "passed";
-});
-
-console.log("Live database tests executed: " + passed.length);
-if (liveAssertions.length === 0) {
-  console.error("No live database tests were reported; the suite may have been skipped.");
-  process.exit(1);
+export function isLiveDbAssertion(assertion) {
+  return (assertion?.ancestorTitles || []).some((title) =>
+    LIVE_DB_TITLE_PATTERN.test(title),
+  );
 }
-if (skipped.length > 0 || passed.length !== liveAssertions.length) {
-  console.error("Live database tests must all execute; found " + skipped.length + " skipped test(s).");
-  process.exit(1);
+
+export function evaluateLiveDbReport(report, options = {}) {
+  const testResults = Array.isArray(report?.testResults) ? report.testResults : [];
+  const expectedSuites = Array.isArray(options.expectedSuites)
+    ? options.expectedSuites.filter(Boolean)
+    : [];
+
+  const assertions = testResults.flatMap((file) => file?.assertionResults || []);
+  const liveAssertions = assertions.filter(isLiveDbAssertion);
+  const skipped = liveAssertions.filter((test) => SKIPPED_STATUSES.has(test.status));
+  const passed = liveAssertions.filter((test) => test.status === 'passed');
+
+  const missingSuites = [];
+  for (const expected of expectedSuites) {
+    const matchingFiles = testResults.filter((file) =>
+      matchesSuitePath(file?.name, expected),
+    );
+    const fileLiveAssertions = matchingFiles
+      .flatMap((file) => file?.assertionResults || [])
+      .filter(isLiveDbAssertion);
+    const filePassed = fileLiveAssertions.filter((test) => test.status === 'passed');
+    const fileSkipped = fileLiveAssertions.filter((test) =>
+      SKIPPED_STATUSES.has(test.status),
+    );
+
+    if (
+      fileLiveAssertions.length === 0 ||
+      filePassed.length === 0 ||
+      fileSkipped.length > 0 ||
+      filePassed.length !== fileLiveAssertions.length
+    ) {
+      missingSuites.push(expected);
+    }
+  }
+
+  const message = 'Live database tests executed: ' + passed.length;
+
+  if (liveAssertions.length === 0) {
+    return {
+      ok: false,
+      liveAssertions,
+      passed,
+      skipped,
+      missingSuites,
+      message,
+      error: 'No live database tests were reported; the suite may have been skipped.',
+    };
+  }
+
+  if (missingSuites.length > 0) {
+    return {
+      ok: false,
+      liveAssertions,
+      passed,
+      skipped,
+      missingSuites,
+      message,
+      error:
+        'Live database tests must all execute; missing or skipped expected suite(s): ' +
+        missingSuites.join(', '),
+    };
+  }
+
+  if (skipped.length > 0 || passed.length !== liveAssertions.length) {
+    return {
+      ok: false,
+      liveAssertions,
+      passed,
+      skipped,
+      missingSuites,
+      message,
+      error:
+        'Live database tests must all execute; found ' +
+        skipped.length +
+        ' skipped test(s).',
+    };
+  }
+
+  return {
+    ok: true,
+    liveAssertions,
+    passed,
+    skipped,
+    missingSuites,
+    message,
+    error: null,
+  };
+}
+
+export function run(argv = process.argv.slice(2), env = process.env, log = console) {
+  const reportPath = argv[0] || 'live-db-vitest.json';
+  const expectedSuites = argv.slice(1);
+
+  if (!env.DATABASE_URL) {
+    log.error('Live database tests require DATABASE_URL in CI.');
+    return 1;
+  }
+
+  let report;
+  try {
+    report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+  } catch (error) {
+    log.error('Unable to read Vitest JSON report: ' + error.message);
+    return 1;
+  }
+
+  const result = evaluateLiveDbReport(report, { expectedSuites });
+  log.log(result.message);
+  if (!result.ok) {
+    log.error(result.error);
+    return 1;
+  }
+
+  return 0;
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  process.exitCode = run();
 }
