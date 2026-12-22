@@ -236,7 +236,7 @@ The table below lists every route group, the credential(s) required, and any add
 | `/health` | GET | None | — |
 | `/health/ready` | GET | None | — |
 | `/health/live` | GET | None | — |
-| `/health/deployment` | GET | None | — |
+| `/health/deployment` | GET | Admin Bearer (§1.3) | `requireAdminAuth` |
 | `/metrics` | GET | Admin Bearer (§1.3) | `requireAdminAuth` |
 | `/docs` | GET | None | — |
 | `/docs/openapi.json` | GET | None | — |
