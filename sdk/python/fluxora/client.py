@@ -285,6 +285,26 @@ class FluxoraClient:
             if err.code == 409 or err_code == "idempotency_conflict":
                 stored_hash = err_data.get("stored_hash")
                 incoming_hash = err_data.get("incoming_hash")
+            error_data = err_data.get("error")
+            if isinstance(error_data, dict):
+                err_code = error_data.get("code") or "HTTP_ERROR"
+                err_msg = error_data.get("message") or err_data.get("message") or str(err.reason)
+                err_details = error_data.get("details")
+                error_request_id = error_data.get("requestId")
+            else:
+                err_code = error_data if isinstance(error_data, str) else err_data.get("code")
+                err_code = err_code or "HTTP_ERROR"
+                err_msg = err_data.get("message") or str(err.reason)
+                err_details = err_data.get("details")
+                error_request_id = None
+
+            meta = err_data.get("meta")
+            meta_request_id = meta.get("requestId") if isinstance(meta, dict) else None
+            req_id = err.headers.get("x-request-id") or error_request_id or meta_request_id
+
+            if err_code == "IDEMPOTENCY_CONFLICT":
+                stored_hash = err_details.get("storedHash") if isinstance(err_details, dict) else None
+                incoming_hash = err_details.get("incomingHash") if isinstance(err_details, dict) else None
                 raise IdempotencyConflictError(
                 is_in_flight_conflict = (
                     err.code == 409
@@ -342,6 +362,10 @@ class FluxoraClient:
                     code=err_code,
                     message=err_msg or f"HTTP {err.code}",
                     details=details,
+                    message=err_msg,
+                    stored_hash=stored_hash,
+                    incoming_hash=incoming_hash,
+                    details=err_details,
                     request_id=req_id,
                 )
             except urllib.error.URLError as err:
@@ -356,6 +380,19 @@ class FluxoraClient:
                 )
 
         raise ApiError(status_code=0, code="RETRY_EXHAUSTED", message="Request failed after maximum retry attempts")
+            raise ApiError(
+                status_code=err.code,
+                code=err_code,
+                message=err_msg,
+                details=err_details,
+                request_id=req_id,
+            )
+        except urllib.error.URLError as err:
+            raise ApiError(
+                status_code=0,
+                code="NETWORK_ERROR",
+                message=str(err.reason),
+            )
 
     # --- System Endpoints ---
 

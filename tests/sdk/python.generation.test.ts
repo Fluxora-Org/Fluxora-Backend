@@ -845,10 +845,21 @@ describe('fluxora/client.py', () => {
 
   // ── Error handling ──────────────────────────────────────────────────────────
   describe('Error handling', () => {
-    it('raises IdempotencyConflictError on HTTP 409', () => {
+    it('raises IdempotencyConflictError only for IDEMPOTENCY_CONFLICT', () => {
       expect(content).toContain('IdempotencyConflictError(');
-      expect(content).toContain('stored_hash');
-      expect(content).toContain('incoming_hash');
+      expect(content).toContain('if err_code == "IDEMPOTENCY_CONFLICT":');
+      expect(content).toContain('error_data.get("details")');
+      expect(content).toContain('err_details.get("storedHash")');
+      expect(content).toContain('err_details.get("incomingHash")');
+    });
+
+    it('parses the standard error envelope and request ID precedence', () => {
+      expect(content).toContain('err_code = error_data.get("code") or "HTTP_ERROR"');
+      expect(content).toContain(
+        'err_msg = error_data.get("message") or err_data.get("message") or str(err.reason)',
+      );
+      expect(content).toContain('error_data.get("requestId")');
+      expect(content).toContain('err.headers.get("x-request-id") or error_request_id or meta_request_id');
     });
 
     it('raises ApiError on other HTTP errors', () => {
