@@ -1189,10 +1189,7 @@ class FluxoraClient:
 
     # --- Internal Endpoints ---
 
-    def trigger_indexer_sync(self, ledger_sequence: int) -> Dict[str, Any]:
-        """POST /internal/indexer/sync - Trigger internal indexer synchronization."""
-        return self._request("POST", "/internal/indexer/sync", json_data={"ledgerSequence": ledger_sequence})
-
+    
     def start_indexer_replay(self, contract_id: str, ledger: int) -> Dict[str, Any]:
         """POST /internal/indexer/events/replay - Trigger historical contract event replay."""
         return self._request("POST", "/internal/indexer/events/replay", json_data={"contract_id": contract_id, "ledger": ledger})
