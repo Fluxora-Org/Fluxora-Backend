@@ -70,7 +70,7 @@ export function calculateNextRetryDelay(
 }
 
 /**
- * Executes a promise-returning operation with retry and decorrelated jitter.
+ * Executes a promise-returning operation with retry and configurable jitter (defaults to decorrelated).
  */
 export async function withJitteredRetry<T>(
   operation: (attempt: number) => Promise<T>,
@@ -78,7 +78,7 @@ export async function withJitteredRetry<T>(
   isRetryable: (error: unknown) => boolean = () => true
 ): Promise<T> {
   let attempt = 0;
-  let previousDelayMs = 0;
+  let previousDelayMs: number | undefined = options.previousDelayMs;
 
   while (true) {
     try {
@@ -89,10 +89,11 @@ export async function withJitteredRetry<T>(
         throw error;
       }
 
-      // True decorrelated jitter for async loop: sleep = min(cap, random_between(base, sleep * 3))
-      const maxJitter = previousDelayMs === 0 ? options.baseDelayMs * 3 : previousDelayMs * 3;
-      const nextDelay = options.baseDelayMs + Math.random() * (Math.max(options.baseDelayMs, maxJitter) - options.baseDelayMs);
-      const delay = Math.round(Math.min(options.maxDelayMs, nextDelay));
+      const delay = calculateNextRetryDelay(attempt, {
+        ...options,
+        jitterAlgorithm: options.jitterAlgorithm ?? 'decorrelated',
+        previousDelayMs,
+      });
 
       previousDelayMs = delay;
       const boundedDelay = Math.max(0, Math.min(delay, options.maxDelayForAttemptMs?.() ?? delay));

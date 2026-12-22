@@ -10,3 +10,21 @@ export function generateAdminToken(
     permissions: Object.values(Permission),
   });
 }
+
+export function generateUserToken(address: string): string {
+  return generateToken({
+    address,
+    role: 'user',
+    permissions: [Permission.STREAMS_READ],
+  });
+}
+
+export function generateDpoToken(
+  address = 'GDPO00000000000000000000000000000000000000000000000000000000',
+): string {
+  return generateToken({
+    address,
+    role: 'data-protection-officer',
+    permissions: Object.values(Permission),
+  });
+}

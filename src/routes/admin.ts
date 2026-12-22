@@ -13,6 +13,8 @@ import {
 } from '../state/adminState.js';
 import { z } from 'zod';
 import { formatZodIssues } from '../validation/schemas.js';
+import { streamRepository } from '../db/repositories/streamRepository.js';
+import { createApiKey, rotateApiKey, revokeApiKey, listApiKeys, CreateApiKeyRequestSchema } from '../lib/apiKey.js';
 import { streamRepository, StatusConflictError } from '../db/repositories/streamRepository.js';
 import { PoolExhaustedError } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
@@ -559,19 +561,26 @@ adminRouter.get('/api-keys', async (req, res) => {
  * The create/rotate/revoke handlers delegate audit logging to the apiKey
  * library so every key mutation is recorded durably, regardless of caller.
  *
- * Body: { "name": "my-service" }
+ * Body: { "name": "my-service", "scopes": ["streams:read"] }
  */
 adminRouter.post('/api-keys', async (req, res) => {
   const requestId = req.correlationId;
-  const { name } = req.body ?? {};
-  if (!name || typeof name !== 'string') {
+  const parsed = CreateApiKeyRequestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
     res
       .status(400)
-      .json(errorResponse('VALIDATION_ERROR', 'name (string) is required.', undefined, requestId));
+      .json(
+        errorResponse(
+          'VALIDATION_ERROR',
+          'Request validation failed',
+          formatZodIssues(parsed.error.issues),
+          requestId
+        )
+      );
     return;
   }
   try {
-    const created = await createApiKey(name, undefined, req.correlationId);
+    const created = await createApiKey(parsed.data.name, parsed.data.scopes, req.correlationId);
     res.status(201).json(successResponse(created, requestId));
   } catch (err) {
     res

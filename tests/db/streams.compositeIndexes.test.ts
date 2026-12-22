@@ -14,9 +14,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import pg from 'pg';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 /** Index names created by migrations/20260622000000_streams_composite_pagination_indexes.ts */
 export const COMPOSITE_INDEX_NAMES = [
@@ -69,11 +67,11 @@ function planUsesIndex(planJson: unknown, indexName: string): boolean {
 }
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)('streams composite pagination indexes (live DB)', () => {
+describeLiveDb('streams composite pagination indexes (live DB)', () => {
   let client: pg.Client;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     await client.connect();
 
     const tableCheck = await client.query<{ exists: boolean }>(
@@ -98,10 +96,11 @@ describe.skipIf(!isLiveDb)('streams composite pagination indexes (live DB)', () 
         'GSEED' || lpad(g::text, 50, '0'),
         'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
         '100', '100', '1', 1700000000,
-        CASE WHEN g <= 30 THEN 'paused' ELSE 'active' END,
-        'contract-seed',
-        repeat('b', 64), 0
-      FROM generate_series(1, 200) g
+        CASE WHEN g <= 50 THEN 'paused' ELSE 'active' END,
+        CASE WHEN g <= 100 THEN 'contract-a' ELSE 'contract-b' END,
+        'stream-composite-' || lpad(g::text, 47, '0'),
+        g
+      FROM generate_series(1, 5000) g
       ON CONFLICT (id) DO NOTHING
     `);
     await client.query('ANALYZE streams');

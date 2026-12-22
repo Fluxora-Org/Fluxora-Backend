@@ -13,10 +13,12 @@
  *    so "malformed input" means unexpected or malformed input the route must
  *    ignore or reject cleanly (odd query strings, a bad JSON body, wrong
  *    methods, unknown sub-paths).
- *  - docs/authentication.md §4 lists all four endpoints as public
- *    (credential: None), so "missing / insufficient authorisation" means:
- *    no credentials are required, and wrong or low-privilege credentials never
- *    turn a probe into a 401/403.
+ *  - docs/authentication.md §4 lists `/health`, `/health/ready`, and
+ *    `/health/live` as public (credential: None), so "missing / insufficient
+ *    authorisation" means: no credentials are required, and wrong or
+ *    low-privilege credentials never turn a probe into a 401/403.
+ *    `/health/deployment` requires an admin Bearer token (`requireAdminAuth`),
+ *    so unauthenticated or invalid requests are rejected before probing.
  *  - The router is mounted on a small app with the real correlation-id, 404
  *    and error-handler middleware, so error bodies are the documented envelope.
  */
@@ -35,7 +37,10 @@ import { _resetShutdownState } from '../../src/shutdown.js';
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-const ENDPOINTS = ['/health', '/health/ready', '/health/live', '/health/deployment'] as const;
+const PUBLIC_ENDPOINTS = ['/health', '/health/ready', '/health/live'] as const;
+const ENDPOINTS = [...PUBLIC_ENDPOINTS, '/health/deployment'] as const;
+const TEST_ADMIN_KEY = 'test-health-negative-paths-admin-key';
+const ADMIN_AUTH_HEADER = { Authorization: `Bearer ${TEST_ADMIN_KEY}` };
 
 const healthy = (name: string): HealthChecker => ({
   name,
@@ -122,12 +127,25 @@ const shape = (body: unknown) =>
 const appFor = (endpoint: string) =>
   buildApp({ checkers: [healthy('postgres')], config: endpoint === '/health/deployment' ? devConfig : undefined });
 
+/** Auth headers needed to reach the handler for a given endpoint. */
+const authHeadersFor = (endpoint: string): Record<string, string> =>
+  endpoint === '/health/deployment' ? ADMIN_AUTH_HEADER : {};
+
+let previousAdminApiKey: string | undefined;
+
 beforeEach(() => {
+  previousAdminApiKey = process.env.ADMIN_API_KEY;
+  process.env.ADMIN_API_KEY = TEST_ADMIN_KEY;
   // The error handler logs every API error to stderr; keep test output readable.
   vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 });
 
 afterEach(() => {
+  if (previousAdminApiKey === undefined) {
+    delete process.env.ADMIN_API_KEY;
+  } else {
+    process.env.ADMIN_API_KEY = previousAdminApiKey;
+  }
   _resetShutdownState();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -261,8 +279,9 @@ describe.each(ENDPOINTS)('%s — malformed input', (endpoint) => {
 
   it.each(QUERY_NOISE)('ignores unexpected or malformed query string %#', async (query) => {
     const app = appFor(endpoint);
-    const baseline = await request(app).get(endpoint);
-    const res = await request(app).get(`${endpoint}${query}`);
+    const headers = authHeadersFor(endpoint);
+    const baseline = await request(app).get(endpoint).set(headers);
+    const res = await request(app).get(`${endpoint}${query}`).set(headers);
 
     expect(res.status).toBe(baseline.status);
     expect(shape(res.body)).toEqual(shape(baseline.body));
@@ -270,8 +289,9 @@ describe.each(ENDPOINTS)('%s — malformed input', (endpoint) => {
 
   it('ignores a well-formed JSON body it does not need', async () => {
     const app = appFor(endpoint);
-    const baseline = await request(app).get(endpoint);
-    const res = await request(app).get(endpoint).send({ unexpected: 'field', nested: { a: [1, 2, 3] } });
+    const headers = authHeadersFor(endpoint);
+    const baseline = await request(app).get(endpoint).set(headers);
+    const res = await request(app).get(endpoint).set(headers).send({ unexpected: 'field', nested: { a: [1, 2, 3] } });
 
     expect(res.status).toBe(baseline.status);
     expect(shape(res.body)).toEqual(shape(baseline.body));
@@ -315,7 +335,7 @@ describe('health sub-paths that do not exist', () => {
 
 // ── 3. Missing and insufficient authorisation ────────────────────────────────
 
-describe.each(ENDPOINTS)('%s — authorisation (public per docs/authentication.md §4)', (endpoint) => {
+describe.each(PUBLIC_ENDPOINTS)('%s — authorisation (public per docs/authentication.md §4)', (endpoint) => {
   const CREDENTIALS: Array<[string, Record<string, string>]> = [
     ['no credentials', {}],
     ['garbage bearer token', { Authorization: 'Bearer not-a-jwt' }],
@@ -339,6 +359,42 @@ describe.each(ENDPOINTS)('%s — authorisation (public per docs/authentication.m
     for (const value of Object.values(headers)) {
       expect(JSON.stringify(res.body)).not.toContain(value);
     }
+  });
+});
+
+describe('/health/deployment — admin authorisation required', () => {
+  it('returns 401 without Authorization header and does not run checkAll()', async () => {
+    const check = vi.fn(async () => ({ latency: 1 }));
+    const app = buildApp({ checkers: [{ name: 'postgres', check }], config: devConfig });
+
+    const res = await request(app).get('/health/deployment');
+    expect(res.status).toBe(401);
+    expectErrorEnvelope(res.body, 'UNAUTHORIZED');
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it('returns 403 with invalid Bearer token and does not run checkAll()', async () => {
+    const check = vi.fn(async () => ({ latency: 1 }));
+    const app = buildApp({ checkers: [{ name: 'postgres', check }], config: devConfig });
+
+    const res = await request(app)
+      .get('/health/deployment')
+      .set('Authorization', 'Bearer wrong-admin-key');
+    expect(res.status).toBe(403);
+    expectErrorEnvelope(res.body, 'FORBIDDEN');
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it('returns 200 with valid admin Bearer token', async () => {
+    const check = vi.fn(async () => ({ latency: 1 }));
+    const app = buildApp({ checkers: [{ name: 'postgres', check }], config: devConfig });
+
+    const res = await request(app)
+      .get('/health/deployment')
+      .set(ADMIN_AUTH_HEADER);
+    expect(res.status).toBe(200);
+    expect(res.body.report.status).toBe('pass');
+    expect(check).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -432,21 +488,25 @@ describe('boundary values', () => {
 
   describe('/health/deployment status → HTTP code', () => {
     it('pass → 200', async () => {
-      const res = await request(buildApp({ checkers: [healthy('postgres')], config: devConfig })).get('/health/deployment');
+      const res = await request(buildApp({ checkers: [healthy('postgres')], config: devConfig }))
+        .get('/health/deployment')
+        .set(ADMIN_AUTH_HEADER);
       expect(res.status).toBe(200);
       expect(res.body.report.status).toBe('pass');
     });
 
     it('warn (metrics disabled) → 200', async () => {
       const config = { ...devConfig, metricsEnabled: false } as unknown as Config;
-      const res = await request(buildApp({ checkers: [healthy('postgres')], config })).get('/health/deployment');
+      const res = await request(buildApp({ checkers: [healthy('postgres')], config }))
+        .get('/health/deployment')
+        .set(ADMIN_AUTH_HEADER);
       expect(res.status).toBe(200);
       expect(res.body.report.status).toBe('warn');
     });
 
     it('fail (unhealthy dependency) → 503, while /health stays 200', async () => {
       const app = buildApp({ checkers: [unhealthy('postgres')], config: devConfig });
-      const res = await request(app).get('/health/deployment');
+      const res = await request(app).get('/health/deployment').set(ADMIN_AUTH_HEADER);
       expect(res.status).toBe(503);
       expect(res.body.report.status).toBe('fail');
       expect((await request(app).get('/health')).status).toBe(200);
@@ -454,7 +514,9 @@ describe('boundary values', () => {
 
     it('fail (production without Redis) → 503', async () => {
       const config = { ...devConfig, nodeEnv: 'production' } as unknown as Config;
-      const res = await request(buildApp({ checkers: [healthy('postgres')], config })).get('/health/deployment');
+      const res = await request(buildApp({ checkers: [healthy('postgres')], config }))
+        .get('/health/deployment')
+        .set(ADMIN_AUTH_HEADER);
       expect(res.status).toBe(503);
       expect(res.body.report.status).toBe('fail');
     });
@@ -495,7 +557,9 @@ describe('failures return the documented error shape without leaking internals',
   });
 
   it('/health/deployment: no config loaded → 503 HEALTH_CHECK_ERROR', async () => {
-    const res = await request(buildApp({ checkers: [healthy('postgres')] })).get('/health/deployment');
+    const res = await request(buildApp({ checkers: [healthy('postgres')] }))
+      .get('/health/deployment')
+      .set(ADMIN_AUTH_HEADER);
 
     expect(res.status).toBe(503);
     expectErrorEnvelope(res.body, 'HEALTH_CHECK_ERROR');
@@ -506,7 +570,9 @@ describe('failures return the documented error shape without leaking internals',
     const manager = new HealthCheckManager();
     manager.checkAll = vi.fn().mockRejectedValue(new Error(`boom: ${SECRET}`));
 
-    const res = await request(buildApp({ manager, config: devConfig, logger: fakeLogger() })).get('/health/deployment');
+    const res = await request(buildApp({ manager, config: devConfig, logger: fakeLogger() }))
+      .get('/health/deployment')
+      .set(ADMIN_AUTH_HEADER);
 
     expect(res.status).toBe(500);
     expectErrorEnvelope(res.body, 'HEALTH_CHECK_ERROR');
