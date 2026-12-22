@@ -88,6 +88,60 @@ pnpm vitest run tests/routes/admin.test.ts
 pnpm vitest run --reporter=verbose tests/routes/
 ```
 
+## Live Database Tests
+
+Live-database suites (in `tests/db/` and the database path of
+`tests/e2e/streams.e2e.test.ts`) talk to a real PostgreSQL instance. They are
+skipped by default so `pnpm test` stays offline and deterministic: test setup
+sets `DATABASE_URL` to the placeholder `postgresql://localhost/fluxora_test`
+when no database is configured, so a set `DATABASE_URL` alone is not enough to
+enable live tests.
+
+Detection is centralised in `tests/helpers/liveDb.ts`. Live mode is enabled
+when either condition is true:
+
+- `LIVE_DB_TESTS=true` is set.
+- `DATABASE_URL` differs from the offline default `postgresql://localhost/fluxora_test`.
+
+Live suites use the shared `describeLiveDb` helper, which skips the suite when
+live mode is disabled. To run against a real database, set `DATABASE_URL` to
+that database:
+
+```bash
+# Offline: live suites are skipped
+pnpm test
+
+# Live: explicit flag, using DATABASE_URL (or the offline default if unset)
+LIVE_DB_TESTS=true DATABASE_URL=postgresql://user:pass@localhost:5432/indexer_test \
+  pnpm test
+
+# Live: any non-default DATABASE_URL enables live suites without the flag
+DATABASE_URL=postgresql://user:pass@localhost:5432/indexer_test pnpm test
+
+# Run only the database suites
+pnpm vitest run tests/db
+```
+
+### Migration-specific URL overrides
+
+The migration runtime suites accept their own database URL variables:
+
+- `MIGRATION_ATOMICITY_DATABASE_URL` for `tests/db/migrations.atomicity.test.ts`.
+- `MIGRATION_ROLLBACK_DATABASE_URL` for `tests/db/migrations.rollback.test.ts`.
+
+Each override takes precedence when set. When it is not set, the suite falls
+back to `LIVE_DATABASE_URL`. Setting an override also enables its suite even if
+live mode is otherwise disabled, so these suites can be pointed at a dedicated
+database:
+
+```bash
+MIGRATION_ATOMICITY_DATABASE_URL=postgresql://user:pass@localhost:5432/migration_test \
+  pnpm vitest run tests/db/migrations.atomicity.test.ts
+
+MIGRATION_ROLLBACK_DATABASE_URL=postgresql://user:pass@localhost:5432/migration_test \
+  pnpm vitest run tests/db/migrations.rollback.test.ts
+```
+
 ## Coverage
 
 Coverage is configured in `vitest.config.ts` with the v8 provider:
@@ -137,7 +191,7 @@ for test mode:
 -   `NODE_ENV=test`
 -   `RATE_LIMIT_ENABLED=false`
 -   `REDIS_ENABLED=false` (tests use in-memory fakes)
--   `DATABASE_URL` defaults to a local non-production URL
+-   `DATABASE_URL` defaults to the offline placeholder `postgresql://localhost/fluxora_test`
 -   `JWT_SECRET` and `INDEXER_WORKER_TOKEN` use test-only values
 
 No test file connects to a real database, Redis, or RPC endpoint unless it
