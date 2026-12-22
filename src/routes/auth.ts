@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
+import jwt from 'jsonwebtoken';
 import { generateToken } from '../lib/auth.js';
 import { validationError, unauthorized, asyncHandler } from '../middleware/errorHandler.js';
 import { successResponse } from '../utils/response.js';
@@ -163,7 +164,17 @@ authRouter.post(
       await store.resetAttempts(targetAddress);
     }
 
-    res.json(successResponse({ token, user: { address: targetAddress, role: targetRole } }, requestId));
+    // Decode without re-verifying — we just signed it one line above.
+    // Returning jti and exp lets operators revoke a session without having to
+    // base64-decode the token themselves. (#2069)
+    const decoded = jwt.decode(token) as { jti?: string; exp?: number } | null;
+
+    res.json(successResponse({
+      token,
+      jti: decoded?.jti,
+      exp: decoded?.exp,
+      user: { address: targetAddress, role: targetRole },
+    }, requestId));
   })
 );
 
