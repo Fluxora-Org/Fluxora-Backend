@@ -128,6 +128,7 @@ export const wsBroadcastBatchFlushLatencySeconds = metric(
       name: 'fluxora_ws_broadcast_batch_flush_seconds',
       help: 'Latency (in seconds) from the oldest event enqueued to the moment the batch is flushed to WebSockets.',
       buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5],
+      registers: [registry],
     }),
 );
 
@@ -147,6 +148,7 @@ export const wsSlowClients = metric(
     new Gauge({
       name: 'fluxora_ws_slow_clients',
       help: 'Number of WebSocket clients whose bufferedAmount exceeds the slow threshold.',
+      registers: [registry],
     }),
 );
 
@@ -241,6 +243,7 @@ export const wsStreamSubscriberCount = metric(
       name: 'fluxora_ws_stream_subscriber_count',
       help: 'Number of subscribers per stream (top-N capped).',
       labelNames: ['stream_id'],
+      registers: [registry],
     }),
 );
 
@@ -252,6 +255,7 @@ export const wsBatchFlushTotal = metric(
     new Counter({
       name: 'fluxora_ws_batch_flush_total',
       help: 'Total number of batch flushes (one frame emitted per flush).',
+      registers: [registry],
     }),
 );
 
@@ -261,6 +265,7 @@ export const wsBatchEventsCoalescedTotal = metric(
     new Counter({
       name: 'fluxora_ws_batch_events_coalesced_total',
       help: 'Total number of individual events coalesced across all batch flushes.',
+      registers: [registry],
     }),
 );
 
@@ -270,6 +275,7 @@ export const wsBatchSizeExceededTotal = metric(
     new Counter({
       name: 'fluxora_ws_batch_size_exceeded_total',
       help: 'Number of batch flushes triggered early by hitting the max-size cap.',
+      registers: [registry],
     }),
 );
 

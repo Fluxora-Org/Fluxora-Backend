@@ -777,6 +777,7 @@
                       "CONSUMER_SUSPENDED",
                       "ENTRY_ALREADY_REPLAYED",
                       "INVALID_REQUEST",
+                      "ENDPOINT_RETIRED",
                       "QUEUE_ERROR",
                       "INVALID_DELIVERY_ID",
                       "DELIVERY_NOT_FOUND",
@@ -941,7 +942,7 @@
         ]
       }
     },
-    "globalFingerprint": "79ba397d17755167ef3b184681541d87b4d24fff552dc414289bbad04bcd2399",
+    "globalFingerprint": "1e6ab9896231d441e84826d3682a461200b47f1b8ffdb780b97de386d0a63096",
     "operations": {
       "DELETE /api/streams/{streamId}/poll": {
         "fingerprint": "1ba9d5e06d6ec1ee3500455973631f47951fb4193fcd27bcd21724be64d5fb3b",
@@ -1387,6 +1388,81 @@
                     }
                   }
                 },
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "GET /api/streams/export": {
+        "fingerprint": "8aefc134902bbdc6cc3675b3b671c38e5b75e5c6861438f36626e03a19081e27",
+        "contract": {
+          "pathMetadata": {},
+          "operation": {
+            "summary": "Export streams as NDJSON",
+            "description": "Streams all matching streams as newline-delimited JSON. Each line is a stream record (camelCase). After each page a cursor line is emitted as `{\"resumption_cursor\":\"...\"}` which can be passed back as `resume_from` to resume.",
+            "operationId": "exportStreams",
+            "tags": [
+              "Streams"
+            ],
+            "security": [
+              {
+                "ApiKeyAuth": []
+              },
+              {
+                "BearerAuth": []
+              }
+            ],
+            "parameters": [
+              {
+                "name": "resume_from",
+                "in": "query",
+                "required": false,
+                "description": "Opaque resumption cursor from a previous export cursor line.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "NDJSON stream export",
+                "content": {
+                  "application/x-ndjson": {
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "400": {
+                "description": "Invalid cursor",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  }
+                }
+              },
+              "401": {
+                "description": "Missing or invalid authentication",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  }
+                }
+              },
+              "403": {
+                "description": "Forbidden",
                 "content": {
                   "application/json": {
                     "schema": {

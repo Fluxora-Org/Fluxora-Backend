@@ -17,6 +17,8 @@ import {
   stopReplayCacheSweepTimer,
   _replayCacheForTest,
   preventReplay,
+  DEFAULT_JWKS_FETCH_TIMEOUT_MS,
+  DEFAULT_JWKS_FORCE_REFRESH_COOLDOWN_MS,
 } from '../../src/services/oidcProvider.js';
 import { FakeRedisClient } from '../../src/redis/__test__/fakeRedisClient.js';
 
@@ -106,7 +108,10 @@ describe('OIDC Provider Service & Routes', () => {
 
       const keys = await getJwks(issuer);
 
-      expect(globalThis.fetch).toHaveBeenCalledWith(`${issuer}/.well-known/jwks.json`);
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        `${issuer}/.well-known/jwks.json`,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
       expect(keys).toEqual(mockResponse);
       expect(mockClient.set).toHaveBeenCalled();
     });
@@ -163,6 +168,155 @@ describe('OIDC Provider Service & Routes', () => {
     });
   });
 
+  // ── JWKS Fetch Timeout & Forced-Refresh Throttle Tests ───────────────────
+
+  describe('JWKS timeout, forced-refresh throttling, and coalescing', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+    });
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      await _resetOidcProviderForTest();
+    });
+
+    it('should reject a hung JWKS fetch after the configured timeout', async () => {
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        const controller = new AbortController();
+        setTimeout(() => {
+          controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        }, ms);
+        return controller.signal;
+      });
+
+      globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason ?? new Error('Aborted'));
+          });
+        });
+      });
+
+      const pending = getJwks(issuer);
+      const rejection = expect(pending).rejects.toThrow(/JWKS fetch request failed/);
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_JWKS_FETCH_TIMEOUT_MS);
+      await rejection;
+      expect(timeoutSpy).toHaveBeenCalledWith(DEFAULT_JWKS_FETCH_TIMEOUT_MS);
+      timeoutSpy.mockRestore();
+    });
+
+    it('should trigger at most one forced refresh for 50 unknown-kid tokens within the cooldown window', async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ keys: [jwk1] }),
+      } as Response);
+
+      // Prime the JWKS cache first
+      await getJwks(issuer);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+      // Send 50 tokens with distinct unknown kids
+      for (let i = 0; i < 50; i++) {
+        const token = jwt.sign(
+          { iss: issuer, aud: audience, sub: `user-${i}` },
+          privateKey,
+          { algorithm: 'RS256', keyid: `unknown-kid-${i}`, expiresIn: '5m' },
+        );
+        await expect(verifyIdToken(token)).rejects.toThrow(`Signing key not found for kid: unknown-kid-${i}`);
+      }
+
+      // 1 initial cache prime + 1 forced refresh = 2 total fetches
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should allow a forced refresh again after the cooldown window elapses', async () => {
+      const jwk2 = {
+        kid: kid2,
+        kty: 'RSA',
+        alg: 'RS256',
+        use: 'sig',
+        ...publicKey.export({ format: 'jwk' }),
+      };
+
+      globalThis.fetch = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ keys: [jwk1] }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ keys: [jwk1] }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ keys: [jwk1, jwk2] }),
+        } as Response);
+
+      // Prime cache
+      await getJwks(issuer);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+      // First unknown kid triggers forced refresh
+      const unknownToken = jwt.sign(
+        { iss: issuer, aud: audience, sub: 'user-1' },
+        privateKey,
+        { algorithm: 'RS256', keyid: 'unknown-1', expiresIn: '10m' },
+      );
+      await expect(verifyIdToken(unknownToken)).rejects.toThrow('Signing key not found for kid: unknown-1');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+
+      // Second unknown kid within cooldown is throttled (no fetch)
+      const unknownToken2 = jwt.sign(
+        { iss: issuer, aud: audience, sub: 'user-2' },
+        privateKey,
+        { algorithm: 'RS256', keyid: 'unknown-2', expiresIn: '10m' },
+      );
+      await expect(verifyIdToken(unknownToken2)).rejects.toThrow('Signing key not found for kid: unknown-2');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+
+      // Advance past cooldown window
+      vi.advanceTimersByTime(DEFAULT_JWKS_FORCE_REFRESH_COOLDOWN_MS + 1);
+
+      // Token signed with rotated key kid2 now triggers a refresh and succeeds
+      const rotatedToken = jwt.sign(
+        { iss: issuer, aud: audience, sub: 'user-3' },
+        privateKey,
+        { algorithm: 'RS256', keyid: kid2, expiresIn: '10m' },
+      );
+      const result = await verifyIdToken(rotatedToken);
+      expect(result.sub).toBe('user-3');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('should coalesce concurrent forced refreshes into a single HTTP fetch', async () => {
+      let resolveFetch!: (value: Response) => void;
+      globalThis.fetch = vi.fn().mockImplementation(() => {
+        return new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        });
+      });
+
+      const p1 = getJwks(issuer, { forceRefresh: true });
+      const p2 = getJwks(issuer, { forceRefresh: true });
+      const p3 = getJwks(issuer, { forceRefresh: true });
+
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+      resolveFetch({
+        ok: true,
+        json: async () => ({ keys: [jwk1] }),
+      } as Response);
+
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      expect(r1).toEqual({ keys: [jwk1] });
+      expect(r2).toEqual({ keys: [jwk1] });
+      expect(r3).toEqual({ keys: [jwk1] });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
   // ── ID Token Signature & Claims Verification Tests ─────────────────────────
 
   describe('verifyIdToken', () => {
@@ -173,7 +327,7 @@ describe('OIDC Provider Service & Routes', () => {
           aud: audience,
           sub: 'user123',
           email: 'user@example.com',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -186,18 +340,18 @@ describe('OIDC Provider Service & Routes', () => {
       } as Response);
 
       const result = await verifyIdToken(token);
-      expect(result.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(result.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(result.role).toBe('operator');
       expect(result.sub).toBe('user123');
       expect(result.email).toBe('user@example.com');
     });
 
-    it('should fall back to sub claim when address/stellar_address are missing', async () => {
+    it('should reject a non-Stellar subject when no Stellar address claim is present', async () => {
       const token = jwt.sign(
         {
           iss: issuer,
           aud: audience,
-          sub: 'GB345...',
+          sub: 'user@example.com',
           role: 'viewer',
         },
         privateKey,
@@ -209,9 +363,7 @@ describe('OIDC Provider Service & Routes', () => {
         json: async () => ({ keys: [jwk1] }),
       } as Response);
 
-      const result = await verifyIdToken(token);
-      expect(result.address).toBe('GB345...');
-      expect(result.role).toBe('viewer');
+      await expect(verifyIdToken(token)).rejects.toThrow(/valid Stellar account address/i);
     });
 
     it('should throw if issuer does not match config', async () => {
@@ -278,6 +430,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
         },
         privateKey,
         { algorithm: 'RS256', keyid: kid2, expiresIn: '1h' }
@@ -543,7 +696,7 @@ describe('OIDC Provider Service & Routes', () => {
 
   describe('POST /api/auth/session', () => {
     it('should fall back to shared-secret path if idToken is absent', async () => {
-      const address = 'GCSX22222222222222222222222222222222222222222222222222UV';
+      const address = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
       const res = await request(app)
         .post('/api/auth/session')
         .send({ address, role: 'operator' });
@@ -582,7 +735,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -600,7 +753,7 @@ describe('OIDC Provider Service & Routes', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.token).toBeDefined();
-      expect(res.body.user.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(res.body.user.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(res.body.user.role).toBe('operator');
     });
 

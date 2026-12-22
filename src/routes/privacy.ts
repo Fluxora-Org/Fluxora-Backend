@@ -39,6 +39,7 @@ import {
 } from '../middleware/errorHandler.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { requireAdminAuth } from '../middleware/adminAuth.js';
+import { requireAuth } from '../middleware/auth.js';
 import { recordAuditEventToDb, recordErasureAuditLog, writeAuditEntryToClient } from '../lib/auditLog.js';
 import { hashStringSHA256 } from '../lib/security.js';
 import { getCorrelationId } from '../tracing/middleware.js';
@@ -165,6 +166,26 @@ function computeConsentAddressHash(req: Request, address: string): string {
   return computeAddressHash(address, resolvePgcryptoKey(req));
 }
 
+const BYPASS_ROLES = new Set(['admin', 'data-protection-officer']);
+
+/**
+ * Return true when the authenticated caller is either the owner of `address`
+ * or holds an admin/DPO role.
+ *
+ * Address comparison is done via the same HMAC hash used for storage so
+ * the check is normalisation-safe and never exposes the plaintext key to
+ * comparison operators.
+ */
+function isOwnerOrAdmin(req: Request, address: string): boolean {
+  const user = req.user as { address?: string; role?: string } | undefined;
+  if (!user) return false;
+  if (user.role && BYPASS_ROLES.has(user.role)) return true;
+  // Compare hashes to avoid case/whitespace divergence in raw string compare.
+  const callerHash = computeConsentAddressHash(req, user.address ?? '');
+  const targetHash = computeConsentAddressHash(req, address);
+  return callerHash === targetHash;
+}
+
 /** Parse and validate a consent write body through the shared Zod schema. */
 function parseConsentBody(body: unknown): PrivacyConsentInput {
   const parsed = parseBody(PrivacyConsentSchema, body ?? {});
@@ -264,11 +285,22 @@ privacyRouter.all('/retention', rejectUnsupportedMethods(['GET', 'HEAD']));
  * Upserts the recipient consent-preference document. The plaintext Stellar
  * address is accepted only at the HTTP boundary, converted to a keyed HMAC via
  * computeAddressHash, and never stored in privacy_consents.
+ *
+ * Requires a valid Bearer token. The authenticated caller must be the owner of
+ * the address in the request body, or hold an admin or data-protection-officer
+ * role.
  */
 privacyRouter.put(
   '/consent',
+  requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
     const input = parseConsentBody(req.body);
+
+    if (!isOwnerOrAdmin(req, input.address)) {
+      // Return 404 to avoid confirming that a record exists for the target address.
+      throw notFound('Privacy consent');
+    }
+
     const addressHash = computeConsentAddressHash(req, input.address);
 
     let result;
@@ -319,11 +351,23 @@ privacyRouter.all('/consent', rejectUnsupportedMethods(['PUT']));
  * Returns the stored consent preferences for a Stellar address by hashing the
  * route parameter and querying privacy_consents.address_hash. The response does
  * not echo the plaintext address or its keyed hash.
+ *
+ * Requires a valid Bearer token. The authenticated caller must be the owner of
+ * the address in the path, or hold an admin or data-protection-officer role.
+ * Cross-address requests return 404 (not 403) so the endpoint does not confirm
+ * whether a record exists for a third-party address.
  */
 privacyRouter.get(
   '/consent/:address',
+  requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
     const address = parseConsentAddressParam(req.params['address']);
+
+    if (!isOwnerOrAdmin(req, address)) {
+      // Return 404, not 403, so the response does not confirm record existence.
+      throw notFound('Privacy consent');
+    }
+
     const addressHash = computeConsentAddressHash(req, address);
 
     let result;
@@ -441,12 +485,14 @@ privacyRouter.delete(
       recipientAddress.length > 256 ||
       !isValidStellarAccountAddress(recipientAddress.trim())
     ) {
-      res.status(400).json({
-        error: {
-          code: 'INVALID_ADDRESS',
-          message: 'recipientAddress must be a valid Stellar account address.',
-        },
-      });
+      res.status(400).json(
+        errorResponse(
+          'INVALID_ADDRESS',
+          'recipientAddress must be a valid Stellar account address.',
+          undefined,
+          req.correlationId
+        )
+      );
       return;
     }
 

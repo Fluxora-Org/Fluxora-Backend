@@ -10,7 +10,6 @@
  */
 import type { Request, Response, Router } from 'express';
 import { asyncHandler, notFound, validationError } from '../../middleware/errorHandler.js';
-import { authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { STALE_CURSOR_ERROR_CODE, StaleCursorError } from '../../indexer/store.js';
 import { getClientIp } from '../../ws/connectionLimiter.js';
@@ -23,7 +22,13 @@ import { resolveLongPollConnectionLimits, tryAcquireLongPollConnection } from '.
 import { streamUpdateEnvelope } from '../../serialization/stream.js';
 import { successResponse } from '../../utils/response.js';
 import { warn } from '../../lib/logger.js';
-import { parseLastEventIdHeader, parseLongPollTimeoutMs, rethrowDbError } from './guards.js';
+import {
+  assertCallerMayRead,
+  parseLastEventIdHeader,
+  parseLongPollTimeoutMs,
+  rethrowDbError,
+  streamReadAuth,
+} from './guards.js';
 import {
   getReplayEventStore,
   rejectOverLimitConnection,
@@ -45,6 +50,9 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
   if (!id) throw notFound('Stream', '');
 
   if (rejectUnauthorizedRealtimeRequest(req, res)) return;
+
+  const sinceEventId = parseLastEventIdHeader(req.query['since'], 'since');
+  let timeoutMs = parseLongPollTimeoutMs(req.query['timeout']);
 
   const clientIp = getClientIp(req);
   const longPollLimits = resolveLongPollConnectionLimits();
@@ -68,16 +76,13 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
     connection.cleanup('not_found');
     throw notFound('Stream', id);
   }
-
-  let sinceEventId: string | undefined;
-  let timeoutMs: number;
   try {
-    sinceEventId = parseLastEventIdHeader(req.query['since']);
-    timeoutMs = parseLongPollTimeoutMs(req.query['timeout']);
+    assertCallerMayRead(req.callerAddress, record);
   } catch (err) {
-    connection.cleanup('validation_error');
+    connection.cleanup('not_found');
     throw err;
   }
+
   timeoutMs = Math.min(timeoutMs, MAX_LONG_POLL_HOLD_MS, longPollLimits.maxConnectionDurationMs);
 
   // Answer immediately if a stored event after `since` is already waiting.
@@ -145,5 +150,5 @@ async function pollStreamHandler(req: Request, res: Response): Promise<void> {
 }
 
 export function registerLongPollRoutes(router: Router): void {
-  router.get('/:id/poll', authenticateApiKey, requireScope('streams:read'), asyncHandler(pollStreamHandler));
+  router.get('/:id/poll', ...streamReadAuth, asyncHandler(pollStreamHandler));
 }

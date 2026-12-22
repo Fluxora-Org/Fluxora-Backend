@@ -151,6 +151,15 @@ export interface RedisConfig {
   sentinelName?: string;
   /** Comma-separated cluster nodes: host:port,host:port */
   clusterNodes?: string;
+  /**
+   * Stable, bounded label for this connection in the Redis saturation metrics.
+   *
+   * Pass a constant from code (for example `'idempotency'` or
+   * `'leader-election'`) — never user input. Defaults to `'default'`; if that
+   * label is already taken by a live client, a numeric suffix is appended
+   * (`'default-2'`, `'default-3'`, ...) so no tracked socket is ever replaced.
+   */
+  instanceName?: string;
 }
 
 export interface RedisPipeline {
@@ -515,7 +524,11 @@ class IORedisClient implements RedisClient {
   }
 
   async close(): Promise<void> {
-    await this.client.quit();
+    try {
+      await this.client.quit();
+    } finally {
+      _untrackClient(this.instanceName, this.client);
+    }
   }
 
   multi(): RedisPipeline {
@@ -589,13 +602,12 @@ export class DefaultRedisClientFactory implements RedisClientFactory {
 
     attachLogListeners(raw, mode);
 
-    // Generate a stable instance label — use the mode as a simple differentiator.
-    // In app.ts where the same config is reused for multiple modules, each call
-    // creates a separate connection, but they all share the "default" label.
-    const instanceName = 'default';
-    _trackClient(instanceName, raw);
+    // Every call creates its own connection, so every client needs its own
+    // label: callers pass a constant via `config.instanceName` and
+    // `_trackClient` appends a numeric suffix if that label is already live.
+    const trackedName = _trackClient(config.instanceName ?? 'default', raw);
 
-    return new IORedisClient(raw, instanceName);
+    return new IORedisClient(raw, trackedName);
   }
 
   private async _createStandalone(
@@ -720,11 +732,45 @@ const _trackedClients = new Map<string, Redis | Cluster>();
  * Command failures are counted in {@link IORedisClient}, not here — so the two
  * failure modes stay on separate counters.
  */
-export function _trackClient(instanceName: string, client: Redis | Cluster): void {
-  _trackedClients.set(instanceName, client);
+export function _trackClient(instanceName: string, client: Redis | Cluster): string {
+  const name = _resolveInstanceName(instanceName);
+  _trackedClients.set(name, client);
   client.on('reconnecting', () => {
-    recordRedisReconnect(instanceName);
+    recordRedisReconnect(name);
   });
+  return name;
+}
+
+/**
+ * Pick a free label for a new client.
+ *
+ * Labels must stay bounded, so collisions are resolved with a numeric suffix
+ * rather than by overwriting: the first `'default'` keeps its name, the second
+ * becomes `'default-2'`, and so on. Because the suffix only advances when the
+ * base label is already taken, the number of distinct labels stays bounded by
+ * the number of call sites times the number of live connections.
+ */
+function _resolveInstanceName(base: string): string {
+  if (!_trackedClients.has(base)) {
+    return base;
+  }
+  let suffix = 2;
+  while (_trackedClients.has(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
+}
+
+/**
+ * Remove a raw client from saturation-metrics tracking once it is closed, so
+ * `collectRedisSaturationStats()` never reports a dead socket and
+ * `quitAllRedisClients()` leaves no stale series behind. A no-op when the label
+ * now belongs to a different client.
+ */
+export function _untrackClient(instanceName: string, client: Redis | Cluster): void {
+  if (_trackedClients.get(instanceName) === client) {
+    _trackedClients.delete(instanceName);
+  }
 }
 
 /**

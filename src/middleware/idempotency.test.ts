@@ -108,4 +108,49 @@ describe('idempotency collision detection', () => {
     // Different key -> proceeds to the handler (next called), no 409.
     expect(next2).toHaveBeenCalledOnce();
   });
+
+  it('releases the reservation when the handler responds with a non-2xx status', async () => {
+    const store = new InMemoryIdempotencyStore();
+    const mw = createIdempotencyMiddleware(store, 60);
+
+    const req1 = mockReq({ headers: { 'idempotency-key': 'fail-key' }, body: { amount: 10 } });
+    const res1 = mockRes();
+    const next1 = vi.fn();
+    await mw(req1, res1, next1);
+    expect(next1).toHaveBeenCalledOnce();
+
+    res1.status(500).json({ error: { message: 'boom' } });
+    await Promise.resolve();
+
+    expect(await store.get('fail-key', 'anonymous')).toBeNull();
+
+    const req2 = mockReq({ headers: { 'idempotency-key': 'fail-key' }, body: { amount: 10 } });
+    const res2 = mockRes();
+    const next2 = vi.fn();
+    await mw(req2, res2, next2);
+    expect(next2).toHaveBeenCalledOnce();
+  });
+
+  it('releases the reservation when res closes without sending a response', async () => {
+    const store = new InMemoryIdempotencyStore();
+    const mw = createIdempotencyMiddleware(store, 60);
+
+    const listeners: Record<string, Array<() => void>> = {};
+    const res1 = {
+      ...mockRes(),
+      on(event: string, cb: () => void) {
+        (listeners[event] ??= []).push(cb);
+        return this;
+      },
+    };
+    const req1 = mockReq({ headers: { 'idempotency-key': 'aborted-key' }, body: { amount: 10 } });
+    const next1 = vi.fn();
+    await mw(req1, res1, next1);
+    expect(await store.get('aborted-key', 'anonymous')).toBe('in_progress');
+
+    for (const cb of listeners['close'] ?? []) cb();
+    await Promise.resolve();
+
+    expect(await store.get('aborted-key', 'anonymous')).toBeNull();
+  });
 });

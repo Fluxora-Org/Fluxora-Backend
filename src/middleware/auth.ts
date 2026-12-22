@@ -6,6 +6,10 @@ import { z } from 'zod';
 import { isRevoked } from '../redis/jwtRevocationStore.js';
 import { authJwtVerifyDurationSeconds } from '../metrics/businessMetrics.js';
 import { getApiKeyFromRequest, findRecordByRawKey } from '../lib/apiKey.js';
+import { errorResponse } from '../utils/response.js';
+import { Permission } from './permissions.js';
+
+export { Permission };
 
 
 /**
@@ -27,27 +31,17 @@ export async function authenticateApiKey(req: Request, res: Response, next: Next
     
     if (!record) {
       warn('API key authentication failed — key not found', { requestId });
-      res.status(401).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.UNAUTHORIZED,
-          message: 'Invalid API key',
-          requestId,
-        },
-      });
+      res.status(401).json(
+        errorResponse(ApiErrorCode.UNAUTHORIZED, 'Invalid API key', undefined, requestId)
+      );
       return;
     }
 
     if (!record.active) {
       warn('API key authentication failed — key is revoked', { keyId: record.id, requestId });
-      res.status(401).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.UNAUTHORIZED,
-          message: 'API key has been revoked',
-          requestId,
-        },
-      });
+      res.status(401).json(
+        errorResponse(ApiErrorCode.UNAUTHORIZED, 'API key has been revoked', undefined, requestId)
+      );
       return;
     }
 
@@ -61,31 +55,11 @@ export async function authenticateApiKey(req: Request, res: Response, next: Next
       error: error instanceof Error ? error.message : String(error), 
       requestId 
     });
-    res.status(401).json({
-      success: false,
-      error: {
-        code: ApiErrorCode.UNAUTHORIZED,
-        message: 'Authentication failed',
-        requestId,
-      },
-    });
+    res.status(401).json(
+      errorResponse(ApiErrorCode.UNAUTHORIZED, 'Authentication failed', undefined, requestId)
+    );
     return;
   }
-}
-
-export enum Permission {
-  STREAMS_READ = 'streams:read',
-  STREAMS_WRITE = 'streams:write',
-  ADMIN_PAUSE = 'admin:pause',
-  ADMIN_REINDEX = 'admin:reindex',
-  INDEXER_REPLAY = 'indexer:replay',
-  DLQ_LIST = 'dlq:list',
-  DLQ_READ = 'dlq:read',
-  DLQ_REPLAY = 'dlq:replay',
-  DLQ_DELETE = 'dlq:delete',
-  DLQ_CONSUMER_RESUME = 'dlq:consumer:resume',
-  AUDIT_READ = 'audit:read',
-  AUDIT_WRITE = 'audit:write',
 }
 
 export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
@@ -156,14 +130,9 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
       const revoked = await isRevoked(jti);
       if (revoked) {
         warn('JWT rejected — token revoked', { jti, requestId });
-        res.status(401).json({
-          success: false,
-          error: {
-            code: ApiErrorCode.UNAUTHORIZED,
-            message: 'token_revoked',
-            requestId,
-          },
-        });
+        res.status(401).json(
+          errorResponse(ApiErrorCode.UNAUTHORIZED, 'token_revoked', undefined, requestId)
+        );
         return;
       }
     }
@@ -174,21 +143,86 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     return next();
   } catch (error) {
     warn('JWT authentication failed', { error: error instanceof Error ? error.message : String(error), requestId });
-    res.status(401).json({
+    res.status(401).json(
+      errorResponse(ApiErrorCode.UNAUTHORIZED, 'Invalid or expired authentication token', undefined, requestId)
+    );
+    return;
+  }
+}
+
+export type Principal =
+  | {
+      kind: 'jwt';
+      address: string;
+      role: string;
+      permissions: Permission[];
+    }
+  | {
+      kind: 'api_key';
+      keyId: string;
+      scopes: string[];
+    };
+
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const requestId = req.id ?? req.correlationId;
+  if (!req.user) {
+    warn('Anonymous access denied to protected route', { path: req.path, requestId });
+    res.status(401).json(
+      errorResponse(ApiErrorCode.UNAUTHORIZED, 'Authentication required to access this resource', undefined, requestId)
+    );
+    return;
+  }
+  next();
+}
+
+export function requirePermission(permission: Permission) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const requestId = req.id ?? req.correlationId;
+    if (!req.user) {
+      warn('Permission check failed: no authenticated user', { path: req.path, requestId });
+      res.status(401).json(
+        errorResponse(ApiErrorCode.UNAUTHORIZED, 'Authentication required to access this resource', undefined, requestId)
+      );
+      return;
+    }
+    const permissions: unknown = (req.user as any).permissions ?? [];
+    if (!Array.isArray(permissions)) {
+      warn('Permission check failed: non-array permissions on principal', { path: req.path, requestId });
+      res.status(403).json(
+        errorResponse(ApiErrorCode.FORBIDDEN, 'Insufficient permissions to access this resource', undefined, requestId)
+      );
+      return;
+    }
+    if (!permissions.includes(permission)) {
+      warn('Insufficient permissions', { required: permission, have: permissions, path: req.path, requestId });
+      res.status(403).json(
+        errorResponse(ApiErrorCode.FORBIDDEN, 'Insufficient permissions to access this resource', undefined, requestId)
+      );
+      return;
+    }
+    next();
+  };
+}
+
+export function requirePrincipal(req: Request, res: Response, next: NextFunction): void {
+  const requestId = req.id ?? req.correlationId;
+  const hasJwt = req.user !== undefined;
+  const hasApiKey = req.keyId !== undefined;
+
+  if (hasJwt && hasApiKey) {
+    warn('Ambiguous credentials: both JWT and API key presented', { path: req.path, requestId });
+    res.status(400).json({
       success: false,
       error: {
-        code: ApiErrorCode.UNAUTHORIZED,
-        message: 'Invalid or expired authentication token',
+        code: ApiErrorCode.AMBIGUOUS_CREDENTIALS,
+        message: 'Provide either a Bearer JWT or an X-API-Key header, not both',
         requestId,
       },
     });
     return;
   }
-}
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const requestId = req.id ?? req.correlationId;
-  if (!req.user) {
+  if (!hasJwt && !hasApiKey) {
     warn('Anonymous access denied to protected route', { path: req.path, requestId });
     res.status(401).json({
       success: false,
@@ -200,99 +234,55 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     });
     return;
   }
-  next();
-}
 
-export function requirePermission(permission: Permission) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const requestId = req.id ?? req.correlationId;
-    if (!req.user) {
-      warn('Permission check failed: no authenticated user', { path: req.path, requestId });
-      res.status(401).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.UNAUTHORIZED,
-          message: 'Authentication required to access this resource',
-          requestId,
-        },
-      });
-      return;
-    }
-    const permissions: unknown = (req.user as any).permissions ?? [];
-    if (!Array.isArray(permissions)) {
-      warn('Permission check failed: non-array permissions on principal', { path: req.path, requestId });
-      res.status(403).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.FORBIDDEN,
-          message: 'Insufficient permissions to access this resource',
-          requestId,
-        },
-      });
-      return;
-    }
-    if (!permissions.includes(permission)) {
-      warn('Insufficient permissions', { required: permission, have: permissions, path: req.path, requestId });
-      res.status(403).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.FORBIDDEN,
-          message: 'Insufficient permissions to access this resource',
-          requestId,
-        },
-      });
-      return;
-    }
-    next();
-  };
+  if (hasJwt) {
+    req.principal = {
+      kind: 'jwt',
+      address: req.user!.address,
+      role: req.user!.role,
+      permissions: ((req.user as any).permissions ?? []) as Permission[],
+    };
+  } else {
+    req.principal = {
+      kind: 'api_key',
+      keyId: req.keyId!,
+      scopes: req.keyScopes ?? [],
+    };
+  }
+
+  next();
 }
 
 export function requireScope(...requiredScopes: string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const requestId = req.id ?? req.correlationId;
-    const isApiKeyAuth = req.keyId !== undefined;
-    const isJwtAuth = req.user !== undefined;
-    if (!isApiKeyAuth && !isJwtAuth) {
-      warn('Scope check failed: no authenticated principal', { path: req.path, requestId });
-      res.status(401).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.UNAUTHORIZED,
-          message: 'Authentication required to access this resource',
-          requestId,
-        },
-      });
-      return;
-    }
-    let scopes: string[] = [];
-    if (isApiKeyAuth) {
+    let scopes: string[];
+    if (req.principal) {
+      scopes = req.principal.kind === 'api_key' ? req.principal.scopes : req.principal.permissions;
+    } else if (req.keyId !== undefined) {
       scopes = req.keyScopes ?? [];
-    } else if (isJwtAuth) {
+    } else if (req.user !== undefined) {
       scopes = (req.user as any).permissions ?? [];
+    } else {
+      warn('Scope check failed: no authenticated principal', { path: req.path, requestId });
+      res.status(401).json(
+        errorResponse(ApiErrorCode.UNAUTHORIZED, 'Authentication required to access this resource', undefined, requestId)
+      );
+      return;
     }
     if (!Array.isArray(scopes) || scopes.length === 0) {
       warn('Scope check failed: no scopes found on principal', { path: req.path, requestId });
-      res.status(403).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.FORBIDDEN,
-          message: 'Principal does not have required scopes',
-          requestId,
-        },
-      });
+      res.status(403).json(
+        errorResponse(ApiErrorCode.FORBIDDEN, 'Principal does not have required scopes', undefined, requestId)
+      );
       return;
     }
     const hasRequiredScope = requiredScopes.some(scope => scopes.includes(scope));
     if (!hasRequiredScope) {
       warn('Insufficient scopes', { required: requiredScopes, have: scopes, path: req.path, requestId });
-      res.status(403).json({
-        success: false,
-        error: {
-          code: ApiErrorCode.FORBIDDEN,
-          message: `Insufficient scopes. Required: ${requiredScopes.join(' or ')}`,
-          requestId,
-        },
-      });
+      res.status(403).json(
+        errorResponse(ApiErrorCode.FORBIDDEN, `Insufficient scopes. Required: ${requiredScopes.join(' or ')}`, undefined, requestId)
+      );
       return;
     }
     next();

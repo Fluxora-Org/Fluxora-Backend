@@ -23,6 +23,7 @@ import {
   MAX_PAGE_LIMIT,
   MIN_PAGE_LIMIT,
   STREAM_STATUS_VALUES,
+  MAX_CURSOR_LENGTH,
 } from '../../src/validation/paginationSchema.js';
 
 /** Extract the first validation message from a failed safeParse result. */
@@ -144,6 +145,19 @@ describe('PaginationSchema — cursor validation', () => {
   it('rejects an array-valued cursor (repeated query parameter)', () => {
     const result = PaginationSchema.safeParse({ cursor: ['eyJ2IjoxfQ'] });
     expect(result.success).toBe(false);
+  });
+
+  it('accepts a cursor at the maximum allowed length', () => {
+    const cursor = 'a'.repeat(MAX_CURSOR_LENGTH);
+    const result = PaginationSchema.safeParse({ cursor });
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.cursor).toBe(cursor);
+  });
+
+  it('rejects a cursor longer than the maximum allowed length', () => {
+    const result = PaginationSchema.safeParse({ cursor: 'a'.repeat(MAX_CURSOR_LENGTH + 1) });
+    expect(result.success).toBe(false);
+    expect(firstIssue(result)).toBe(`cursor must be at most ${MAX_CURSOR_LENGTH} characters`);
   });
 
   it('accepts a whitespace-only cursor at the schema boundary (route rejects it structurally)', () => {

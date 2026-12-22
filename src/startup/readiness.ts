@@ -17,10 +17,17 @@
  * 6. **READY** — All dependencies ready; service accepts traffic.
  * 7. **SHUTTING_DOWN** — Graceful shutdown initiated; no new requests accepted.
  *
+ * A dependency phase can also be recorded as degraded with a reason (for
+ * example a failed soft Redis probe or a failed replay-resume). Degraded state
+ * is retained alongside the current phase and reported in readiness snapshots.
+ * Soft degradations (Redis / Stellar RPC) do not block the service from
+ * reaching READY; hard failures (database pool) prevent READY.
+ *
  * ## Readiness Query
  *
  * - `isReady()` — Returns true only when the service reaches the READY phase.
  * - `getPhase()` — Returns the current startup phase (for diagnostics).
+ * - `getReadinessSnapshot()` — Returns phase, ready, degraded flag and reasons.
  * - `onReadyChanged` event — Emits when the service transitions to/from ready state.
  *
  * ## Integration
@@ -37,6 +44,7 @@
 
 import { EventEmitter } from 'events';
 import { logger } from '../lib/logger.js';
+import type { HealthChecker } from '../config/health.js';
 
 export type StartupPhase =
   | 'INITIALIZING'
@@ -47,16 +55,28 @@ export type StartupPhase =
   | 'READY'
   | 'SHUTTING_DOWN';
 
-interface ReadinessState {
+export interface ReadinessSnapshot {
   phase: StartupPhase;
   ready: boolean;
+  degraded: boolean;
+  degradedReasons: Record<string, string>;
   transitionedAtMs: number;
 }
+
+export interface DegradedDependencyCheckerOptions {
+  timeoutMs?: number;
+  /** False for soft dependencies (Redis / Stellar RPC) that must not block readiness. */
+  blocking?: boolean;
+}
+
+interface ReadinessState extends ReadinessSnapshot {}
 
 class ReadinessManager extends EventEmitter {
   private state: ReadinessState = {
     phase: 'INITIALIZING',
     ready: false,
+    degraded: false,
+    degradedReasons: {},
     transitionedAtMs: Date.now(),
   };
 
@@ -83,6 +103,56 @@ class ReadinessManager extends EventEmitter {
   }
 
   /**
+   * Return an immutable snapshot of the full readiness state.
+   */
+  getReadinessSnapshot(): ReadinessSnapshot {
+    return {
+      phase: this.state.phase,
+      ready: this.state.ready,
+      degraded: this.state.degraded,
+      degradedReasons: { ...this.state.degradedReasons },
+      transitionedAtMs: this.state.transitionedAtMs,
+    };
+  }
+
+  /**
+   * Whether any dependency phase is currently degraded.
+   */
+  isDegraded(): boolean {
+    return this.state.degraded;
+  }
+
+  /**
+   * Record a dependency phase as degraded with an operator-visible reason.
+   * This does not mark the phase ready and, for soft dependencies, does not
+   * prevent the service from eventually reaching READY.
+   */
+  markDependencyDegraded(name: string, reason: string): void {
+    const trimmed = reason.trim() || `${name} degraded`;
+    this.state.degradedReasons = {
+      ...this.state.degradedReasons,
+      [name]: trimmed,
+    };
+    this.state.degraded = true;
+    logger.warn('startup:dependency_degraded', undefined, {
+      dependency: name,
+      reason: trimmed,
+      phase: this.state.phase,
+    });
+  }
+
+  /**
+   * Clear a previously recorded degradation for a dependency.
+   */
+  clearDependencyDegraded(name: string): void {
+    if (!(name in this.state.degradedReasons)) return;
+    const next = { ...this.state.degradedReasons };
+    delete next[name];
+    this.state.degradedReasons = next;
+    this.state.degraded = Object.keys(next).length > 0;
+  }
+
+  /**
    * Mark startup dependencies as ready.
    * Transitions from INITIALIZING to DEPENDENCIES_READY.
    */
@@ -100,7 +170,16 @@ class ReadinessManager extends EventEmitter {
         currentPhase: this.state.phase,
       });
     }
+    this.clearDependencyDegraded('pool');
     this.setPhase('POOL_READY');
+  }
+
+  /**
+   * Mark the database pool phase degraded. The pool is a hard dependency, so
+   * the service must not transition to READY while this reason is present.
+   */
+  markPoolDegraded(reason: string): void {
+    this.markDependencyDegraded('pool', reason);
   }
 
   /**
@@ -113,7 +192,16 @@ class ReadinessManager extends EventEmitter {
         currentPhase: this.state.phase,
       });
     }
+    this.clearDependencyDegraded('redis');
     this.setPhase('REDIS_READY');
+  }
+
+  /**
+   * Mark Redis degraded. Redis is a soft dependency, so the reason is retained
+   * for readiness reporting but does not block the service from reaching READY.
+   */
+  markRedisDegraded(reason: string): void {
+    this.markDependencyDegraded('redis', reason);
   }
 
   /**
@@ -126,7 +214,16 @@ class ReadinessManager extends EventEmitter {
         currentPhase: this.state.phase,
       });
     }
+    this.clearDependencyDegraded('indexer');
     this.setPhase('INDEXER_READY');
+  }
+
+  /**
+   * Mark the indexer phase degraded with the underlying error. The reason is
+   * surfaced by `/health/ready` instead of pretending the indexer is ready.
+   */
+  markIndexerDegraded(reason: string): void {
+    this.markDependencyDegraded('indexer', reason);
   }
 
   /**
@@ -204,6 +301,8 @@ class ReadinessManager extends EventEmitter {
     this.state = {
       phase: 'INITIALIZING',
       ready: false,
+      degraded: false,
+      degradedReasons: {},
       transitionedAtMs: Date.now(),
     };
     this.removeAllListeners();
@@ -235,20 +334,84 @@ export function getPhaseElapsedMs(): number {
   return readinessManager.getPhaseElapsedMs();
 }
 
+export function getReadinessSnapshot(): ReadinessSnapshot {
+  return readinessManager.getReadinessSnapshot();
+}
+
+export const getReadinessState = getReadinessSnapshot;
+
+export function isDegraded(): boolean {
+  return readinessManager.isDegraded();
+}
+
+export function getDegradedReasons(): Record<string, string> {
+  return { ...readinessManager.getReadinessSnapshot().degradedReasons };
+}
+
+export function getDegradedReason(name: string): string | undefined {
+  return readinessManager.getReadinessSnapshot().degradedReasons[name];
+}
+
 export function markDependenciesReady(): void {
   readinessManager.markDependenciesReady();
+}
+
+export function markDependencyDegraded(name: string, reason: string): void {
+  readinessManager.markDependencyDegraded(name, reason);
+}
+
+export function clearDependencyDegraded(name: string): void {
+  readinessManager.clearDependencyDegraded(name);
 }
 
 export function markPoolReady(): void {
   readinessManager.markPoolReady();
 }
 
+export function markPoolDegraded(reason: string): void {
+  readinessManager.markPoolDegraded(reason);
+}
+
 export function markRedisReady(): void {
   readinessManager.markRedisReady();
 }
 
+export function markRedisDegraded(reason: string): void {
+  readinessManager.markRedisDegraded(reason);
+}
+
 export function markIndexerReady(): void {
   readinessManager.markIndexerReady();
+}
+
+export function markIndexerDegraded(reason: string): void {
+  readinessManager.markIndexerDegraded(reason);
+}
+
+/**
+ * Build a health checker that reports `degraded` while the named startup phase
+ * has a recorded degradation reason. Used by `/health/ready` (and gRPC health)
+ * so startup failures remain visible without changing the route response shape.
+ */
+export function createDegradedDependencyChecker(
+  name: string,
+  options: DegradedDependencyCheckerOptions = {},
+): HealthChecker {
+  return {
+    name,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    async check() {
+      const reason = readinessManager.getReadinessSnapshot().degradedReasons[name];
+      if (reason === undefined) {
+        return { latency: 0 };
+      }
+      return {
+        latency: 0,
+        degraded: true,
+        ...(options.blocking !== undefined ? { blocking: options.blocking } : {}),
+      };
+    },
+  };
 }
 
 export function markReady(): void {
