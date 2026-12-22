@@ -24,6 +24,8 @@
  */
 
 import { FluxoraApiError, IdempotencyConflictError, ValidationError } from './errors.js';
+import { subscribeSseEvents } from './sse.js';
+import type { StreamUpdateEnvelope, SubscribeStreamEventsOptions } from './sse.js';
 import { generateIdempotencyKey } from './idempotency.js';
 import { StreamPaginator } from './pagination.js';
 import type {
@@ -258,6 +260,22 @@ export class FluxoraClient {
   }
 
   // ── Stream Endpoints ───────────────────────────────────────────────────────
+
+  /**
+   * GET /api/streams/:id/events — Subscribe to live stream updates over SSE.
+   * The iterator reconnects with Last-Event-ID and stops when its signal aborts.
+   */
+  subscribeStreamEvents(
+    streamId: string,
+    options: SubscribeStreamEventsOptions = {},
+  ): AsyncIterable<StreamUpdateEnvelope> {
+    if (!streamId) throw new ValidationError('streamId is required');
+    const headers: Record<string, string> = { ...this.headers, Accept: 'text/event-stream, application/json' };
+    if (this.bearerToken) headers['Authorization'] = `Bearer ${this.bearerToken}`;
+    if (this.apiKey) headers['X-API-Key'] = this.apiKey;
+    const url = `${this.baseUrl}/api/streams/${encodeURIComponent(streamId)}/events`;
+    return subscribeSseEvents(url, headers, options);
+  }
 
   /**
    * POST /api/streams — Create a new treasury stream.

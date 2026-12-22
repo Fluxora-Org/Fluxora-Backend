@@ -127,9 +127,9 @@ const same = await client.createStream(payload, key); // replays cached response
 The TypeScript SDK is generated from `openapi.yaml` and its compatibility
 surface is intentionally small:
 
-- Public exports remain `types`, `errors`, `idempotency`, `pagination`, and `client`.
+- Public exports remain `types`, `errors`, `idempotency`, `pagination`, `sse`, and `client`.
 - `FluxoraClient` methods preserve the current backend envelopes and unwrap only the documented stream convenience shapes.
-- Requests use native `fetch` once per SDK method call. Network failures from `fetch` are allowed to bubble unchanged.
+- Regular JSON client methods use native `fetch` once per method call. SSE subscriptions reconnect internally as documented below.
 - Query parameters omit only `undefined` and `null` values; `false`, `0`, and empty strings are serialized.
 - JSON responses are parsed when possible. Empty successful responses resolve to `{}`; text error bodies become `FluxoraApiError` messages.
 - Request IDs are read from `X-Request-ID` first, then response envelope metadata, then nested error objects.
@@ -154,6 +154,7 @@ surface is intentionally small:
 |--------|-------------|
 | `createStream(input, key?)` | POST /api/streams — auto-generates key if omitted |
 | `getStream(id)` | GET /api/streams/:id |
+| `subscribeStreamEvents(streamId, options?)` | Resumable SSE updates as an `AsyncIterable` |
 | `listStreams(params?)` | Returns a `StreamPaginator` |
 | `cancelStream(id)` | DELETE /api/streams/:id |
 | `updateStreamStatus(id, status)` | PATCH /api/streams/:id/status |
@@ -175,6 +176,12 @@ surface is intentionally small:
 | `getWebhookDelivery(id)` | GET /internal/webhooks/:id |
 
 ---
+
+## Server-Sent Events
+
+`client.subscribeStreamEvents(streamId, { lastEventId?, signal? })` returns an `AsyncIterable<StreamUpdateEnvelope>`. It sends the configured API-key/Bearer headers, parses multi-line SSE frames, reconnects with the latest `Last-Event-ID`, and honors server `retry:` and HTTP `Retry-After` hints with bounded jitter/backoff. Abort the supplied signal or stop iteration to close the stream. `StaleCursorError` is thrown for `STALE_CURSOR`; resync from a trusted checkpoint before subscribing again.
+
+The request includes `Accept: text/event-stream, application/json` to satisfy the API's JSON negotiation middleware while requesting the SSE representation.
 
 ## Pagination
 

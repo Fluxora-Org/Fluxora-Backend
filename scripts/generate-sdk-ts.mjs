@@ -191,6 +191,7 @@ function generateTypeScriptSdk(spec) {
   files['src/errors.ts'] = generateErrors();
   files['src/idempotency.ts'] = generateIdempotency();
   files['src/pagination.ts'] = generatePagination();
+  files['src/sse.ts'] = fs.readFileSync(path.join(ROOT_DIR, 'scripts/sdk-templates/sse.ts'), 'utf8');
   files['src/client.ts'] = generateClient();
 
   return files;
@@ -370,9 +371,9 @@ const same = await client.createStream(payload, key); // replays cached response
 The TypeScript SDK is generated from \`openapi.yaml\` and its compatibility
 surface is intentionally small:
 
-- Public exports remain \`types\`, \`errors\`, \`idempotency\`, \`pagination\`, and \`client\`.
+- Public exports remain \`types\`, \`errors\`, \`idempotency\`, \`pagination\`, \`sse\`, and \`client\`.
 - \`FluxoraClient\` methods preserve the current backend envelopes and unwrap only the documented stream convenience shapes.
-- Requests use native \`fetch\` once per SDK method call. Network failures from \`fetch\` are allowed to bubble unchanged.
+- Regular JSON client methods use native \`fetch\` once per method call. SSE subscriptions reconnect internally as documented below.
 - Query parameters omit only \`undefined\` and \`null\` values; \`false\`, \`0\`, and empty strings are serialized.
 - JSON responses are parsed when possible. Empty successful responses resolve to \`{}\`; text error bodies become \`FluxoraApiError\` messages.
 - Request IDs are read from \`X-Request-ID\` first, then response envelope metadata, then nested error objects.
@@ -397,6 +398,7 @@ surface is intentionally small:
 |--------|-------------|
 | \`createStream(input, key?)\` | POST /api/streams — auto-generates key if omitted |
 | \`getStream(id)\` | GET /api/streams/:id |
+| \`subscribeStreamEvents(streamId, options?)\` | Resumable SSE updates as an \`AsyncIterable\` |
 | \`listStreams(params?)\` | Returns a \`StreamPaginator\` |
 | \`cancelStream(id)\` | DELETE /api/streams/:id |
 | \`updateStreamStatus(id, status)\` | PATCH /api/streams/:id/status |
@@ -418,6 +420,12 @@ surface is intentionally small:
 | \`getWebhookDelivery(id)\` | GET /internal/webhooks/:id |
 
 ---
+
+## Server-Sent Events
+
+\`client.subscribeStreamEvents(streamId, { lastEventId?, signal? })\` returns an \`AsyncIterable<StreamUpdateEnvelope>\`. It sends the configured API-key/Bearer headers, parses multi-line SSE frames, reconnects with the latest \`Last-Event-ID\`, and honors server \`retry:\` and HTTP \`Retry-After\` hints with bounded jitter/backoff. Abort the supplied signal or stop iteration to close the stream. \`StaleCursorError\` is thrown for \`STALE_CURSOR\`; resync from a trusted checkpoint before subscribing again.
+
+The request includes \`Accept: text/event-stream, application/json\` to satisfy the API's JSON negotiation middleware while requesting the SSE representation.
 
 ## Pagination
 
@@ -469,6 +477,7 @@ export * from './types.js';
 export * from './errors.js';
 export * from './idempotency.js';
 export * from './pagination.js';
+export * from './sse.js';
 export * from './client.js';
 export * from './fixtures.js';
 `;
@@ -894,6 +903,19 @@ export class ValidationError extends FluxoraClientError {
   constructor(message: string) {
     super(message);
     this.name = 'ValidationError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/** Raised when an SSE replay cursor has expired and the caller must resync. */
+export class StaleCursorError extends FluxoraClientError {
+  public readonly code = 'STALE_CURSOR' as const;
+  public readonly cursor?: string;
+
+  constructor(message = 'SSE replay cursor is stale; resync from a trusted checkpoint', cursor?: string) {
+    super(message);
+    this.name = 'StaleCursorError';
+    this.cursor = cursor;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -1408,6 +1430,8 @@ function generateClient() {
  */
 
 import { FluxoraApiError, IdempotencyConflictError, ValidationError } from './errors.js';
+import { subscribeSseEvents } from './sse.js';
+import type { StreamUpdateEnvelope, SubscribeStreamEventsOptions } from './sse.js';
 import { generateIdempotencyKey } from './idempotency.js';
 import { StreamPaginator } from './pagination.js';
 import type {
@@ -1642,6 +1666,22 @@ export class FluxoraClient {
   }
 
   // ── Stream Endpoints ───────────────────────────────────────────────────────
+
+  /**
+   * GET /api/streams/:id/events — Subscribe to live stream updates over SSE.
+   * The iterator reconnects with Last-Event-ID and stops when its signal aborts.
+   */
+  subscribeStreamEvents(
+    streamId: string,
+    options: SubscribeStreamEventsOptions = {},
+  ): AsyncIterable<StreamUpdateEnvelope> {
+    if (!streamId) throw new ValidationError('streamId is required');
+    const headers: Record<string, string> = { ...this.headers, Accept: 'text/event-stream, application/json' };
+    if (this.bearerToken) headers['Authorization'] = \`Bearer \${this.bearerToken}\`;
+    if (this.apiKey) headers['X-API-Key'] = this.apiKey;
+    const url = \`\${this.baseUrl}/api/streams/\${encodeURIComponent(streamId)}/events\`;
+    return subscribeSseEvents(url, headers, options);
+  }
 
   /**
    * POST /api/streams — Create a new treasury stream.

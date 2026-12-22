@@ -6,6 +6,7 @@ Typed Python client for the Fluxora HTTP API generated directly from `openapi.ya
 - **Zero External Dependencies**: Built strictly using standard Python libraries (`urllib.request`, `json`, `dataclasses`, `typing`).
 - **Cursor Pagination**: Native support for server-driven cursor pagination per `src/validation/paginationSchema.ts` semantics (`cursor`, `limit` 1..100, `status`, `sender`, `recipient`, `include_total`).
 - **Idempotency Header & Collision Handling**: Built-in support for `Idempotency-Key` headers and canonical SHA-256 body hashing per `src/validation/idempotency.ts`.
+- **Resumable SSE subscriptions**: Reconnects with `Last-Event-ID`, bounded backoff, and typed stale-cursor errors.
 - **Complete Endpoint Coverage**: Supports streams, webhooks, auth, health monitoring, and internal operational routes.
 - **NatSpec / Docstrings**: Full type annotations and Sphinx/Google style docstrings on all methods and models.
 
@@ -57,6 +58,10 @@ for page in paginator:
 for stream in client.list_streams(limit=10).auto_paginate():
     print(f"Stream item: {stream.get('id')}")
 ```
+
+## Server-Sent Events
+
+`client.subscribe_stream_events(stream_id, last_event_id=None)` yields parsed `stream_update` envelopes and reconnects using the latest `Last-Event-ID`. It sends the configured API-key/Bearer headers, observes the server retry directive and HTTP `Retry-After`, and applies bounded jitter/backoff. Close the returned generator to stop and release the active response. A stale replay cursor raises `StaleCursorError` (`STALE_CURSOR`); resync from a trusted checkpoint before subscribing again. The request accepts both `text/event-stream` and `application/json` to satisfy API content negotiation.
 
 ## Handling Idempotency Conflicts
 
