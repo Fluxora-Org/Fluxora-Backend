@@ -15,10 +15,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type pg from 'pg';
 import { DatabaseClient } from '../../src/db/client.js';
+import * as poolModule from '../../src/db/pool.js';
 import {
   QueryTimeoutError,
   PoolExhaustedError,
   DuplicateEntryError,
+  getPool,
+  setPool,
 } from '../../src/db/pool.js';
 import {
   deRegisterDbMetrics,
@@ -415,5 +418,106 @@ describe('DatabaseClient — deliberately slow query validation (acceptance crit
     expect(result3.rows[0].result).toBe(3);
 
     expect(callCount).toBe(3);
+  });
+});
+
+describe('DatabaseClient — shared pool reuse and lazy initialization (issue #2118)', () => {
+  afterEach(() => {
+    setPool(null);
+    vi.restoreAllMocks();
+  });
+
+  it('reuses the shared getPool() singleton when no pool is injected', () => {
+    const sharedPool = makeMockPool();
+    setPool(sharedPool);
+
+    const client = new DatabaseClient();
+    expect(client.pool).toBe(sharedPool);
+    expect(client.pool).toBe(getPool());
+  });
+
+  it('does not call getPool() when constructing DatabaseClient without an explicit pool', () => {
+    setPool(null);
+    const getPoolSpy = vi.spyOn(poolModule, 'getPool');
+
+    const client = new DatabaseClient();
+    expect(client).toBeInstanceOf(DatabaseClient);
+    expect(getPoolSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses an injected pool as is for getClient() and query()', async () => {
+    const sharedPool = makeMockPool();
+    setPool(sharedPool);
+
+    const mockClient = {
+      query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
+      release: vi.fn(),
+    };
+    const injectedPool = makeMockPool(async () => ({
+      rows: [{ ok: true }],
+      rowCount: 1,
+      command: 'SELECT',
+      oid: 0,
+      fields: [],
+    }));
+    (injectedPool.connect as ReturnType<typeof vi.fn>).mockResolvedValue(mockClient);
+
+    const client = new DatabaseClient(injectedPool);
+    expect(client.pool).toBe(injectedPool);
+
+    const checkedOut = await client.getClient();
+    expect(checkedOut).toBe(mockClient);
+    expect(injectedPool.connect).toHaveBeenCalledOnce();
+    expect(sharedPool.connect).not.toHaveBeenCalled();
+
+    const result = await client.query('SELECT true AS ok');
+    expect(result.rows).toEqual([{ ok: true }]);
+    expect(injectedPool.query).toHaveBeenCalledOnce();
+    expect(sharedPool.query).not.toHaveBeenCalled();
+  });
+
+  it('treats close() as a no-op for the default shared pool without ending or creating it', async () => {
+    setPool(null);
+    const getPoolSpy = vi.spyOn(poolModule, 'getPool');
+    const uninitializedClient = new DatabaseClient();
+    await uninitializedClient.close();
+    expect(getPoolSpy).not.toHaveBeenCalled();
+
+    const sharedPool = makeMockPool();
+    setPool(sharedPool);
+    const sharedClient = new DatabaseClient();
+    await sharedClient.close();
+    expect(sharedPool.end).not.toHaveBeenCalled();
+  });
+
+  it('treats close() as a no-op when the shared getPool() instance is explicitly injected', async () => {
+    const sharedPool = makeMockPool();
+    setPool(sharedPool);
+
+    const client = new DatabaseClient(getPool());
+    await client.close();
+    expect(sharedPool.end).not.toHaveBeenCalled();
+  });
+
+  it('closes an injected non-shared pool when close() is called', async () => {
+    const sharedPool = makeMockPool();
+    setPool(sharedPool);
+
+    const injectedPool = makeMockPool();
+    const client = new DatabaseClient(injectedPool);
+    await client.close();
+
+    expect(injectedPool.end).toHaveBeenCalledOnce();
+    expect(sharedPool.end).not.toHaveBeenCalled();
+  });
+
+  it('does not call getPool() when importing src/indexer/service.ts', async () => {
+    vi.resetModules();
+    const freshPoolModule = await import('../../src/db/pool.js');
+    freshPoolModule.setPool(null);
+    const getPoolSpy = vi.spyOn(freshPoolModule, 'getPool');
+
+    await import('../../src/indexer/service.js');
+    expect(getPoolSpy).not.toHaveBeenCalled();
   });
 });

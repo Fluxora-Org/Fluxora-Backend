@@ -34,9 +34,7 @@ import {
   pgVacuumRowsRejectedTotal,
 } from '../../src/metrics/vacuumCollector.js';
 import { registry } from '../../src/metrics.js';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 /** Test partition names used by the live-DB cases. */
 export const TEST_PARTITIONS = {
@@ -115,7 +113,7 @@ describe('collectVacuumMetrics — recursive CTE contract structure', () => {
 // ── Live DB integration tests ──────────────────────────────────────────────────
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)', () => {
+describeLiveDb('collectVacuumMetrics — partition rollup (live DB)', () => {
   let pool: pg.Pool | null = null;
   let dbAvailable = false;
   // Tracks how audit_logs was modified by the zero-partitions case so we
@@ -157,7 +155,7 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
 
   beforeAll(async () => {
     try {
-      pool = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+      pool = new pg.Pool({ connectionString: LIVE_DATABASE_URL, max: 2 });
 
       const probe = await pool.query<{ ok: number }>('SELECT 1 AS ok');
       if (probe.rows[0]?.ok !== 1) throw new Error('probe failed');

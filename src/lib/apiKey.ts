@@ -20,11 +20,21 @@
 import { createId } from '@paralleldrive/cuid2';
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
+import { Permission } from '../middleware/permissions.js';
 import { getConfig } from '../config/env.js';
 import { apiKeyRepository } from '../db/repositories/apiKeyRepository.js';
 import { recordAuditEventToDb } from './auditLog.js';
 import type { ApiKeyRecord, ApiKeyCreated, ApiKeyView } from '../db/types.js';
 import { authApiKeyLookupDurationSeconds } from '../metrics/businessMetrics.js';
+
+const ApiKeyScopesArraySchema = z.array(z.nativeEnum(Permission));
+const ApiKeyScopesSchema = ApiKeyScopesArraySchema.refine(
+  (scopes) => scopes.length > 0 && new Set(scopes).size === scopes.length,
+  {
+    message:
+      'scopes must be a non-empty, de-duplicated array of Permission values',
+  },
+);
 
 /**
  * Zod schema for the API key creation/rotation response.
@@ -39,6 +49,12 @@ export const ApiKeyCreatedSchema = z.object({
   key: z.string(),
   prefix: z.string(),
   createdAt: z.string(),
+  scopes: ApiKeyScopesSchema,
+});
+
+export const CreateApiKeyRequestSchema = z.object({
+  name: z.string().min(1, 'name is required'),
+  scopes: ApiKeyScopesSchema.optional(),
 });
 
 const KEY_PREFIX = 'flx_';
@@ -59,7 +75,7 @@ const DIGEST_BYTES = 32;
  * Default scopes for backward compatibility with existing API keys.
  * Legacy keys (created before scopes feature) get full access.
  */
-export const DEFAULT_SCOPES = ['streams:read', 'streams:write'];
+export const DEFAULT_SCOPES: Permission[] = [Permission.STREAMS_READ, Permission.STREAMS_WRITE];
 
 // ---------------------------------------------------------------------------
 // Hashing helpers
@@ -170,10 +186,10 @@ export function toApiKeyView(record: ApiKeyRecord): ApiKeyView {
  * Persists a salted/peppered hash and emits an `API_KEY_CREATED` audit row.
  *
  * @param name          - Human-readable label for the key.
- * @param scopes        - Optional array of scopes (e.g., ['streams:read', 'streams:write']). Defaults to DEFAULT_SCOPES.
+ * @param scopes        - Optional array of valid `Permission` values (e.g., [Permission.STREAMS_READ]). Must be non-empty and free of duplicates. Defaults to DEFAULT_SCOPES.
  * @param correlationId - Optional request correlation id for the audit trail.
  */
-export async function createApiKey(name: string, scopes?: string[], correlationId?: string): Promise<ApiKeyCreated> {
+export async function createApiKey(name: string, scopes?: Permission[], correlationId?: string): Promise<ApiKeyCreated> {
   if (!name || typeof name !== 'string' || !name.trim()) {
     throw new Error('name is required');
   }
@@ -182,7 +198,16 @@ export async function createApiKey(name: string, scopes?: string[], correlationI
   const salt = randomBytes(SALT_BYTES).toString('hex');
   const id = createId();
   const now = new Date().toISOString();
-  const keyScopes = scopes && scopes.length > 0 ? scopes : DEFAULT_SCOPES;
+  let keyScopes = scopes;
+  if (keyScopes === undefined) {
+    keyScopes = DEFAULT_SCOPES;
+  } else {
+    const parsed = ApiKeyScopesSchema.safeParse(keyScopes);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues[0].message);
+    }
+    keyScopes = parsed.data;
+  }
 
   const record: ApiKeyRecord = {
     id,
@@ -200,9 +225,10 @@ export async function createApiKey(name: string, scopes?: string[], correlationI
   await recordAuditEventToDb('API_KEY_CREATED', 'api_key', id, correlationId, {
     prefix: record.prefix,
     name: record.name,
+    scopes: record.scopes,
   });
 
-  return { id, name: record.name, key: raw, prefix: record.prefix, createdAt: now };
+  return { id, name: record.name, key: raw, prefix: record.prefix, createdAt: now, scopes: record.scopes };
 }
 
 /**
@@ -236,7 +262,7 @@ export async function rotateApiKey(id: string, correlationId?: string): Promise<
     name: updated.name,
   });
 
-  return { id, name: updated.name, key: raw, prefix: updated.prefix, createdAt: record.createdAt };
+  return { id, name: updated.name, key: raw, prefix: updated.prefix, createdAt: record.createdAt, scopes: updated.scopes };
 }
 
 /**

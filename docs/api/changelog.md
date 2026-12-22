@@ -98,7 +98,9 @@ when the header is omitted; every accepted response echoes the resolved version 
   (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`) and
   `components/responses` to the OpenAPI contract; rate-limit and retry headers are now emitted on
   `429` responses. Version negotiation via the `Accept-Version` header (`v1`, `1`, or `1.0` all
-  resolve to `v1`; header is case-insensitive) is unchanged.
+  resolve to `v1`; header is case-insensitive) is unchanged. `GET /health/deployment` now requires
+  an admin Bearer token (`ADMIN_API_KEY` via `requireAdminAuth`) and returns `401` for anonymous
+  requests; `/health`, `/health/ready`, and `/health/live` remain public.
 
 ### Deprecated
 

@@ -248,11 +248,23 @@ function generatePy(fixtures: Collected): string {
     'Run `pnpm generate:sdk:fixtures` after changing OpenAPI examples.',
     '"""',
     '',
-    'from typing import Any, Dict',
+    'from typing import Any, Dict, cast',
+    '',
+    'from .models import Stream',
     '',
     'OPENAPI_FIXTURES: Dict[str, Any] = ',
   ].join('\n');
-  return header + toPython(toJson(fixtures) as Json, 1) + '\n';
+  const fixtureData = toPython(toJson(fixtures) as Json, 1);
+  const typedStreamSample = [
+    '',
+    'STREAM_FIXTURE: Stream = cast(',
+    '    Stream,',
+    '    OPENAPI_FIXTURES["responses"]["GET /api/streams/{id} → 200"]',
+    '    ["application/json"]["default"]["data"]["stream"],',
+    ')',
+    '',
+  ].join('\n');
+  return header + fixtureData + typedStreamSample;
 }
 
 function normalise(s: string): string {

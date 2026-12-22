@@ -48,6 +48,65 @@ import type {
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 /**
+ * Opt-in retry policy configuration.
+ *
+ * Retries are disabled by default (`maxAttempts: 1`) for backward compatibility.
+ */
+export interface RetryConfig {
+  /** Maximum total attempts including the initial request. Defaults to `1` (no retries). */
+  maxAttempts?: number;
+  /** Base delay in milliseconds for full-jitter exponential backoff. Defaults to `250`. */
+  baseDelayMs?: number;
+  /** Maximum delay cap in milliseconds (also caps `Retry-After`). Defaults to `10000`. */
+  maxDelayMs?: number;
+  /** HTTP status codes eligible for retry. Defaults to `[429, 503]`. */
+  retryOn?: number[];
+}
+
+/**
+ * Parse a `Retry-After` header value (delta-seconds or HTTP-date) into milliseconds,
+ * capped by `maxDelayMs`. Returns `null` when absent or unparseable.
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  maxDelayMs: number,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxDelayMs, Math.max(0, Math.round(seconds * 1000)));
+    }
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const deltaMs = Math.max(0, parsedDate - nowMs);
+    return Math.min(maxDelayMs, deltaMs);
+  }
+
+  return null;
+}
+
+/**
+ * Full-jitter exponential backoff matching `calculateNextRetryDelay` in `src/lib/retry.ts`.
+ */
+export function calculateBackoffDelayMs(
+  attemptIndex: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  random: () => number = Math.random,
+): number {
+  const exponential = baseDelayMs * Math.pow(2, attemptIndex);
+  const capped = Math.min(maxDelayMs, exponential);
+  return Math.max(0, Math.round(random() * capped));
+}
+
+/**
  * Client initialisation options.
  *
  * @example
@@ -80,6 +139,9 @@ export interface FluxoraClientConfig {
    */
   headers?: Record<string, string>;
   /**
+   * Opt-in bounded retry policy. Defaults to `maxAttempts: 1` (retries disabled).
+   */
+  retry?: RetryConfig;
    * Default request timeout in milliseconds. When set, requests abort with a
    * `TimeoutError` after this duration. Matches the Python SDK default (30 s)
    * when callers pass `30000`. Omit to disable the client-side timeout.
@@ -106,6 +168,7 @@ export class FluxoraClient {
   private apiKey?: string;
   private bearerToken?: string;
   private headers: Record<string, string>;
+  private retryConfig: Required<RetryConfig>;
   private timeoutMs?: number;
 
   constructor(config: FluxoraClientConfig = {}) {
@@ -116,6 +179,12 @@ export class FluxoraClient {
       'User-Agent': 'FluxoraTypeScriptSDK/0.1.0',
       Accept: 'application/json',
       ...config.headers,
+    };
+    this.retryConfig = {
+      maxAttempts: Math.max(1, Math.floor(config.retry?.maxAttempts ?? 1)),
+      baseDelayMs: Math.max(0, config.retry?.baseDelayMs ?? 250),
+      maxDelayMs: Math.max(0, config.retry?.maxDelayMs ?? 10_000),
+      retryOn: config.retry?.retryOn ? [...config.retry.retryOn] : [429, 503],
     };
     this.timeoutMs = typeof config.timeoutMs === 'number' && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
       ? config.timeoutMs
@@ -164,6 +233,7 @@ export class FluxoraClient {
       params?: Record<string, unknown>;
       body?: unknown;
       headers?: Record<string, string>;
+      retry?: boolean;
       signal?: AbortSignal;
     } = {},
   ): Promise<T> {
@@ -188,6 +258,32 @@ export class FluxoraClient {
       headers['Content-Type'] = 'application/json';
     }
 
+    const upperMethod = method.toUpperCase();
+    const hasIdempotencyKey = Object.entries(headers).some(
+      ([k, v]) => k.toLowerCase() === 'idempotency-key' && typeof v === 'string' && v.trim().length > 0,
+    );
+    const isSafeMethod = upperMethod === 'GET' || upperMethod === 'HEAD';
+    const isIdempotentPost = upperMethod === 'POST' && hasIdempotencyKey;
+    const isOptInMutation = (upperMethod === 'PATCH' || upperMethod === 'DELETE') && options.retry === true;
+    const canRetryMethod = isSafeMethod || isIdempotentPost || isOptInMutation;
+    const { maxAttempts, baseDelayMs, maxDelayMs, retryOn } = this.retryConfig;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: upperMethod,
+          headers,
+          body: bodyPayload,
+        });
+      } catch (networkErr) {
+        if (isSafeMethod && attempt < maxAttempts) {
+          const delayMs = calculateBackoffDelayMs(attempt - 1, baseDelayMs, maxDelayMs);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw networkErr;
+      }
     const { signal, timedOut } = this.composeSignal(options.signal);
 
     let response: Response;
@@ -208,44 +304,71 @@ export class FluxoraClient {
       throw err;
     }
 
-    let data: unknown = {};
-    const text = await response.text();
-    if (text) {
-      try { data = JSON.parse(text); } catch { data = { message: text }; }
-    }
+      let data: unknown = {};
+      const text = await response.text();
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = { message: text }; }
+      }
 
-    if (!response.ok) {
-      const d = data as Record<string, unknown>;
-      const errObj = d['error'] as Record<string, unknown> | undefined;
-      const requestId =
-        response.headers.get('x-request-id') ??
-        ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined) ??
-        (errObj?.['requestId'] as string | undefined);
-      const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
-      const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+      if (!response.ok) {
+        const d = data as Record<string, unknown>;
+        const errObj = d['error'] as Record<string, unknown> | undefined;
+        const requestId =
+          response.headers.get('x-request-id') ??
+          ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined) ??
+          (errObj?.['requestId'] as string | undefined);
+        const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
+        const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+        const details = errObj?.['details'] ?? d['details'];
 
-      if (response.status === 409 && errorCode === 'IDEMPOTENCY_CONFLICT') {
-        throw new IdempotencyConflictError(
+        if (response.status === 409 && errorCode === 'IDEMPOTENCY_CONFLICT') {
+          throw new IdempotencyConflictError(
+            response.status,
+            'IDEMPOTENCY_CONFLICT',
+            errorMessage,
+            (d['stored_hash'] ?? (d['details'] as Record<string, unknown>)?.['stored_hash']) as string | undefined,
+            (d['incoming_hash'] ?? (d['details'] as Record<string, unknown>)?.['incoming_hash']) as string | undefined,
+            d,
+            requestId,
+          );
+        }
+
+        const hint =
+          typeof (details as Record<string, unknown> | undefined)?.['hint'] === 'string'
+            ? ((details as Record<string, unknown>)['hint'] as string)
+            : '';
+        const isInFlightConflict =
+          response.status === 409 &&
+          isIdempotentPost &&
+          errorCode === 'CONFLICT' &&
+          (hint.toLowerCase().includes('in-flight') ||
+            errorMessage.toLowerCase().includes('already being processed'));
+
+        const isRetryableStatus = retryOn.includes(response.status) || isInFlightConflict;
+
+        if (canRetryMethod && isRetryableStatus && attempt < maxAttempts) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), maxDelayMs);
+          const delayMs =
+            retryAfterMs !== null
+              ? retryAfterMs
+              : calculateBackoffDelayMs(attempt - 1, baseDelayMs, maxDelayMs);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+
+        throw new FluxoraApiError(
           response.status,
-          'IDEMPOTENCY_CONFLICT',
+          errorCode,
           errorMessage,
-          (d['stored_hash'] ?? (d['details'] as Record<string, unknown>)?.['stored_hash']) as string | undefined,
-          (d['incoming_hash'] ?? (d['details'] as Record<string, unknown>)?.['incoming_hash']) as string | undefined,
-          d,
+          details,
           requestId,
         );
       }
 
-      throw new FluxoraApiError(
-        response.status,
-        errorCode,
-        errorMessage,
-        errObj?.['details'] ?? (d as Record<string, unknown>)['details'],
-        requestId,
-      );
+      return data as T;
     }
 
-    return data as T;
+    throw new FluxoraApiError(0, 'RETRY_EXHAUSTED', 'Request failed after maximum retry attempts');
   }
 
   private isAbortError(err: unknown): boolean {
@@ -414,6 +537,7 @@ export class FluxoraClient {
    */
   async getStream(streamId: string, options: RequestOptions = {}): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
+    const res = await this.request<StreamSingleResponse>('GET', `/api/streams/${encodeURIComponent(streamId)}`);
     const res = await this.request<StreamSingleResponse>('GET', `/api/streams/${streamId}`, options);
     return res.data.stream;
   }
@@ -450,11 +574,17 @@ export class FluxoraClient {
    * @throws {ValidationError} When `streamId` is empty.
    * @throws {FluxoraApiError} On 404, 409 (already completed/cancelled), or 503.
    */
+  async cancelStream(
+    streamId: string,
+    options?: { retry?: boolean },
+  ): Promise<{ message: string; id: string }> {
   async cancelStream(streamId: string, options: RequestOptions = {}): Promise<{ message: string; id: string }> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<{ success: boolean; data: { message: string; id: string } }>(
       'DELETE',
       `/api/streams/${streamId}`,
+      { retry: options?.retry },
+      `/api/streams/${encodeURIComponent(streamId)}`,
       options,
     );
     return res.data;
@@ -465,6 +595,7 @@ export class FluxoraClient {
    *
    * @param streamId  - The stream identifier.
    * @param newStatus - Target status (`active`, `paused`, `completed`, or `cancelled`).
+   * @param options   - Optional per-call options (set `retry: true` to opt in to retries).
    * @returns Updated stream record.
    *
    * @throws {ValidationError} When `streamId` is empty.
@@ -473,12 +604,16 @@ export class FluxoraClient {
   async updateStreamStatus(
     streamId: string,
     newStatus: 'active' | 'paused' | 'completed' | 'cancelled',
+    options?: { retry?: boolean },
     options: RequestOptions = {},
   ): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<StreamCreateResponse>(
       'PATCH',
       `/api/streams/${streamId}/status`,
+      { body: { status: newStatus }, retry: options?.retry },
+      `/api/streams/${encodeURIComponent(streamId)}/status`,
+      { body: { status: newStatus } },
       { body: { status: newStatus }, ...options },
     );
     return res.data;
@@ -519,6 +654,7 @@ export class FluxoraClient {
    */
   async getPrivacyConsent(address: string, options: RequestOptions = {}): Promise<PrivacyConsent> {
     if (!address) throw new ValidationError('address is required');
+    const res = await this.request<PrivacyConsentResponse>('GET', `/api/privacy/consent/${encodeURIComponent(address)}`);
     const res = await this.request<PrivacyConsentResponse>('GET', `/api/privacy/consent/${address}`, options);
     return res.data.consent;
   }
@@ -535,6 +671,19 @@ export class FluxoraClient {
     return res.data;
   }
 
+  /**
+   * GET /internal/webhooks/deliveries/:id — Retrieve a webhook delivery record.
+   *
+   * @param id - The delivery identifier.
+   * @throws {ValidationError} When `id` is empty.
+   * @throws {FluxoraApiError} On 404 (not found) or 503.
+   */
+  async getWebhookDelivery(id: string): Promise<WebhookDelivery> {
+    if (!id) throw new ValidationError('id is required');
+    const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
+      'GET',
+      `/internal/webhooks/${encodeURIComponent(id)}`,
+      `/internal/webhooks/deliveries/${encodeURIComponent(id)}`,
   /** GET /internal/webhooks/:id — Retrieve a webhook delivery record. */
   async getWebhookDelivery(id: string, options: RequestOptions = {}): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
