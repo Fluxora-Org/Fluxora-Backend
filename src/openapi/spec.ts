@@ -11,6 +11,7 @@ import {
 } from '@asteasolutions/zod-to-openapi';
 import { ApiKeyCreatedSchema as _ApiKeyCreatedBase } from '../lib/apiKey.js';
 import { API_STREAM_STATUSES } from '../streams/status.js';
+import { FLUXORA_JSONLD_CONTEXT } from '../serialization/jsonld.js';
 import {
   ContractEventSchema as SharedContractEventSchema,
   ReplayProgressSchema as SharedReplayProgressSchema,
@@ -271,6 +272,23 @@ registry.registerComponent('securitySchemes', 'indexerWorkerToken', {
   in: 'header',
   name: 'x-indexer-worker-token',
   description: 'Static shared secret for internal indexer worker endpoints',
+});
+
+/**
+ * API-key scheme for the stream read surface.
+ *
+ * `authenticateApiKey` resolves the key from the `X-API-Key` header and attaches
+ * its scopes; `requireScope('streams:read')` then authorizes the request. A
+ * missing or invalid key yields `401`, and a key without the scope yields `403`.
+ */
+registry.registerComponent('securitySchemes', 'apiKeyAuth', {
+  type: 'apiKey',
+  in: 'header',
+  name: 'X-API-Key',
+  description:
+    'API key issued by the admin API. Stream read operations require the `streams:read` scope. ' +
+    'A missing, unknown, or revoked key returns `401 UNAUTHORIZED`; a valid key without ' +
+    '`streams:read` returns `403 FORBIDDEN`.',
 });
 
 // ── Common response headers ───────────────────────────────────────────────────
@@ -595,6 +613,8 @@ registry.registerPath({
   path: '/api/streams',
   summary: 'List streams (cursor-paginated)',
   description:
+    '**Authorization** — requires an API key with the `streams:read` scope (`X-API-Key` header). ' +
+    'Address-scoped callers must also filter by their own `sender` or `recipient`.\n\n' +
     '## Cursor Pagination\n\n' +
     '**Encoding** — `next_cursor` is an opaque base64url token (`{ v: 1, lastId }` internally). ' +
     'Never construct or decode it manually; the internal format may change.\n\n' +
@@ -608,6 +628,7 @@ registry.registerPath({
     '`message: "cursor must be a valid opaque pagination token"` before any database access. ' +
     'Discard the cursor and restart from page 1.',
   tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
   request: {
     query: z.object({
       limit: z.string().optional().openapi({
@@ -786,6 +807,8 @@ registry.registerPath({
         },
       },
     },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '503': errorResponses['503'],
     '406': errorResponses['406'],
   },
@@ -796,6 +819,7 @@ registry.registerPath({
   path: '/api/streams/{id}',
   summary: 'Get stream by ID',
   description:
+    '**Authorization** — requires an API key with the `streams:read` scope (`X-API-Key` header).\n\n' +
     'Returns a single stream record. Supports conditional GET via the ' +
     '`If-None-Match` request header (RFC 7232 §3.2). ' +
     'When the ETag matches, a 304 Not Modified response is returned ' +
@@ -803,6 +827,7 @@ registry.registerPath({
     'The server emits a weak ETag (`W/"…"`) derived from the stream id and ' +
     '`updated_at` timestamp.',
   tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
   request: {
     params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
     headers: z.object({
@@ -864,6 +889,8 @@ registry.registerPath({
         },
       },
     },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '404': errorResponses['404'],
     '503': errorResponses['503'],
     '406': errorResponses['406'],
@@ -1029,6 +1056,686 @@ registry.registerPath({
     '400': errorResponses['400'],
     '404': errorResponses['404'],
     '409': errorResponses['409'],
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Stream export, SSE, long-poll and JSON-LD ─────────────────────────────────
+
+/**
+ * Envelope shared by SSE `stream_update` frames and long-poll bodies.
+ * Mirrors `streamUpdateEnvelope()` in `src/serialization/stream.ts`.
+ */
+const StreamUpdateEnvelope = registry.register(
+  'StreamUpdateEnvelope',
+  z
+    .object({
+      type: z.literal('stream_update').openapi({ description: 'Event type discriminator.' }),
+      streamId: z.string().openapi({ example: 'stream-abc123' }),
+      eventId: z.string().openapi({
+        description: 'Cursor to echo back as `Last-Event-ID` (SSE) or `since` (long-poll).',
+        example: 'evt_000000000042',
+      }),
+      payload: z.unknown().openapi({
+        description: 'Indexed contract-event payload; its shape follows the stored event.',
+      }),
+      correlationId: z.string().optional().openapi({
+        description: 'Correlation id of the request or broadcast that produced the event.',
+        example: 'req_abc123',
+      }),
+    })
+    .openapi({
+      description:
+        'Update envelope emitted on the SSE `stream_update` event and returned as the long-poll body.',
+    })
+);
+
+/** `data` payload of the SSE `close` event (`SSE_CLOSE_EVENT` in `src/streams/sseEmitter.ts`). */
+registry.register(
+  'SseCloseEvent',
+  z
+    .object({
+      reason: z.enum(['max_duration', 'server_shutdown', 'backpressure']).openapi({
+        description:
+          'Why the server closed the stream: `max_duration` when the connection lifetime cap is ' +
+          'reached, `server_shutdown` during a graceful drain, or `backpressure` when the client ' +
+          'falls too far behind.',
+        example: 'max_duration',
+      }),
+    })
+    .openapi({ description: '`data` payload of the SSE `close` event.' })
+);
+
+/** `data` payload of the SSE `error` event emitted when a replay cursor was evicted. */
+registry.register(
+  'SseErrorEvent',
+  z
+    .object({
+      code: z.literal('STALE_CURSOR').openapi({
+        description: 'Stable error code (`STALE_CURSOR_ERROR_CODE` in `src/indexer/store.ts`).',
+      }),
+      message: z.string().openapi({
+        example: 'Replay cursor no longer exists; resync from fromLedger',
+      }),
+    })
+    .openapi({ description: '`data` payload of the SSE `error` event.' })
+);
+
+/** Raw NDJSON body: one JSON object per line, each terminated by `\n`. */
+const NdjsonStreamExport = registry.register(
+  'StreamExportNdjson',
+  z.string().openapi({
+    description:
+      'Newline-delimited JSON. Each line is either a stream record or a ' +
+      '`{"resumption_cursor":"…"}` marker emitted after every page of up to 100 streams.',
+  })
+);
+
+/** Raw SSE body: `id:`/`event:`/`data:` frames separated by blank lines. */
+const SseEventStream = registry.register(
+  'SseEventStream',
+  z.string().openapi({
+    description:
+      'Raw `text/event-stream` frames. `stream_update` frames carry a JSON update envelope; ' +
+      '`close` and `error` frames carry the payloads documented by `SseCloseEvent` and ' +
+      '`SseErrorEvent`. Lines starting with `:` are comments (acknowledgement and heartbeats).',
+  })
+);
+
+/** JSON-LD `PaymentStream` document returned by GET /api/streams/{id}/export.jsonld. */
+const StreamJsonLd = registry.register(
+  'StreamJsonLd',
+  z
+    .object({
+      '@context': z.string().openapi({
+        description: 'Fluxora JSON-LD context URI, also advertised in the `Link` response header.',
+        example: FLUXORA_JSONLD_CONTEXT,
+      }),
+      '@type': z.literal('PaymentStream'),
+      '@id': z.string().openapi({
+        description: 'Resolvable URI identifying this stream document.',
+        example: 'https://fluxora.dev/streams/stream-abc123',
+      }),
+      identifier: z.string().openapi({ example: 'stream-abc123' }),
+      sender: StellarAddress,
+      recipient: StellarAddress,
+      depositAmount: DecimalString,
+      streamedAmount: DecimalString,
+      remainingAmount: DecimalString,
+      ratePerSecond: DecimalString,
+      startTime: z.number().int().openapi({ example: 1700000000 }),
+      endTime: z.number().int().openapi({
+        description: 'Unix timestamp (seconds) when the stream ends; `0` means indefinite.',
+        example: 0,
+      }),
+      status: StreamStatus,
+      contractId: z.string().openapi({ example: 'api-created' }),
+      transactionHash: z
+        .string()
+        .openapi({ example: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b' }),
+    })
+    .openapi({ description: 'Self-describing JSON-LD `PaymentStream` document.' })
+);
+
+/** `Retry-After` header sent with every 429 from the long-lived stream endpoints. */
+const retryAfterHeader = {
+  description: 'Seconds the client must wait before retrying the connection.',
+  schema: { type: 'integer', minimum: 1, example: 15 },
+} as const;
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/export',
+  summary: 'Export streams as NDJSON',
+  description:
+    'Streams every visible stream as newline-delimited JSON (`application/x-ndjson`).\n\n' +
+    '**Framing** — one JSON stream object per line. Every page of up to 100 streams is followed by ' +
+    'a `{"resumption_cursor":"…"}` line. The export is bounded to 1000 pages; when the bound is ' +
+    'reached the response ends normally and the last cursor can be used to continue.\n\n' +
+    '**Resumption** — pass the last `resumption_cursor` value as `resume_from` to continue after a ' +
+    'disconnect. A malformed token returns `400 VALIDATION_ERROR` with ' +
+    '`message: "cursor must be a valid opaque pagination token"`.\n\n' +
+    '**Caching** — export bodies are never cached: `Cache-Control: no-store` is always set.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope. Address-scoped (JWT) ' +
+    'callers are rejected with `403 FORBIDDEN`; only unscoped or operator callers may export the ' +
+    'full stream set.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    query: z.object({
+      resume_from: z.string().optional().openapi({
+        description:
+          'Opaque `resumption_cursor` value from a previous export line. Omit to start at the ' +
+          'beginning. Treated as a black box.',
+        example: 'eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWFhMTExIiwic2NvcGUiOiJzdHJlYW1zOnYxIn0',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'NDJSON export. Each line is a stream object or a `{"resumption_cursor":"…"}` marker. ' +
+        'The response ends when no rows remain or the 1000-page bound is reached.',
+      headers: {
+        ...commonResponseHeaders,
+        'Cache-Control': {
+          description: 'Always `no-store` — export responses are never cached.',
+          schema: { type: 'string', example: 'no-store' },
+        },
+      },
+      content: {
+        'application/x-ndjson': {
+          schema: NdjsonStreamExport,
+          examples: {
+            exportPage: {
+              summary: 'One stream followed by its resumption cursor',
+              description:
+                'Streams are written one JSON object per line. The cursor line lets the client ' +
+                'resume with `?resume_from=<resumption_cursor>` after a disconnect.',
+              value:
+                '{"id":"stream-aaa111","sender":"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN","recipient":"GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN","depositAmount":"1000000.0000000","streamedAmount":"0.0000000","remainingAmount":"1000000.0000000","ratePerSecond":"0.0000116","startTime":1700000000,"endTime":0,"status":"active"}\n' +
+                '{"resumption_cursor":"eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWFhMTExIiwic2NvcGUiOiJzdHJlYW1zOnYxIn0"}\n',
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error. An invalid `resume_from` value returns `error.code: "VALIDATION_ERROR"` ' +
+        'and `error.message: "cursor must be a valid opaque pagination token"`; restart the ' +
+        'export without `resume_from`.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            invalidResumeFrom: {
+              summary: 'Malformed resume_from cursor',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'cursor must be a valid opaque pagination token',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '403': {
+      description:
+        'Forbidden — the API key lacks the `streams:read` scope, or an address-scoped caller ' +
+        'attempted a full export.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            insufficientScope: {
+              summary: 'API key without streams:read',
+              value: {
+                success: false,
+                error: {
+                  code: 'FORBIDDEN',
+                  message: 'Insufficient scopes. Required: streams:read',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+            scopedCaller: {
+              summary: 'Address-scoped caller',
+              value: {
+                success: false,
+                error: {
+                  code: 'FORBIDDEN',
+                  message: 'Scoped users are not authorized to use the full export endpoint',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/events',
+  summary: 'Stream live updates over Server-Sent Events',
+  description:
+    'Opens a `text/event-stream` response delivering live updates for one stream.\n\n' +
+    '**Event names** — `stream_update` (one per update; the frame `id:` is the event id), `close` ' +
+    '(`{"reason":"max_duration" | "server_shutdown" | "backpressure"}`), and `error` ' +
+    '(`{"code":"STALE_CURSOR","message":"…"}`) when a resumed cursor has been evicted.\n\n' +
+    '**Framing** — on connect the server writes an `: ok` comment and a `retry:` hint, then a ' +
+    '`: heartbeat` comment every 30 seconds. When the maximum connection duration is reached it ' +
+    'writes `event: close` and ends the response.\n\n' +
+    '**Resumption** — send `Last-Event-ID` to replay stored events after that cursor before live ' +
+    'delivery resumes. The value must be printable ASCII (`0x21`–`0x7E`) and at most 200 ' +
+    'characters; anything else returns a JSON `400 VALIDATION_ERROR` before the stream starts.\n\n' +
+    '**Limits** — per-IP, per-API-key and global connection caps reject with ' +
+    '`429 TOO_MANY_REQUESTS` and a `Retry-After` header; a rejected request never opens a stream.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope. The realtime token ' +
+    'policy (`WS_AUTH_REQUIRED`) is additionally enforced by the handler.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    headers: z.object({
+      'Last-Event-ID': z.string().optional().openapi({
+        description:
+          'Resume cursor: the `eventId` of the last successfully processed event. Printable ASCII ' +
+          '(0x21–0x7E) only — control characters, spaces, empty values and values longer than 200 ' +
+          'characters are rejected with 400 before the stream starts.',
+        example: 'evt_000000000042',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'Event stream. Frames are separated by blank lines; `id:` carries the event id used for ' +
+        '`Last-Event-ID` resumption, and `event:` names the event type.',
+      headers: {
+        ...commonResponseHeaders,
+        'Content-Type': {
+          description: 'Server-Sent Events media type.',
+          schema: { type: 'string', example: 'text/event-stream' },
+        },
+        'Cache-Control': {
+          description: '`no-cache, no-transform` — the stream must not be cached or transformed.',
+          schema: { type: 'string', example: 'no-cache, no-transform' },
+        },
+        'Connection': {
+          description: 'Keeps the underlying HTTP/1.1 connection open for the stream.',
+          schema: { type: 'string', example: 'keep-alive' },
+        },
+        'X-Accel-Buffering': {
+          description: 'Disables reverse-proxy response buffering so frames flush immediately.',
+          schema: { type: 'string', example: 'no' },
+        },
+      },
+      content: {
+        'text/event-stream': {
+          schema: SseEventStream,
+          examples: {
+            updateFrame: {
+              summary: 'stream_update event',
+              description: 'Live or replayed update. The `id:` line is the cursor for resumption.',
+              value:
+                ': ok\n\n' +
+                'retry: 5000\n\n' +
+                'id: evt_000000000042\n' +
+                'event: stream_update\n' +
+                'data: {"type":"stream_update","streamId":"stream-abc123","eventId":"evt_000000000042","payload":{"status":"active","streamedAmount":"250.0000000"},"correlationId":"req_abc123"}\n\n',
+            },
+            heartbeatFrame: {
+              summary: 'Heartbeat comment',
+              description: 'Sent every 30 seconds so proxies do not reap the idle connection.',
+              value: ': heartbeat\n\n',
+            },
+            closeFrame: {
+              summary: 'close event',
+              description:
+                'Written when the server ends the stream. Clients should reconnect per their retry policy.',
+              value: 'event: close\ndata: {"reason":"max_duration"}\n\n',
+            },
+            errorFrame: {
+              summary: 'error event (evicted replay cursor)',
+              description:
+                'Emitted when `Last-Event-ID` refers to an evicted cursor; the server then ends the ' +
+                'response. Resync from the last trusted `fromLedger` checkpoint.',
+              value:
+                'event: error\ndata: {"code":"STALE_CURSOR","message":"Replay cursor no longer exists; resync from fromLedger"}\n\n',
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error — the `Last-Event-ID` header is empty, contains characters outside ' +
+        'printable ASCII (0x21–0x7E), or exceeds 200 characters. Returned as JSON before the ' +
+        'event stream is opened.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            invalidLastEventId: {
+              summary: 'Invalid Last-Event-ID',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message:
+                    'Last-Event-ID contains invalid characters or exceeds the 200-character limit',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '404': errorResponses['404'],
+    '429': {
+      description:
+        'Connection limit exceeded (per IP, per API key, or process-wide). The response is a JSON ' +
+        'error envelope and no event stream is opened. Wait for the number of seconds in ' +
+        '`Retry-After` before reconnecting.',
+      headers: {
+        ...commonResponseHeaders,
+        'Retry-After': retryAfterHeader,
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            globalLimit: {
+              summary: 'Global connection cap reached',
+              value: {
+                success: false,
+                error: {
+                  code: 'TOO_MANY_REQUESTS',
+                  message: 'Too many active SSE connections',
+                  details: {
+                    reason: 'global_limit',
+                    maxConnectionsPerIp: 10,
+                    maxGlobalConnections: 1000,
+                    retryAfterSeconds: 15,
+                  },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/poll',
+  summary: 'Long-poll for a single stream update',
+  description:
+    'Long-polling fallback for clients that cannot use WebSockets or SSE. The request is held open ' +
+    'until an update for the stream arrives or the timeout elapses, then answered with the same ' +
+    'update envelope the SSE endpoint uses, or `data: null` on timeout.\n\n' +
+    '**`since`** — opaque event id cursor; only events after this cursor are returned. Same ' +
+    'validation as `Last-Event-ID`: printable ASCII (0x21–0x7E), at most 200 characters.\n\n' +
+    '**`timeout`** — values from 1 to 1000 are interpreted as seconds; values greater than 1000 are ' +
+    'interpreted as milliseconds (e.g. `timeout=5` and `timeout=5000` both mean 5 seconds). The ' +
+    'hold time is capped at 30 seconds (30 000 ms) and at the deployment maximum connection ' +
+    'duration. Omitting `timeout` defaults to 30 seconds.\n\n' +
+    '**Responses** — `200` with an update envelope when an event arrives, or `200` with ' +
+    '`data: null` when the timeout elapses. A `since` cursor that no longer exists returns ' +
+    '`400 VALIDATION_ERROR` with `error.details.code: "STALE_CURSOR"`; resync from the last ' +
+    'trusted `fromLedger` checkpoint.\n\n' +
+    '**Limits** — per-IP, per-API-key and global connection caps reject with ' +
+    '`429 TOO_MANY_REQUESTS` and a `Retry-After` header.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    query: z.object({
+      since: z.string().optional().openapi({
+        description:
+          'Opaque event id cursor; only events after it are returned. Printable ASCII (0x21–0x7E), ' +
+          'maximum 200 characters.',
+        example: 'evt_000000000042',
+      }),
+      timeout: z.string().optional().openapi({
+        description:
+          'Maximum time to hold the request open. 1–1000 is interpreted as seconds; values above ' +
+          '1000 are interpreted as milliseconds. Capped at 30 seconds. Defaults to 30 seconds. ' +
+          'Non-numeric, zero, or more than 15 digits returns 400.',
+        example: '25',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'An update arrived (envelope) or the timeout elapsed (`data: null`). Both are successful ' +
+        'responses — a timeout is not an error.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: successSchema(z.union([StreamUpdateEnvelope, z.null()])),
+          examples: {
+            event: {
+              summary: 'Update delivered',
+              value: {
+                success: true,
+                data: {
+                  type: 'stream_update',
+                  streamId: 'stream-abc123',
+                  eventId: 'evt_000000000042',
+                  payload: { status: 'active', streamedAmount: '250.0000000' },
+                  correlationId: 'req_abc123',
+                },
+                meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+              },
+            },
+            timeout: {
+              summary: 'Timeout elapsed with no update',
+              description:
+                '`data` is `null` when no event arrived before `timeout`. Re-poll with the last ' +
+                '`eventId` as `since`.',
+              value: {
+                success: true,
+                data: null,
+                meta: { timestamp: '2026-01-01T00:00:30.000Z', requestId: 'req_abc123' },
+              },
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error. A stale `since` cursor returns `error.code: "VALIDATION_ERROR"` with ' +
+        '`error.details.code: "STALE_CURSOR"`; an invalid `timeout` or `since` value returns the ' +
+        'same code with a message naming the offending parameter.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            staleCursor: {
+              summary: 'Stale since cursor',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'Replay cursor no longer exists; resync from fromLedger',
+                  details: { code: 'STALE_CURSOR' },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+            invalidTimeout: {
+              summary: 'Invalid timeout',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'timeout must be a positive integer',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '404': errorResponses['404'],
+    '429': {
+      description:
+        'Connection limit exceeded (per IP, per API key, or process-wide). Wait for the number of ' +
+        'seconds in `Retry-After` before re-polling.',
+      headers: {
+        ...commonResponseHeaders,
+        'Retry-After': retryAfterHeader,
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            perIpLimit: {
+              summary: 'Per-IP connection cap reached',
+              value: {
+                success: false,
+                error: {
+                  code: 'TOO_MANY_REQUESTS',
+                  message: 'Too many active long-polling connections from this IP address',
+                  details: {
+                    reason: 'per_ip_limit',
+                    maxConnectionsPerIp: 10,
+                    maxGlobalConnections: 1000,
+                    retryAfterSeconds: 15,
+                  },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/export.jsonld',
+  summary: 'Export a stream as JSON-LD',
+  description:
+    'Returns a single stream as a self-describing JSON-LD `PaymentStream` document ' +
+    '(`application/ld+json`). The body is the raw JSON-LD object — there is no success envelope — ' +
+    'so linked-data processors can consume it directly.\n\n' +
+    '**Context** — the `Link` response header advertises the context document ' +
+    '(`rel="http://www.w3.org/ns/json-ld#context"`), which is also served unauthenticated at ' +
+    '`/ns/v1`. The document `@context` always matches that URI.\n\n' +
+    '**Caching** — `ETag` is a weak entity-tag derived from the stream id and `updated_at`, and ' +
+    '`Last-Modified` is the stream update timestamp. Send `If-None-Match` to receive ' +
+    '`304 Not Modified` with an empty body when the representation is unchanged. `Cache-Control` ' +
+    'is `public, max-age=300, stale-while-revalidate=60` for terminal streams and ' +
+    '`private, no-store` otherwise.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    headers: z.object({
+      'If-None-Match': z.string().optional().openapi({
+        description:
+          'Conditional request header (RFC 7232 §3.2). Accepts `*`, a single entity-tag, or a ' +
+          'comma-separated list; weak comparison is used.',
+        example: 'W/"abc123..."',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description: 'JSON-LD `PaymentStream` document (no success envelope).',
+      headers: {
+        ...commonResponseHeaders,
+        'Content-Type': {
+          description: 'JSON-LD media type.',
+          schema: { type: 'string', example: 'application/ld+json' },
+        },
+        'Link': {
+          description:
+            'Advertises the JSON-LD context document for this representation ' +
+            '(`rel="http://www.w3.org/ns/json-ld#context"`).',
+          schema: {
+            type: 'string',
+            example: `<${FLUXORA_JSONLD_CONTEXT}>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"`,
+          },
+        },
+        'ETag': {
+          description: 'Weak entity-tag derived from the stream id and `updated_at`.',
+          schema: { type: 'string', example: 'W/"abc123..."' },
+        },
+        'Last-Modified': {
+          description: 'Last modification timestamp of the stream.',
+          schema: { type: 'string', format: 'http-date', example: 'Thu, 01 Jan 2026 00:00:00 GMT' },
+        },
+        'Cache-Control': {
+          description:
+            '`public, max-age=300, stale-while-revalidate=60` for terminal streams; ' +
+            '`private, no-store` for mutable ones.',
+          schema: { type: 'string', example: 'public, max-age=300, stale-while-revalidate=60' },
+        },
+      },
+      content: {
+        'application/ld+json': {
+          schema: StreamJsonLd,
+          examples: {
+            activeStream: {
+              summary: 'Active stream as JSON-LD',
+              value: {
+                '@context': FLUXORA_JSONLD_CONTEXT,
+                '@type': 'PaymentStream',
+                '@id': 'https://fluxora.dev/streams/stream-abc123',
+                identifier: 'stream-abc123',
+                sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+                recipient: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+                depositAmount: '1000000.0000000',
+                streamedAmount: '0.0000000',
+                remainingAmount: '1000000.0000000',
+                ratePerSecond: '0.0000116',
+                startTime: 1700000000,
+                endTime: 0,
+                status: 'active',
+                contractId: 'api-created',
+                transactionHash:
+                  '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+              },
+            },
+          },
+        },
+      },
+    },
+    '304': {
+      description:
+        'Not Modified — the `If-None-Match` entity-tag matches the current representation. The ' +
+        'body is empty and the same `ETag` and `Last-Modified` validators are returned.',
+      headers: {
+        ...commonResponseHeaders,
+        'ETag': {
+          description: 'Weak entity-tag of the unchanged representation.',
+          schema: { type: 'string', example: 'W/"abc123..."' },
+        },
+        'Last-Modified': {
+          description: 'Last modification timestamp of the stream.',
+          schema: { type: 'string', format: 'http-date', example: 'Thu, 01 Jan 2026 00:00:00 GMT' },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '404': errorResponses['404'],
     '503': errorResponses['503'],
     '406': errorResponses['406'],
   },
