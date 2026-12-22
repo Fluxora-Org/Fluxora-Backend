@@ -20,6 +20,7 @@ import { assertNetworkMatchesContracts, logActiveStellarConfig } from './stellar
 import { EnvSchema, type ParsedEnv } from './env-schema/schema.js';
 import type { NodeEnv, LogLevel } from './env-schema/types.js';
 import { SECRET_ENV_NAMES } from './env-schema/parsers.js';
+import type { DatabaseSsl } from './databaseSsl.js';
 
 export type { NodeEnv, LogLevel };
 
@@ -45,6 +46,12 @@ export interface Config {
   replicaStatementTimeoutMs: number;
   /** Max queued requests on the replica pool before fast-failing. */
   replicaQueueLimit: number;
+  /** Max queued requests on the primary pool before fast-failing. */
+  poolQueueLimit: number;
+  poolMode: 'session' | 'transaction';
+  databaseSsl: DatabaseSsl;
+  replicaMaxLagSeconds: number;
+  rywPinTtlSeconds: number;
 
   redisUrl: string;
   redisEnabled: boolean;
@@ -375,6 +382,11 @@ function toConfig(env: ParsedEnv): Config {
     statementTimeoutMs: env.STATEMENT_TIMEOUT_MS,
     replicaStatementTimeoutMs: env.REPLICA_STATEMENT_TIMEOUT_MS ?? env.STATEMENT_TIMEOUT_MS,
     replicaQueueLimit: env.REPLICA_QUEUE_LIMIT,
+    poolQueueLimit: env.POOL_QUEUE_LIMIT,
+    poolMode: env.POOL_MODE,
+    databaseSsl: env.DATABASE_SSL,
+    replicaMaxLagSeconds: env.REPLICA_MAX_LAG_SECONDS,
+    rywPinTtlSeconds: env.RYW_PIN_TTL_SECONDS,
 
     redisUrl: env.REDIS_URL,
     redisEnabled: env.REDIS_ENABLED,

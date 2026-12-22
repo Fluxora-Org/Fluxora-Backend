@@ -1,4 +1,6 @@
 import { getRuntimeEnv } from '../config/runtime-env.js';
+import { loadConfig, type Config } from '../config/env-config.js';
+import type { DatabaseSsl } from '../config/databaseSsl.js';
 /**
  * PostgreSQL connection pool for Fluxora Backend.
  *
@@ -138,22 +140,20 @@ export interface PoolConfig {
    * will run without any application-side timeout.
    */
   poolMode?: 'session' | 'transaction';
+  ssl?: DatabaseSsl;
 }
 
-export function resolvePoolConfig(): PoolConfig {
-  const rawMode = getRuntimeEnv().POOL_MODE ?? 'session';
-  const poolMode: 'session' | 'transaction' =
-    rawMode === 'transaction' ? 'transaction' : 'session';
-
+export function resolvePoolConfig(config: Config = loadConfig()): PoolConfig {
   return {
-    connectionString: getRuntimeEnv().DATABASE_URL ?? 'postgresql://localhost/fluxora',
-    min: envInt('DB_POOL_MIN', 2),
-    max: envInt('DB_POOL_MAX', 10),
-    connectionTimeoutMillis: envInt('DB_CONNECTION_TIMEOUT', 5_000),
-    idleTimeoutMillis: envInt('DB_IDLE_TIMEOUT', 30_000),
-    queueLimit: envInt('POOL_QUEUE_LIMIT', 50),
-    statementTimeoutMs: envInt('STATEMENT_TIMEOUT_MS', 5_000),
-    poolMode,
+    connectionString: config.databaseUrl,
+    min: config.databasePoolMin,
+    max: config.databasePoolMax,
+    connectionTimeoutMillis: config.databaseConnectionTimeout,
+    idleTimeoutMillis: config.databaseIdleTimeout,
+    queueLimit: config.poolQueueLimit,
+    statementTimeoutMs: config.statementTimeoutMs,
+    poolMode: config.poolMode,
+    ssl: config.databaseSsl,
   };
 }
 
@@ -222,6 +222,7 @@ export function createPool(config?: PoolConfig): pg.Pool {
     connectionTimeoutMillis: cfg.connectionTimeoutMillis,
     idleTimeoutMillis: cfg.idleTimeoutMillis,
     allowExitOnIdle: false,
+    ...(cfg.ssl !== undefined ? { ssl: cfg.ssl } : {}),
   };
   const pool = new Pool(poolOptions);
 
@@ -307,7 +308,7 @@ export function isSharedPool(pool: pg.Pool): boolean {
  * this flag and adapt accordingly.
  */
 export function isTransactionPoolMode(): boolean {
-  if (!_pool) return (getRuntimeEnv().POOL_MODE === 'transaction');
+  if (!_pool) return resolvePoolConfig().poolMode === 'transaction';
   return ((_pool as pg.Pool & { _poolMode?: string })._poolMode === 'transaction');
 }
 
