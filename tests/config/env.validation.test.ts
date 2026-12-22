@@ -71,6 +71,20 @@ describe('EnvSchema startup validation', () => {
     });
   });
 
+  it('rejects an invalid RPC timeout during startup', async () => {
+    await expect(importEnvWith(validEnv({ RPC_TIMEOUT_MS: 'not-a-timeout' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('RPC_TIMEOUT_MS'),
+    });
+  });
+
+  it('rejects malformed RPC operation deadlines during startup', async () => {
+    await expect(importEnvWith(validEnv({ STELLAR_RPC_OPERATION_DEADLINES: '{not-json' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('STELLAR_RPC_OPERATION_DEADLINES'),
+    });
+  });
+
   it('uses defaults when optional vars are absent', async () => {
     const { loadConfig } = await importEnvWith(validEnv());
 
@@ -88,6 +102,63 @@ describe('EnvSchema startup validation', () => {
     expect(config.tracingTailKeepErrors).toBe(true);
     expect(config.tracingOtelEnabled).toBe(false);
     expect(config.tracingLogEvents).toBe(false);
+    expect(config.poolMode).toBe('session');
+    expect(config.databaseSsl).toBe(false);
+  });
+
+  it('rejects an invalid POOL_MODE', async () => {
+    await expect(importEnvWith(validEnv({ POOL_MODE: 'bogus' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('POOL_MODE'),
+    });
+  });
+
+  it('parses DATABASE_SSL=no-verify into the ssl option', async () => {
+    const { loadConfig } = await importEnvWith(validEnv({ DATABASE_SSL: 'no-verify' }));
+    expect(loadConfig().databaseSsl).toEqual({ rejectUnauthorized: false });
+  });
+
+  it('defaults SHUTDOWN_TIMEOUT_MS to 30000 when unset', async () => {
+    const { loadConfig } = await importEnvWith(validEnv());
+
+    const config = loadConfig();
+
+    expect(config.shutdownTimeoutMs).toBe(30_000);
+  });
+
+  it('honours an explicit SHUTDOWN_TIMEOUT_MS', async () => {
+    const { loadConfig } = await importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '45000' }));
+
+    const config = loadConfig();
+
+    expect(config.shutdownTimeoutMs).toBe(45_000);
+  });
+
+  it('accepts the SHUTDOWN_TIMEOUT_MS boundary values', async () => {
+    const low = await importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '1000' }));
+    expect(low.loadConfig().shutdownTimeoutMs).toBe(1_000);
+
+    const high = await importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '300000' }));
+    expect(high.loadConfig().shutdownTimeoutMs).toBe(300_000);
+  });
+
+  it('rejects SHUTDOWN_TIMEOUT_MS values outside 1000-300000', async () => {
+    await expect(importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '999' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('SHUTDOWN_TIMEOUT_MS'),
+    });
+
+    await expect(importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '300001' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('SHUTDOWN_TIMEOUT_MS'),
+    });
+  });
+
+  it('rejects a non-numeric SHUTDOWN_TIMEOUT_MS', async () => {
+    await expect(importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '30s' }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining('SHUTDOWN_TIMEOUT_MS'),
+    });
   });
 
   it('does not include secret values in validation messages', async () => {

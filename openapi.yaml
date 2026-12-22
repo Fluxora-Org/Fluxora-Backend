@@ -1,7 +1,8 @@
 openapi: 3.1.0
 info:
   title: Fluxora HTTP API
-  version: 0.1.0
+  version: 1.0.0
+  version: 0.2.0
   description: |
     Fluxora Backend: Off-chain companion to the streaming contract.
 
@@ -211,6 +212,7 @@ paths:
         - Streams
       security:
         - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: Idempotency-Key
           in: header
@@ -420,7 +422,7 @@ paths:
         - name: streamId
           in: path
           required: true
-          description: Stream identifier (format: stream-{timestamp}-{random})
+          description: 'Stream identifier (format: stream-{timestamp}-{random})'
           schema:
             type: string
       responses:
@@ -438,6 +440,58 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
           description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Cancel a stream
+      description: >-
+        Cancels an active or paused stream. Accepts either a Bearer JWT or an
+        X-API-Key with the `streams:write` scope; sending both headers returns
+        `400 AMBIGUOUS_CREDENTIALS`.
+      operationId: cancelStream
+      tags:
+        - Streams
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: 'Stream identifier (format: stream-{timestamp}-{random})'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Stream cancelled
+        '400':
+          description: Ambiguous credentials (both Bearer JWT and X-API-Key provided)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (missing streams:write scope)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Invalid state transition
           content:
             application/json:
               schema:
@@ -575,6 +629,197 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/streams/{streamId}/status:
+    patch:
+      summary: Update stream status
+      operationId: updateStreamStatus
+      tags:
+        - Streams
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: Stream identifier
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - status
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - active
+                    - paused
+                    - completed
+                    - cancelled
+                  description: Target lifecycle status for the stream.
+      responses:
+        '200':
+          description: Stream status updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamUpdateResponse'
+        '400':
+          description: Invalid status value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transition not permitted by state machine
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/policy:
+    get:
+      summary: Retrieve the PII policy document
+      operationId: getPrivacyPolicy
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Full PII policy document with field classifications and retention schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  service:
+                    type: string
+                  version:
+                    type: string
+                  piiPolicy:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/retention:
+    get:
+      summary: Retrieve the data retention schedule
+      operationId: getPrivacyRetention
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Data retention schedule for all persisted data classes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retentionSchedule:
+                    type: object
+                  legalHold:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/consent:
+    put:
+      summary: Record or update user privacy consent
+      operationId: putPrivacyConsent
+      tags:
+        - Privacy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - address
+                - analytics_optout
+                - marketing_optout
+                - biometric_processing_consent
+              properties:
+                address:
+                  type: string
+                  description: Stellar public key identifying the user.
+                  pattern: '^G[A-Z2-7]{55}$'
+                analytics_optout:
+                  type: boolean
+                  description: Whether the user has opted out of analytics.
+                marketing_optout:
+                  type: boolean
+                  description: Whether the user has opted out of marketing.
+                biometric_processing_consent:
+                  type: boolean
+                  description: Whether the user consents to biometric processing.
+      responses:
+        '200':
+          description: Consent record upserted successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid request body or Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/consent/{address}:
+    get:
+      summary: Fetch a user's current privacy consent record
+      operationId: getPrivacyConsent
+      tags:
+        - Privacy
+      parameters:
+        - name: address
+          in: path
+          required: true
+          description: Stellar public key of the user whose consent record to retrieve.
+          schema:
+            type: string
+            pattern: '^G[A-Z2-7]{55}$'
+      responses:
+        '200':
+          description: User consent record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Consent record not found for this address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /internal/indexer/sync:
     post:
       summary: Trigger indexer synchronization
@@ -686,6 +931,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: Insufficient permissions (indexer:replay required)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Replay operation already in progress
           content:
             application/json:
               schema:
@@ -812,6 +1063,46 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
 components:
+  responses:
+    RateLimitExceeded:
+      description: |
+        The client has exceeded the per-endpoint rate limit. The response
+        includes X-RateLimit-Limit, X-RateLimit-Remaining, and
+        X-RateLimit-Reset on every response (including this one), and
+        Retry-After on this 429 specifically. The body carries the
+        machine-readable error code RATE_LIMIT_EXCEEDED.
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+        X-RateLimit-Reset:
+          $ref: '#/components/headers/X-RateLimit-Reset'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  headers:
+    X-RateLimit-Limit:
+      description: Configured request cap for the current window.
+      schema: { type: string, pattern: '^\d+$' }
+      example: "100"
+    X-RateLimit-Remaining:
+      description: Requests remaining before the client is rejected.
+      schema: { type: string, pattern: '^\d+$' }
+      example: "99"
+    X-RateLimit-Reset:
+      description: Unix epoch (seconds) at which the current window resets.
+      schema: { type: string, pattern: '^\d+$' }
+      example: "1717000060"
+    Retry-After:
+      description: |
+        Seconds the client must wait before retrying. Emitted only on a 429
+        response. Conforms to RFC 6585.
+      schema: { type: string, pattern: '^\d+$' }
+      example: "42"
   schemas:
     ResponseMeta:
       type: object
@@ -827,6 +1118,20 @@ components:
           type: string
           description: Opaque request identifier for log correlation
           example: 550e8400-e29b-41d4-a716-446655440000
+
+    SuccessResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data: {}
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
 
     RootResponse:
       type: object
@@ -1164,6 +1469,67 @@ components:
         meta:
           $ref: '#/components/schemas/ResponseMeta'
 
+    StreamUpdateResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: '#/components/schemas/Stream'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
+    PrivacyConsent:
+      type: object
+      description: A user's stored privacy consent preferences.
+      required:
+        - analytics_optout
+        - marketing_optout
+        - biometric_processing_consent
+      properties:
+        analytics_optout:
+          type: boolean
+          description: Whether the user has opted out of analytics.
+        marketing_optout:
+          type: boolean
+          description: Whether the user has opted out of marketing.
+        biometric_processing_consent:
+          type: boolean
+          description: Whether the user consents to biometric processing.
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was first created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was last updated.
+
+    PrivacyConsentResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          type: object
+          required:
+            - consent
+          properties:
+            consent:
+              $ref: '#/components/schemas/PrivacyConsent'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
     AcceptedResponse:
       type: object
       required:
@@ -1336,6 +1702,60 @@ components:
                 - SERVICE_UNAVAILABLE
                 - INTERNAL_ERROR
                 - DECIMAL_ERROR
+                - UNSUPPORTED_MEDIA_TYPE
+                - GATEWAY_TIMEOUT
+                - NOT_ACCEPTABLE
+                - PERSISTED_QUERY_INVALID
+                - PERSISTED_QUERY_UNSUPPORTED_VERSION
+                - PERSISTED_QUERY_INVALID_HASH
+                - PERSISTED_QUERY_HASH_MISMATCH
+                - PERSISTED_QUERY_NOT_FOUND
+                - GRAPHQL_PARSE_ERROR
+                - FEATURE_FLAG_DISABLED
+                - CONFIGURATION_ERROR
+                - RESTORE_ERROR
+                - PERSISTENCE_ERROR
+                - API_KEY_ERROR
+                - DIAGNOSTICS_ERROR
+                - SERVICE_SHUTTING_DOWN
+                - HEALTH_CHECK_ERROR
+                - CONSUMER_SUSPENDED
+                - ENTRY_ALREADY_REPLAYED
+                - INVALID_REQUEST
+                - QUEUE_ERROR
+                - INVALID_DELIVERY_ID
+                - DELIVERY_NOT_FOUND
+                - INVALID_PAGINATION
+                - INVALID_OUTBOX_FILTER
+                - INVALID_RETRY_REQUEST
+                - DLQ_ITEM_NOT_FOUND
+                - DLQ_PROCESS_ERROR
+                - DLQ_RETRY_ERROR
+                - INVALID_ENDPOINT_URL
+                - OUTBOX_PROCESSING_ERROR
+                - INVALID_CLEANUP_REQUEST
+                - CLEANUP_ERROR
+                - CORS_ORIGIN_DENIED
+                - RATE_LIMIT_EXCEEDED
+                - INVALID_ADDRESS
+                - ERASURE_FAILED
+                - INTERNAL_CALLER_ADDRESS_MISSING
+                - unsupported_media_type
+                - payload_too_large
+                - invalid_encoding
+                - payload_too_deep
+                - invalid_json
+                - missing_secret
+                - missing_delivery_id
+                - missing_timestamp
+                - missing_signature
+                - invalid_timestamp
+                - timestamp_outside_tolerance
+                - previous_secret_expired
+                - signature_mismatch
+                - duplicate_delivery
+                - UNSUPPORTED_VERSION
+                - IDEMPOTENCY_CONFLICT
               example: VALIDATION_ERROR
             message:
               type: string
@@ -1357,6 +1777,15 @@ components:
       description: |
         JWT token for authentication. Include in Authorization header:
         Authorization: Bearer <token>
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Server-to-server API key for authentication. Include in X-API-Key header:
+        X-API-Key: flx_<key>
+        Do not send both Authorization: Bearer and X-API-Key on the same request
+        (stream write endpoints reject mixed credentials with 400 AMBIGUOUS_CREDENTIALS).
     AdminAuth:
       type: http
       scheme: bearer
@@ -1374,3 +1803,73 @@ tags:
     description: Stream creation, retrieval, and listing
   - name: Internal
     description: Internal endpoints for workers and administrators
+
+# ===========================================================================
+# Rate-limit documentation (issue #1474)
+#
+# The authoritative source of these values is:
+#   - src/config/rateLimits.ts         (ROUTE_BUDGETS, DEFAULT_*_CONFIG)
+#   - src/types/rateLimit.ts           (RATE_LIMIT_HEADERS)
+#
+# tests/openapi.rateLimit.drift.test.ts asserts these values match the
+# constants at build time. If you change a limit in code, this file and
+# that test must be updated together — the test will fail otherwise.
+#
+# Tiers (default, per-request-path when no route budget matches)
+# ---------------------------------------------------------------------------
+x-rate-limits:
+  tiers:
+    ip:
+      windowSeconds: 60
+      max: 100
+      source: DEFAULT_IP_CONFIG
+    apiKey:
+      windowSeconds: 60
+      max: 500
+      source: DEFAULT_APIKEY_CONFIG
+    admin:
+      windowSeconds: 60
+      max: 2000
+      source: DEFAULT_ADMIN_CONFIG
+
+  # Per-route budgets override the tier default. `baseLimit` applies to all
+  # methods; `writeLimit` applies to POST/PUT/PATCH/DELETE (must be <=
+  # baseLimit unless both are 0). `exempt: true` means the route is not
+  # rate limited.
+  routeBudgets:
+    - path: /api/streams
+      baseLimit: 100
+      writeLimit: 20
+      exempt: false
+    - path: /api/auth
+      baseLimit: 50
+      writeLimit: 10
+      exempt: false
+    - path: /api/streams/:id
+      baseLimit: 30
+      writeLimit: 5
+      exempt: false
+    - path: /api/privacy/consent
+      baseLimit: 10
+      writeLimit: 10
+      exempt: false
+    - path: /api/privacy/erasure/:recipientAddress
+      baseLimit: 5
+      writeLimit: 5
+      exempt: false
+    - path: /api/admin
+      baseLimit: 50
+      writeLimit: 10
+      exempt: false
+    - path: /internal/indexer
+      baseLimit: 1000
+      writeLimit: 100
+      exempt: false
+    - path: /metrics
+      baseLimit: 0
+      writeLimit: 0
+      exempt: true
+    - path: /health
+      baseLimit: 0
+      writeLimit: 0
+      exempt: true

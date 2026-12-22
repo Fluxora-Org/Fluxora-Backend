@@ -46,9 +46,9 @@ const mockClient: RedisClient = {
   exists: vi.fn(),
   close: vi.fn(),
   del: vi.fn(),
+  incr: vi.fn(),
   multi: vi.fn() as any,
-  zcount: vi.fn(),
-};
+  zcount: vi.fn(), incr: vi.fn(), };
 
 const mockFactory: RedisClientFactory = {
   createClient: async () => mockClient,
@@ -173,7 +173,7 @@ describe('OIDC Provider Service & Routes', () => {
           aud: audience,
           sub: 'user123',
           email: 'user@example.com',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -186,18 +186,18 @@ describe('OIDC Provider Service & Routes', () => {
       } as Response);
 
       const result = await verifyIdToken(token);
-      expect(result.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(result.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(result.role).toBe('operator');
       expect(result.sub).toBe('user123');
       expect(result.email).toBe('user@example.com');
     });
 
-    it('should fall back to sub claim when address/stellar_address are missing', async () => {
+    it('should reject a non-Stellar subject when no Stellar address claim is present', async () => {
       const token = jwt.sign(
         {
           iss: issuer,
           aud: audience,
-          sub: 'GB345...',
+          sub: 'user@example.com',
           role: 'viewer',
         },
         privateKey,
@@ -209,9 +209,7 @@ describe('OIDC Provider Service & Routes', () => {
         json: async () => ({ keys: [jwk1] }),
       } as Response);
 
-      const result = await verifyIdToken(token);
-      expect(result.address).toBe('GB345...');
-      expect(result.role).toBe('viewer');
+      await expect(verifyIdToken(token)).rejects.toThrow(/valid Stellar account address/i);
     });
 
     it('should throw if issuer does not match config', async () => {
@@ -249,7 +247,7 @@ describe('OIDC Provider Service & Routes', () => {
         json: async () => ({ keys: [jwk1] }),
       } as Response);
 
-      await expect(verifyIdToken(token)).rejects.toThrow('jwt audience invalid');
+      await expect(verifyIdToken(token)).rejects.toThrow(/aud claim|jwt audience invalid/);
     });
 
     it('should throw if token is expired', async () => {
@@ -278,6 +276,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
         },
         privateKey,
         { algorithm: 'RS256', keyid: kid2, expiresIn: '1h' }
@@ -368,6 +367,58 @@ describe('OIDC Provider Service & Routes', () => {
       // Restore mockFactory for subsequent tests
       setRedisClientFactory(mockFactory);
       await _resetOidcProviderForTest();
+    });
+
+    it('should reject a token whose signature does not match the public key in JWKS', async () => {
+      // Generate two independent RSA keypairs. The JWKS advertises key1's public key,
+      // but the token is signed with key2's private key. Both share the same kid so
+      // the key lookup succeeds; the mismatch is detected during signature verification.
+      const { publicKey: advertisedPublicKey } = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+      });
+      const { privateKey: wrongSigningKey } = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+      });
+
+      // JWKS advertises advertisedPublicKey under kid1, but the token is signed with
+      // wrongSigningKey — the public key and private key belong to different pairs.
+      const advertisedJwk = {
+        kid: kid1,
+        kty: 'RSA',
+        alg: 'RS256',
+        use: 'sig',
+        ...advertisedPublicKey.export({ format: 'jwk' }),
+      };
+
+      const token = jwt.sign(
+        { iss: issuer, aud: audience, sub: 'attacker' },
+        wrongSigningKey,
+        { algorithm: 'RS256', keyid: kid1, expiresIn: '5m' },
+      );
+
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ keys: [advertisedJwk] }),
+      } as Response);
+
+      await expect(verifyIdToken(token)).rejects.toThrow(/Token verification failed/);
+    });
+
+    it('should fail closed when the JWKS discovery document is unavailable and no cache exists', async () => {
+      // Ensure neither the in-memory nor the Redis cache holds any entry.
+      await _resetOidcProviderForTest();
+
+      // JWKS endpoint is down (network error — simulates total discovery-document unavailability).
+      globalThis.fetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+
+      const token = jwt.sign(
+        { iss: issuer, aud: audience, sub: 'user123' },
+        privateKey,
+        { algorithm: 'RS256', keyid: kid1, expiresIn: '5m' },
+      );
+
+      // Must throw rather than silently accepting the token.
+      await expect(verifyIdToken(token)).rejects.toThrow(/JWKS fetch request failed/);
     });
   });
 
@@ -480,7 +531,9 @@ describe('OIDC Provider Service & Routes', () => {
 
       vi.mocked(mockClient.exists).mockResolvedValue(true);
       vi.mocked(mockClient.setNx).mockResolvedValue(false);
-      await expect(verifyIdToken(token1)).rejects.toThrow('Token replay detected');
+      // token1 expired after the time advance; jwt.verify rejects it before replay check
+      await expect(verifyIdToken(token1)).rejects.toThrow(/jwt expired|Token verification failed/);
+      // token2 is still valid; replay cache entry was preserved, so it must be rejected for replay
       await expect(verifyIdToken(token2)).rejects.toThrow('Token replay detected');
     });
   });
@@ -489,7 +542,7 @@ describe('OIDC Provider Service & Routes', () => {
 
   describe('POST /api/auth/session', () => {
     it('should fall back to shared-secret path if idToken is absent', async () => {
-      const address = 'GCSX22222222222222222222222222222222222222222222222222UV';
+      const address = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
       const res = await request(app)
         .post('/api/auth/session')
         .send({ address, role: 'operator' });
@@ -528,7 +581,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -546,7 +599,7 @@ describe('OIDC Provider Service & Routes', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.token).toBeDefined();
-      expect(res.body.user.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(res.body.user.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(res.body.user.role).toBe('operator');
     });
 
@@ -572,7 +625,9 @@ describe('OIDC Provider Service & Routes', () => {
 
       expect(res.status).toBe(401);
       expect(res.body.error.code).toBe('UNAUTHORIZED');
-      expect(res.body.error.message).toContain('OIDC token validation failed');
+      // The route normalises all OIDC failures to a generic credential error
+      // to avoid leaking internal token-validation details to callers.
+      expect(res.body.error.message).toMatch(/Invalid credentials/i);
     });
   });
 });

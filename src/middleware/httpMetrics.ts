@@ -1,19 +1,20 @@
 import type { Request, Response, NextFunction } from 'express';
 import { httpRequestsTotal, httpRequestDurationSeconds } from '../metrics.js';
+import { sanitizeMetricLabels } from '../pii/secretPatterns.js';
+import { normalizeRouteLabel } from '../metrics/cardinality.js';
+
+/** Single label for requests that never matched an Express route. */
+export const UNMATCHED_ROUTE = 'unmatched';
 
 /**
- * Normalise the matched route so cardinality stays bounded.
- * Falls back to the raw path only when no Express route was matched,
- * which keeps the label set predictable for Prometheus.
+ * Resolve a bounded Prometheus route label from the matched route template or,
+ * for unmatched requests, the original URL path.
  */
 export function resolveRoute(req: Request): string {
   const raw = req.route?.path
-    ? `${req.baseUrl}${req.route.path}`
-    : (req.originalUrl.split('?')[0] ?? req.originalUrl);
-
-  // Collapse trailing slash to keep label cardinality predictable,
-  // but preserve the bare root path "/".
-  return raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+    ? `${req.baseUrl ?? ''}${req.route.path}`
+    : req.originalUrl;
+  return raw ? normalizeRouteLabel(raw) : UNMATCHED_ROUTE;
 }
 
 /**
@@ -34,11 +35,12 @@ export function httpMetrics(req: Request, res: Response, next: NextFunction): vo
     const durationSec = durationNs / 1e9;
 
     const route = resolveRoute(req);
-    const labels = {
+    // Defence-in-depth: never let secret-shaped values become Prometheus labels.
+    const labels = sanitizeMetricLabels({
       method: req.method,
       route,
       status_code: String(res.statusCode),
-    };
+    });
 
     httpRequestsTotal.inc(labels);
     httpRequestDurationSeconds.observe(labels, durationSec);

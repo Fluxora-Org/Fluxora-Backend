@@ -11,8 +11,12 @@ import { calculateNextRetryTime, shouldRetry, resolveCircuitBreakerDeferral, cou
 import type { WebhookCircuitBreakerStore, CircuitBreakerPolicy } from '../redis/webhookCircuitBreakerStore.js';
 import { getWebhookCircuitBreakerStore } from '../redis/webhookCircuitBreakerStore.js';
 import type { EnhancedRetryPolicy } from './retry.js';
-import { validateWebhookTarget, WebhookTargetValidationError } from './ssrfGuard.js';
+import { validateWebhookIPAddress, validateWebhookTarget, WebhookTargetValidationError } from './ssrfGuard.js';
 import { getConfig } from '../config/env.js';
+import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
+import type { IncomingMessage, RequestOptions } from 'node:http';
 
 export interface WebhookDispatchOptions {
   url: string;
@@ -33,6 +37,160 @@ export interface WebhookDispatchResult {
   nextRetryAt?: number;
   shouldRetry: boolean;
 }
+
+interface WebhookHttpResponse {
+  status: number;
+  statusText: string;
+  ok: boolean;
+  headers: Headers;
+}
+
+
+type FetchRedirectOptions = Omit<RequestInit, 'redirect'>;
+
+function webhookAllowlist(): string[] | undefined {
+  try {
+    return getConfig().webhookAllowedHosts;
+  } catch {
+    // Config not initialized, proceed without allowlist.
+    return undefined;
+  }
+}
+
+/**
+ * Follow redirects for fetch-based webhook operations.
+ *
+ * The initial URL is validated by the caller. Every redirect is resolved
+ * against the URL that produced it and validated before the next fetch, so
+ * validation and delivery cannot drift into separate SSRF policies.
+ */
+async function followFetchRedirects(
+  initialUrl: string,
+  requestOptions: FetchRedirectOptions,
+  maxRedirects = 1,
+  operation = 'webhook request',
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  let redirectCount = 0;
+  const allowlist = webhookAllowlist();
+
+  while (true) {
+    const response = await fetch(currentUrl, {
+      ...requestOptions,
+      redirect: 'manual',
+    });
+
+    if (response.status < 300 || response.status >= 400) {
+      return response;
+    }
+
+    const locationHeader = response.headers.get('Location');
+    if (!locationHeader) {
+      return response;
+    }
+
+    if (redirectCount >= maxRedirects) {
+      logger.error(`Too many redirects during ${operation}`);
+      throw new Error('Too many redirects');
+    }
+
+    const redirectUrl = new URL(locationHeader, currentUrl).toString();
+    try {
+      await validateWebhookTarget(redirectUrl, { allowlist });
+    } catch (error) {
+      if (error instanceof WebhookTargetValidationError) {
+        logger.error(`Redirect target rejected by SSRF guard during ${operation}`);
+      }
+      throw error;
+    }
+
+    currentUrl = redirectUrl;
+    redirectCount++;
+  }
+}
+
+/**
+ * Coerce a validation failure into the `ErrnoException` shape Node's `lookup`
+ * contract requires, so the socket layer reports it as a connect error rather
+ * than crashing on an unexpected value.
+ */
+function asLookupError(validationError: unknown): NodeJS.ErrnoException {
+  return validationError instanceof Error
+    ? (validationError as NodeJS.ErrnoException)
+    : new WebhookTargetValidationError('Resolved webhook address was rejected');
+}
+
+/**
+ * Resolve immediately before socket creation and hand Node the validated IP.
+ * Returning the address prevents the HTTP client from performing a second DNS
+ * lookup that could receive a rebinding answer.
+ *
+ * Node's `lookup` contract depends on `options.all`. With Happy Eyeballs
+ * (`autoSelectFamily`, the default since Node 20) the socket layer sets
+ * `all: true` and expects an *array* of `{ address, family }` records; without
+ * it a single `(address, family)` pair. Answering the wrong shape makes every
+ * delivery fail with `Invalid IP address: undefined` before a socket is even
+ * created, so the request is issued in the shape the caller asked for and the
+ * answer is returned in that same shape.
+ *
+ * In the `all: true` case *every* resolved address is validated, not just the
+ * first: the connect path picks whichever it likes, so failing closed on the
+ * whole set is what stops a private/loopback/link-local record from being
+ * selected behind a benign first answer.
+ *
+ * @internal exported so the `all: true` contract can be asserted directly
+ * rather than inferred from a socket that fails to open.
+ */
+export const lookupWebhookTarget: https.RequestOptions['lookup'] = (
+  hostname: string,
+  options: dns.LookupOptions,
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    address: string | dns.LookupAddress[],
+    family?: number,
+  ) => void,
+): void => {
+  const wantsAll = typeof options === 'object' && options !== null && options.all === true;
+  const family =
+    typeof options === 'number'
+      ? options
+      : options !== null && typeof options === 'object'
+        ? options.family
+        : undefined;
+
+  if (wantsAll) {
+    dns.lookup(hostname, { family, all: true }, (error, addresses) => {
+      if (error) {
+        callback(error, []);
+        return;
+      }
+      try {
+        for (const { address } of addresses) {
+          validateWebhookIPAddress(address);
+        }
+      } catch (validationError) {
+        callback(asLookupError(validationError), []);
+        return;
+      }
+      callback(null, addresses);
+    });
+    return;
+  }
+
+  dns.lookup(hostname, { family, all: false }, (error, address, resolvedFamily) => {
+    if (error) {
+      callback(error, '', resolvedFamily);
+      return;
+    }
+    try {
+      validateWebhookIPAddress(address);
+    } catch (validationError) {
+      callback(asLookupError(validationError), address, resolvedFamily);
+      return;
+    }
+    callback(null, address, resolvedFamily);
+  });
+};
 
 /**
  * Enhanced webhook dispatcher with durable delivery and proper error handling
@@ -264,27 +422,17 @@ export class WebhookDispatcher {
    */
   private async followRedirects(
     initialUrl: string,
-    requestOptions: Omit<RequestInit, 'redirect'>,
+    requestOptions: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal },
     deliveryId: string,
     eventType: string,
     maxRedirects: number = 1,
-  ): Promise<Response> {
+  ): Promise<WebhookHttpResponse> {
     let currentUrl = initialUrl;
     let redirectCount = 0;
-    let allowlist: string[] | undefined;
-
-    try {
-      const config = getConfig();
-      allowlist = config.webhookAllowedHosts;
-    } catch {
-      // Config not initialized, proceed without allowlist
-    }
+    const allowlist = webhookAllowlist();
 
     while (true) {
-      const response = await fetch(currentUrl, {
-        ...requestOptions,
-        redirect: 'manual',
-      });
+      const response = await this.sendWebhookHttpRequest(currentUrl, requestOptions);
 
       if (response.status >= 300 && response.status < 400) {
         const locationHeader = response.headers.get('Location');
@@ -329,6 +477,48 @@ export class WebhookDispatcher {
     }
   }
 
+  private async sendWebhookHttpRequest(
+    url: string,
+    requestOptions: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal },
+  ): Promise<WebhookHttpResponse> {
+    const parsedUrl = new URL(url);
+    return new Promise((resolve, reject) => {
+      const options: RequestOptions = {
+        method: requestOptions.method,
+        headers: requestOptions.headers,
+        lookup: lookupWebhookTarget as RequestOptions['lookup'],
+        signal: requestOptions.signal,
+      };
+      const handleResponse = (response: IncomingMessage) => {
+        // The dispatcher intentionally ignores webhook response bodies. Drain
+        // them so the connection can be reused while preserving the response
+        // metadata consumed by dispatch().
+        response.resume();
+        const status = response.statusCode ?? 0;
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (typeof value === 'string') {
+            headers.set(name, value);
+          } else if (Array.isArray(value)) {
+            headers.set(name, value.join(', '));
+          }
+        }
+        resolve({
+          status,
+          statusText: response.statusMessage ?? '',
+          ok: status >= 200 && status < 300,
+          headers,
+        });
+      };
+      const request = parsedUrl.protocol === 'https:'
+        ? https.request(parsedUrl, options, handleResponse)
+        : http.request(parsedUrl, options, handleResponse);
+
+      request.once('error', reject);
+      request.end(requestOptions.body);
+    });
+  }
+
   /**
    * Send HTTP request to webhook endpoint.
    *
@@ -343,7 +533,7 @@ export class WebhookDispatcher {
     timestamp: string,
     signature: string,
     correlationId?: string,
-  ): Promise<Response> {
+  ): Promise<WebhookHttpResponse> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(new DOMException('Webhook delivery timeout', 'TimeoutError')), this.policy.timeoutMs);
 
@@ -393,61 +583,6 @@ export class WebhookDispatcher {
   }
 
   /**
-   * Follow redirects for validation requests.
-   */
-  private async followValidationRedirects(
-    initialUrl: string,
-    maxRedirects: number = 1,
-  ): Promise<Response> {
-    let currentUrl = initialUrl;
-    let redirectCount = 0;
-    let allowlist: string[] | undefined;
-
-    try {
-      const config = getConfig();
-      allowlist = config.webhookAllowedHosts;
-    } catch {
-      // Config not initialized, proceed without allowlist
-    }
-
-    while (true) {
-      const response = await fetch(currentUrl, {
-        method: 'HEAD',
-        redirect: 'manual',
-      });
-
-      if (response.status >= 300 && response.status < 400) {
-        const locationHeader = response.headers.get('Location');
-        if (!locationHeader) {
-          return response;
-        }
-
-        if (redirectCount >= maxRedirects) {
-          logger.error('Too many redirects during endpoint validation');
-          throw new Error('Too many redirects');
-        }
-
-        const redirectUrl = new URL(locationHeader, currentUrl).toString();
-        try {
-          await validateWebhookTarget(redirectUrl, { allowlist });
-          currentUrl = redirectUrl;
-        } catch (error) {
-          if (error instanceof WebhookTargetValidationError) {
-            logger.error('Redirect target rejected by SSRF guard during validation');
-            throw error;
-          }
-          throw error;
-        }
-
-        redirectCount++;
-        continue;
-      }
-
-      return response;
-    }
-  }
-
-  /**
    * Validate webhook endpoint reachability.
    *
    * Validation failures are logged without URL or exception text metadata to
@@ -458,7 +593,7 @@ export class WebhookDispatcher {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout for validation
 
-      const response = await this.followValidationRedirects(url);
+      const response = await followFetchRedirects(url, { method: 'HEAD' }, 1, 'endpoint validation');
 
       clearTimeout(timeoutId);
       return response.status < 500; // Accept any non-server-error status
@@ -495,74 +630,10 @@ export interface SimpleWebhookDispatch {
   ledger?: number;
 }
 
-/**
- * Follow redirects for the dispatchWebhook convenience function.
- */
-async function followDispatchWebhookRedirects(
-  initialUrl: string,
-  requestOptions: Omit<RequestInit, 'redirect'>,
-  maxRedirects: number = 1,
-): Promise<Response> {
-  let currentUrl = initialUrl;
-  let redirectCount = 0;
-  let allowlist: string[] | undefined;
-
-  try {
-    const config = getConfig();
-    allowlist = config.webhookAllowedHosts;
-  } catch {
-    // Config not initialized, proceed without allowlist
-  }
-
-  while (true) {
-    const response = await fetch(currentUrl, {
-      ...requestOptions,
-      redirect: 'manual',
-    });
-
-    if (response.status >= 300 && response.status < 400) {
-      const locationHeader = response.headers.get('Location');
-      if (!locationHeader) {
-        return response;
-      }
-
-      if (redirectCount >= maxRedirects) {
-        logger.error('Too many redirects during webhook dispatch');
-        throw new Error('Too many redirects');
-      }
-
-      const redirectUrl = new URL(locationHeader, currentUrl).toString();
-      try {
-        await validateWebhookTarget(redirectUrl, { allowlist });
-        currentUrl = redirectUrl;
-      } catch (error) {
-        if (error instanceof WebhookTargetValidationError) {
-          logger.error('Redirect target rejected by SSRF guard during webhook dispatch', undefined, {
-            reason: error.message,
-          });
-          throw error;
-        }
-        throw error;
-      }
-
-      redirectCount++;
-      continue;
-    }
-
-    return response;
-  }
-}
-
 export async function dispatchWebhook(opts: SimpleWebhookDispatch): Promise<void> {
   // Validate webhook target for SSRF protection before any network call
   try {
-    let allowlist: string[] | undefined;
-    try {
-      const config = getConfig();
-      allowlist = config.webhookAllowedHosts;
-    } catch {
-      // Config not initialized, proceed without allowlist
-    }
+    const allowlist = webhookAllowlist();
     await validateWebhookTarget(opts.url, {
       allowlist,
     });
@@ -582,7 +653,7 @@ export async function dispatchWebhook(opts: SimpleWebhookDispatch): Promise<void
   if (typeof opts.ledger === 'number') {
     const [{ webhookDeliveriesSuppressedTotal }, { isLedgerRolledBack }] = await Promise.all([
       import('../metrics/businessMetrics.js'),
-      import('../indexer/service.js'),
+      import('../indexer/ingestion.js'),
     ]);
     if (isLedgerRolledBack(opts.ledger)) {
       // Increment suppressed counter with outcome label
@@ -601,7 +672,7 @@ export async function dispatchWebhook(opts: SimpleWebhookDispatch): Promise<void
   const timeoutId = setTimeout(() => controller.abort(new DOMException('Webhook delivery timeout', 'TimeoutError')), timeoutMs);
 
   try {
-    await fetch(opts.url, {
+    await followFetchRedirects(opts.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -611,7 +682,7 @@ export async function dispatchWebhook(opts: SimpleWebhookDispatch): Promise<void
       },
       body: payloadStr,
       signal: controller.signal,
-    });
+    }, 1, 'webhook dispatch');
   } finally {
     clearTimeout(timeoutId);
   }

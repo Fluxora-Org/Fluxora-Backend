@@ -10,6 +10,23 @@ import {
   extendZodWithOpenApi,
 } from '@asteasolutions/zod-to-openapi';
 import { ApiKeyCreatedSchema as _ApiKeyCreatedBase } from '../lib/apiKey.js';
+import { Permission } from '../middleware/permissions.js';
+import { API_STREAM_STATUSES } from '../streams/status.js';
+import { FLUXORA_JSONLD_CONTEXT } from '../serialization/jsonld.js';
+import {
+  ContractEventSchema as SharedContractEventSchema,
+  ReplayProgressSchema as SharedReplayProgressSchema,
+  ReplayCursorSchema as SharedReplayCursorSchema,
+  ReplayRequestSchema as SharedReplayRequestSchema,
+} from '../types/index.js';
+import {
+  DEFAULT_PAGE_LIMIT,
+  MAX_PAGE_LIMIT,
+  MIN_PAGE_LIMIT,
+  MAX_CURSOR_LENGTH,
+} from '../validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../validation/stellarAddress.js';
+import { PrivacyConsentSchema, RevokeRequestSchema } from '../validation/schemas.js';
 
 extendZodWithOpenApi(z);
 
@@ -47,6 +64,34 @@ export const registry = new OpenAPIRegistry();
 
 // ── Shared schemas ────────────────────────────────────────────────────────────
 
+export const SharedContractEventOpenApiSchema = registry.register(
+  'ContractEvent',
+  SharedContractEventSchema.openapi({
+    description: 'Contract event structure derived from shared type',
+  })
+);
+
+export const ReplayProgressOpenApiSchema = registry.register(
+  'ReplayProgress',
+  SharedReplayProgressSchema.openapi({
+    description: 'Replay progress tracking snapshot derived from shared type',
+  })
+);
+
+export const ReplayCursorOpenApiSchema = registry.register(
+  'ReplayCursor',
+  SharedReplayCursorSchema.openapi({
+    description: 'Durable DB-backed replay cursor derived from shared type',
+  })
+);
+
+export const ReplayRequestOpenApiSchema = registry.register(
+  'ReplayRequest',
+  SharedReplayRequestSchema.openapi({
+    description: 'Replay request parameters derived from shared type',
+  })
+);
+
 const DecimalString = registry.register(
   'DecimalString',
   z.string().openapi({ example: '1000000.0000000', description: 'Decimal string amount' })
@@ -57,14 +102,14 @@ const StellarAddress = registry.register(
   z
     .string()
     .openapi({
-      example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+      example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       description: 'Stellar public key (G…)',
     })
 );
 
 const StreamStatus = registry.register(
   'StreamStatus',
-  z.enum(['active', 'paused', 'completed', 'cancelled']).openapi({ example: 'active' })
+  z.enum(API_STREAM_STATUSES).openapi({ example: 'active' })
 );
 
 const StreamObject = registry.register(
@@ -143,7 +188,7 @@ const WebSocketSubscriptionFilter = registry.register(
     })
 );
 
-const WebSocketSubscribeMessage = registry.register(
+registry.register(
   'WebSocketSubscribeMessage',
   z
     .object({
@@ -179,7 +224,7 @@ const WebSocketSubscribeMessage = registry.register(
     })
 );
 
-const WebSocketUnsubscribeMessage = registry.register(
+registry.register(
   'WebSocketUnsubscribeMessage',
   z
     .object({
@@ -230,6 +275,23 @@ registry.registerComponent('securitySchemes', 'indexerWorkerToken', {
   description: 'Static shared secret for internal indexer worker endpoints',
 });
 
+/**
+ * API-key scheme for the stream read surface.
+ *
+ * `authenticateApiKey` resolves the key from the `X-API-Key` header and attaches
+ * its scopes; `requireScope('streams:read')` then authorizes the request. A
+ * missing or invalid key yields `401`, and a key without the scope yields `403`.
+ */
+registry.registerComponent('securitySchemes', 'apiKeyAuth', {
+  type: 'apiKey',
+  in: 'header',
+  name: 'X-API-Key',
+  description:
+    'API key issued by the admin API. Stream read operations require the `streams:read` scope. ' +
+    'A missing, unknown, or revoked key returns `401 UNAUTHORIZED`; a valid key without ' +
+    '`streams:read` returns `403 FORBIDDEN`.',
+});
+
 // ── Common response headers ───────────────────────────────────────────────────
 
 /**
@@ -259,66 +321,85 @@ function successSchema<T extends z.ZodTypeAny>(dataSchema: T) {
   return z.object({ success: z.literal(true), data: dataSchema, meta: ResponseMeta });
 }
 
-/** Wraps a successSchema in a full 200-response object with common headers. */
-function successResponse200<T extends z.ZodTypeAny>(dataSchema: T, description = 'Success') {
+/** Wraps a successSchema in a full response object with an example. */
+function successResponse<T extends z.ZodTypeAny>(
+  dataSchema: T,
+  example: unknown,
+  description = 'Success'
+) {
   return {
     description,
     headers: commonResponseHeaders,
-    content: { 'application/json': { schema: successSchema(dataSchema) } },
-  };
+    content: {
+      'application/json': {
+        schema: successSchema(dataSchema),
+        example,
+      },
+    },
+  } as const;
+}
+
+/** Builds an ErrorEnvelope response with a validated example. */
+function errorResponseWithExample(description: string, code: string, message: string) {
+  return {
+    description,
+    headers: commonResponseHeaders,
+    content: {
+      'application/json': {
+        schema: ErrorEnvelope,
+        example: {
+          success: false,
+          error: { code, message, requestId: 'req_abc123' },
+        },
+      },
+    },
+  } as const;
 }
 
 const errorResponses = {
-  '400': {
-    description: 'Validation error',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '401': {
-    description: 'Unauthorized',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '403': {
-    description: 'Forbidden',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '404': {
-    description: 'Not found',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '408': {
-    description: 'Request timeout',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '409': {
-    description: 'Conflict',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '422': {
-    description: 'Unprocessable entity',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '429': {
-    description: 'Too many requests',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '500': {
-    description: 'Internal server error',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
-  '503': {
-    description: 'Service unavailable',
-    headers: commonResponseHeaders,
-    content: { 'application/json': { schema: ErrorEnvelope } },
-  },
+  '400': errorResponseWithExample(
+    'Validation error',
+    'VALIDATION_ERROR',
+    'Request validation failed'
+  ),
+  '401': errorResponseWithExample(
+    'Unauthorized',
+    'UNAUTHORIZED',
+    'Authentication required to access this resource'
+  ),
+  '403': errorResponseWithExample(
+    'Forbidden',
+    'FORBIDDEN',
+    'Insufficient permissions to access this resource'
+  ),
+  '404': errorResponseWithExample('Not found', 'NOT_FOUND', 'Resource not found'),
+  '408': errorResponseWithExample('Request timeout', 'REQUEST_TIMEOUT', 'Request timed out'),
+  '409': errorResponseWithExample('Conflict', 'CONFLICT', 'Resource conflict'),
+  '422': errorResponseWithExample(
+    'Unprocessable entity',
+    'UNPROCESSABLE_ENTITY',
+    'Request could not be processed'
+  ),
+  '406': errorResponseWithExample(
+    'Not acceptable',
+    'NOT_ACCEPTABLE',
+    'Content type specified in Accept header is not supported'
+  ),
+  '429': errorResponseWithExample(
+    'Too many requests',
+    'TOO_MANY_REQUESTS',
+    'Too many requests — retry after the Retry-After header'
+  ),
+  '500': errorResponseWithExample(
+    'Internal server error',
+    'INTERNAL_ERROR',
+    'An unexpected error occurred'
+  ),
+  '503': errorResponseWithExample(
+    'Service unavailable',
+    'SERVICE_UNAVAILABLE',
+    'Service temporarily unavailable'
+  ),
 } as const;
 
 // ── GET / ─────────────────────────────────────────────────────────────────────
@@ -329,16 +410,19 @@ registry.registerPath({
   summary: 'API info',
   tags: ['meta'],
   responses: {
-    '200': {
-      description: 'API metadata',
-      content: {
-        'application/json': {
-          schema: successSchema(
-            z.object({ name: z.string(), version: z.string(), docs: z.string() })
-          ),
+    '200': successResponse(
+      z.object({ name: z.string(), version: z.string(), docs: z.string() }),
+      {
+        success: true,
+        data: {
+          name: 'Fluxora Backend',
+          version: '0.1.0',
+          docs: '/docs',
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'API metadata'
+    ),
   },
 });
 
@@ -388,12 +472,29 @@ registry.registerPath({
             version: z.string(),
             dependencies: z.record(z.string(), z.string()),
           }),
+          example: {
+            status: 'healthy',
+            version: '0.1.0',
+            dependencies: { database: 'healthy', redis: 'healthy' },
+          },
         },
       },
     },
     '503': {
       description: 'One or more dependencies unhealthy',
-      content: { 'application/json': { schema: ErrorEnvelope } },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          example: {
+            success: false,
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: 'One or more dependencies are unhealthy',
+              requestId: 'req_abc123',
+            },
+          },
+        },
+      },
     },
   },
 });
@@ -404,14 +505,22 @@ registry.registerPath({
   summary: 'Detailed health report',
   tags: ['health'],
   responses: {
-    '200': {
-      description: 'Full health report',
-      content: {
-        'application/json': {
-          schema: successSchema(z.object({ report: z.record(z.string(), z.unknown()) })),
+    '200': successResponse(
+      z.object({ report: z.record(z.string(), z.unknown()) }),
+      {
+        success: true,
+        data: {
+          report: {
+            status: 'healthy',
+            version: '0.1.0',
+            uptimeSeconds: 12345,
+            dependencies: { database: 'healthy', redis: 'healthy' },
+          },
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'Full health report'
+    ),
     '500': errorResponses['500'],
   },
 });
@@ -485,7 +594,7 @@ const StreamListPage = registry.register(
       description: 'True when additional pages exist. Fetch them by passing `next_cursor`.',
       example: true,
     }),
-    next_cursor: StreamCursorToken.nullable().openapi({
+    next_cursor: z.union([StreamCursorToken, z.null()]).openapi({
       description:
         'Cursor to pass as `cursor` on the next request. ' +
         'Null on the last page (has_more=false).',
@@ -499,29 +608,14 @@ const StreamListPage = registry.register(
 );
 
 /** 400 body specific to invalid/expired cursor. */
-const InvalidCursorError = z
-  .object({
-    success: z.literal(false),
-    error: z.object({
-      code: z.literal('VALIDATION_ERROR').openapi({ example: 'VALIDATION_ERROR' }),
-      message: z.string().openapi({
-        example: 'cursor must be a valid opaque pagination token',
-      }),
-    }),
-  })
-  .openapi({
-    description:
-      'Returned when the `cursor` parameter is present but cannot be decoded ' +
-      '(bad base64url, wrong JSON shape, missing version tag, or empty lastId). ' +
-      'The client must discard the cursor and restart pagination from the first page ' +
-      'by omitting the `cursor` parameter.',
-  });
 
 registry.registerPath({
   method: 'get',
   path: '/api/streams',
   summary: 'List streams (cursor-paginated)',
   description:
+    '**Authorization** — requires an API key with the `streams:read` scope (`X-API-Key` header). ' +
+    'Address-scoped callers must also filter by their own `sender` or `recipient`.\n\n' +
     '## Cursor Pagination\n\n' +
     '**Encoding** — `next_cursor` is an opaque base64url token (`{ v: 1, lastId }` internally). ' +
     'Never construct or decode it manually; the internal format may change.\n\n' +
@@ -535,14 +629,18 @@ registry.registerPath({
     '`message: "cursor must be a valid opaque pagination token"` before any database access. ' +
     'Discard the cursor and restart from page 1.',
   tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
   request: {
     query: z.object({
       limit: z.string().optional().openapi({
         example: '20',
-        description: 'Page size (1–100, default 20).',
+        description:
+          'Page size (1–100, default 20). ' +
+          'A request above the maximum is rejected with 400 VALIDATION_ERROR.',
       }),
       cursor: z
         .string()
+        .max(MAX_CURSOR_LENGTH)
         .optional()
         .openapi({
           description:
@@ -552,13 +650,13 @@ registry.registerPath({
           example: 'eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWJjMTIzIn0',
         }),
       status: z.string().optional().openapi({ example: 'active' }),
-      sender: z.string().optional().openapi({
+      sender: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by sender Stellar address.',
-        example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
-      recipient: z.string().optional().openapi({
+      recipient: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by recipient Stellar address.',
-        example: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
       include_total: z.enum(['true', 'false']).optional().openapi({
         description: 'When "true", include total count of matching rows in the response.',
@@ -593,6 +691,11 @@ registry.registerPath({
                       startTime: 1700000000,
                       endTime: 0,
                       status: 'active',
+                      contractId: 'api-created',
+                      transactionHash: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+                      eventIndex: 0,
+                      createdAt: '2026-01-01T00:00:00.000Z',
+                      updatedAt: '2026-01-01T00:00:00.000Z',
                     },
                   ],
                   has_more: true,
@@ -621,6 +724,11 @@ registry.registerPath({
                       startTime: 1700001000,
                       endTime: 0,
                       status: 'active',
+                      contractId: 'api-created',
+                      transactionHash: '1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c',
+                      eventIndex: 1,
+                      createdAt: '2026-01-01T00:01:00.000Z',
+                      updatedAt: '2026-01-01T00:01:00.000Z',
                     },
                   ],
                   has_more: true,
@@ -649,6 +757,11 @@ registry.registerPath({
                       startTime: 1700002000,
                       endTime: 1800000000,
                       status: 'completed',
+                      contractId: 'api-created',
+                      transactionHash: '2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d',
+                      eventIndex: 2,
+                      createdAt: '2026-01-01T00:02:00.000Z',
+                      updatedAt: '2026-01-01T00:03:00.000Z',
                     },
                   ],
                   has_more: false,
@@ -695,7 +808,10 @@ registry.registerPath({
         },
       },
     },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -704,6 +820,7 @@ registry.registerPath({
   path: '/api/streams/{id}',
   summary: 'Get stream by ID',
   description:
+    '**Authorization** — requires an API key with the `streams:read` scope (`X-API-Key` header).\n\n' +
     'Returns a single stream record. Supports conditional GET via the ' +
     '`If-None-Match` request header (RFC 7232 §3.2). ' +
     'When the ETag matches, a 304 Not Modified response is returned ' +
@@ -711,6 +828,7 @@ registry.registerPath({
     'The server emits a weak ETag (`W/"…"`) derived from the stream id and ' +
     '`updated_at` timestamp.',
   tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
   request: {
     params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
     headers: z.object({
@@ -727,7 +845,32 @@ registry.registerPath({
     '200': {
       description: 'Stream record',
       content: {
-        'application/json': { schema: successSchema(z.object({ stream: StreamObject })) },
+        'application/json': {
+          schema: successSchema(z.object({ stream: StreamObject })),
+          example: {
+            success: true,
+            data: {
+              stream: {
+                id: 'stream-abc123',
+                sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+                recipient: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+                depositAmount: '1000000.0000000',
+                streamedAmount: '0.0000000',
+                remainingAmount: '1000000.0000000',
+                ratePerSecond: '0.0000116',
+                startTime: 1700000000,
+                endTime: 0,
+                status: 'active',
+                contractId: 'api-created',
+                transactionHash: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+                eventIndex: 0,
+                createdAt: '2026-01-01T00:00:00.000Z',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
       },
     },
     '304': {
@@ -747,8 +890,11 @@ registry.registerPath({
         },
       },
     },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '404': errorResponses['404'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -764,6 +910,7 @@ registry.registerPath({
     },
     '404': errorResponses['404'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -806,14 +953,36 @@ registry.registerPath({
     },
   },
   responses: {
-    '201': {
-      description: 'Stream created',
-      content: { 'application/json': { schema: successSchema(StreamObject) } },
-    },
+    '201': successResponse(
+      StreamObject,
+      {
+        success: true,
+        data: {
+          id: 'stream-abc123',
+          sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+          recipient: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+          depositAmount: '1000000.0000000',
+          streamedAmount: '0.0000000',
+          remainingAmount: '1000000.0000000',
+          ratePerSecond: '0.0000116',
+          startTime: 1700000000,
+          endTime: 0,
+          status: 'active',
+          contractId: 'api-created',
+          transactionHash: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+          eventIndex: 0,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Stream created'
+    ),
     '400': errorResponses['400'],
     '401': errorResponses['401'],
     '409': errorResponses['409'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -825,18 +994,20 @@ registry.registerPath({
   security: [{ bearerAuth: [] }],
   request: { params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }) },
   responses: {
-    '200': {
-      description: 'Stream cancelled',
-      content: {
-        'application/json': {
-          schema: successSchema(z.object({ message: z.string(), id: z.string() })),
-        },
+    '200': successResponse(
+      z.object({ message: z.string(), id: z.string() }),
+      {
+        success: true,
+        data: { message: 'Stream cancelled', id: 'stream-abc123' },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'Stream cancelled'
+    ),
     '401': errorResponses['401'],
     '404': errorResponses['404'],
     '409': errorResponses['409'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -845,6 +1016,7 @@ registry.registerPath({
   path: '/api/streams/{id}/status',
   summary: 'Transition stream status',
   tags: ['streams'],
+  security: [{ bearerAuth: [] }],
   request: {
     params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
     body: {
@@ -858,14 +1030,825 @@ registry.registerPath({
     },
   },
   responses: {
-    '200': {
-      description: 'Updated stream',
-      content: { 'application/json': { schema: successSchema(StreamObject) } },
-    },
+    '200': successResponse(
+      StreamObject,
+      {
+        success: true,
+        data: {
+          id: 'stream-abc123',
+          sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+          recipient: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+          depositAmount: '1000000.0000000',
+          streamedAmount: '0.0000000',
+          remainingAmount: '1000000.0000000',
+          ratePerSecond: '0.0000116',
+          startTime: 1700000000,
+          endTime: 0,
+          status: 'paused',
+          contractId: 'api-created',
+          transactionHash: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+          eventIndex: 0,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Updated stream'
+    ),
     '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '404': errorResponses['404'],
     '409': errorResponses['409'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Stream export, SSE, long-poll and JSON-LD ─────────────────────────────────
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/auth/csrf',
+  summary: 'Issue double-submit CSRF token',
+  description:
+    'Rotates and returns a new CSRF token, sets the `fluxora_csrf` cookie (`SameSite=Lax`, `Secure` in production), and responds with `Cache-Control: no-store`.',
+  tags: ['auth'],
+  responses: {
+    '200': {
+      description: 'CSRF token issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            token: z.string(),
+          }),
+          example: { token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' },
+        },
+      },
+    },
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/api/auth/session',
+  summary: 'Create session (get JWT)',
+  tags: ['auth'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            address: z
+              .string()
+              .optional()
+              .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+            role: z.enum(['operator', 'viewer']).optional().openapi({ example: 'viewer' }),
+            idToken: z.string().optional().openapi({ description: 'External OIDC ID token' }),
+          }),
+        },
+      },
+    },
+  },
+  responses: {
+    '200': {
+      description: 'JWT issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            token: z.string(),
+            user: z.object({ address: z.string(), role: z.string() }),
+          }),
+          example: { token: 'eyJ...', user: { address: 'GAAZI4...', role: 'viewer' } },
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Audit ─────────────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/audit',
+  summary: 'List audit log entries',
+  tags: ['audit'],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    '200': successResponse(
+      z.object({
+        entries: z.array(z.record(z.string(), z.unknown())),
+        total: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-01-01T00:00:00.000Z',
+              action: 'stream.create',
+              resourceType: 'stream',
+              resourceId: 'stream-abc123',
+              correlationId: 'req_abc123',
+              meta: null,
+            },
+          ],
+          total: 1,
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Audit entries'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '406': errorResponses['406'],
+  },
+});
+
+// ── Privacy ───────────────────────────────────────────────────────────────────
+
+/**
+ * Envelope shared by SSE `stream_update` frames and long-poll bodies.
+ * Mirrors `streamUpdateEnvelope()` in `src/serialization/stream.ts`.
+ */
+const StreamUpdateEnvelope = registry.register(
+  'StreamUpdateEnvelope',
+  z
+    .object({
+      type: z.literal('stream_update').openapi({ description: 'Event type discriminator.' }),
+      streamId: z.string().openapi({ example: 'stream-abc123' }),
+      eventId: z.string().openapi({
+        description: 'Cursor to echo back as `Last-Event-ID` (SSE) or `since` (long-poll).',
+        example: 'evt_000000000042',
+      }),
+      payload: z.unknown().openapi({
+        description: 'Indexed contract-event payload; its shape follows the stored event.',
+      }),
+      correlationId: z.string().optional().openapi({
+        description: 'Correlation id of the request or broadcast that produced the event.',
+        example: 'req_abc123',
+      }),
+    })
+    .openapi({
+      description:
+        'Update envelope emitted on the SSE `stream_update` event and returned as the long-poll body.',
+    })
+);
+
+/** `data` payload of the SSE `close` event (`SSE_CLOSE_EVENT` in `src/streams/sseEmitter.ts`). */
+registry.register(
+  'SseCloseEvent',
+  z
+    .object({
+      reason: z.enum(['max_duration', 'server_shutdown', 'backpressure']).openapi({
+        description:
+          'Why the server closed the stream: `max_duration` when the connection lifetime cap is ' +
+          'reached, `server_shutdown` during a graceful drain, or `backpressure` when the client ' +
+          'falls too far behind.',
+        example: 'max_duration',
+      }),
+    })
+    .openapi({ description: '`data` payload of the SSE `close` event.' })
+);
+
+/** `data` payload of the SSE `error` event emitted when a replay cursor was evicted. */
+registry.register(
+  'SseErrorEvent',
+  z
+    .object({
+      code: z.literal('STALE_CURSOR').openapi({
+        description: 'Stable error code (`STALE_CURSOR_ERROR_CODE` in `src/indexer/store.ts`).',
+      }),
+      message: z.string().openapi({
+        example: 'Replay cursor no longer exists; resync from fromLedger',
+      }),
+    })
+    .openapi({ description: '`data` payload of the SSE `error` event.' })
+);
+
+/** Raw NDJSON body: one JSON object per line, each terminated by `\n`. */
+const NdjsonStreamExport = registry.register(
+  'StreamExportNdjson',
+  z.string().openapi({
+    description:
+      'Newline-delimited JSON. Each line is either a stream record or a ' +
+      '`{"resumption_cursor":"…"}` marker emitted after every page of up to 100 streams.',
+  })
+);
+
+/** Raw SSE body: `id:`/`event:`/`data:` frames separated by blank lines. */
+const SseEventStream = registry.register(
+  'SseEventStream',
+  z.string().openapi({
+    description:
+      'Raw `text/event-stream` frames. `stream_update` frames carry a JSON update envelope; ' +
+      '`close` and `error` frames carry the payloads documented by `SseCloseEvent` and ' +
+      '`SseErrorEvent`. Lines starting with `:` are comments (acknowledgement and heartbeats).',
+  })
+);
+
+/** JSON-LD `PaymentStream` document returned by GET /api/streams/{id}/export.jsonld. */
+const StreamJsonLd = registry.register(
+  'StreamJsonLd',
+  z
+    .object({
+      '@context': z.string().openapi({
+        description: 'Fluxora JSON-LD context URI, also advertised in the `Link` response header.',
+        example: FLUXORA_JSONLD_CONTEXT,
+      }),
+      '@type': z.literal('PaymentStream'),
+      '@id': z.string().openapi({
+        description: 'Resolvable URI identifying this stream document.',
+        example: 'https://fluxora.dev/streams/stream-abc123',
+      }),
+      identifier: z.string().openapi({ example: 'stream-abc123' }),
+      sender: StellarAddress,
+      recipient: StellarAddress,
+      depositAmount: DecimalString,
+      streamedAmount: DecimalString,
+      remainingAmount: DecimalString,
+      ratePerSecond: DecimalString,
+      startTime: z.number().int().openapi({ example: 1700000000 }),
+      endTime: z.number().int().openapi({
+        description: 'Unix timestamp (seconds) when the stream ends; `0` means indefinite.',
+        example: 0,
+      }),
+      status: StreamStatus,
+      contractId: z.string().openapi({ example: 'api-created' }),
+      transactionHash: z
+        .string()
+        .openapi({ example: '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b' }),
+    })
+    .openapi({ description: 'Self-describing JSON-LD `PaymentStream` document.' })
+);
+
+/** `Retry-After` header sent with every 429 from the long-lived stream endpoints. */
+const retryAfterHeader = {
+  description: 'Seconds the client must wait before retrying the connection.',
+  schema: { type: 'integer', minimum: 1, example: 15 },
+} as const;
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/export',
+  summary: 'Export streams as NDJSON',
+  description:
+    'Streams every visible stream as newline-delimited JSON (`application/x-ndjson`).\n\n' +
+    '**Framing** — one JSON stream object per line. Every page of up to 100 streams is followed by ' +
+    'a `{"resumption_cursor":"…"}` line. The export is bounded to 1000 pages; when the bound is ' +
+    'reached the response ends normally and the last cursor can be used to continue.\n\n' +
+    '**Resumption** — pass the last `resumption_cursor` value as `resume_from` to continue after a ' +
+    'disconnect. A malformed token returns `400 VALIDATION_ERROR` with ' +
+    '`message: "cursor must be a valid opaque pagination token"`.\n\n' +
+    '**Caching** — export bodies are never cached: `Cache-Control: no-store` is always set.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope. Address-scoped (JWT) ' +
+    'callers are rejected with `403 FORBIDDEN`; only unscoped or operator callers may export the ' +
+    'full stream set.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    query: z.object({
+      resume_from: z.string().optional().openapi({
+        description:
+          'Opaque `resumption_cursor` value from a previous export line. Omit to start at the ' +
+          'beginning. Treated as a black box.',
+        example: 'eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWFhMTExIiwic2NvcGUiOiJzdHJlYW1zOnYxIn0',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'NDJSON export. Each line is a stream object or a `{"resumption_cursor":"…"}` marker. ' +
+        'The response ends when no rows remain or the 1000-page bound is reached.',
+      headers: {
+        ...commonResponseHeaders,
+        'Cache-Control': {
+          description: 'Always `no-store` — export responses are never cached.',
+          schema: { type: 'string', example: 'no-store' },
+        },
+      },
+      content: {
+        'application/x-ndjson': {
+          schema: NdjsonStreamExport,
+          examples: {
+            exportPage: {
+              summary: 'One stream followed by its resumption cursor',
+              description:
+                'Streams are written one JSON object per line. The cursor line lets the client ' +
+                'resume with `?resume_from=<resumption_cursor>` after a disconnect.',
+              value:
+                '{"id":"stream-aaa111","sender":"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN","recipient":"GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN","depositAmount":"1000000.0000000","streamedAmount":"0.0000000","remainingAmount":"1000000.0000000","ratePerSecond":"0.0000116","startTime":1700000000,"endTime":0,"status":"active"}\n' +
+                '{"resumption_cursor":"eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWFhMTExIiwic2NvcGUiOiJzdHJlYW1zOnYxIn0"}\n',
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error. An invalid `resume_from` value returns `error.code: "VALIDATION_ERROR"` ' +
+        'and `error.message: "cursor must be a valid opaque pagination token"`; restart the ' +
+        'export without `resume_from`.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            invalidResumeFrom: {
+              summary: 'Malformed resume_from cursor',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'cursor must be a valid opaque pagination token',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '403': {
+      description:
+        'Forbidden — the API key lacks the `streams:read` scope, or an address-scoped caller ' +
+        'attempted a full export.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            insufficientScope: {
+              summary: 'API key without streams:read',
+              value: {
+                success: false,
+                error: {
+                  code: 'FORBIDDEN',
+                  message: 'Insufficient scopes. Required: streams:read',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+            scopedCaller: {
+              summary: 'Address-scoped caller',
+              value: {
+                success: false,
+                error: {
+                  code: 'FORBIDDEN',
+                  message: 'Scoped users are not authorized to use the full export endpoint',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/events',
+  summary: 'Stream live updates over Server-Sent Events',
+  description:
+    'Opens a `text/event-stream` response delivering live updates for one stream.\n\n' +
+    '**Event names** — `stream_update` (one per update; the frame `id:` is the event id), `close` ' +
+    '(`{"reason":"max_duration" | "server_shutdown" | "backpressure"}`), and `error` ' +
+    '(`{"code":"STALE_CURSOR","message":"…"}`) when a resumed cursor has been evicted.\n\n' +
+    '**Framing** — on connect the server writes an `: ok` comment and a `retry:` hint, then a ' +
+    '`: heartbeat` comment every 30 seconds. When the maximum connection duration is reached it ' +
+    'writes `event: close` and ends the response.\n\n' +
+    '**Resumption** — send `Last-Event-ID` to replay stored events after that cursor before live ' +
+    'delivery resumes. The value must be printable ASCII (`0x21`–`0x7E`) and at most 200 ' +
+    'characters; anything else returns a JSON `400 VALIDATION_ERROR` before the stream starts.\n\n' +
+    '**Limits** — per-IP, per-API-key and global connection caps reject with ' +
+    '`429 TOO_MANY_REQUESTS` and a `Retry-After` header; a rejected request never opens a stream.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope. The realtime token ' +
+    'policy (`WS_AUTH_REQUIRED`) is additionally enforced by the handler.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    headers: z.object({
+      'Last-Event-ID': z.string().optional().openapi({
+        description:
+          'Resume cursor: the `eventId` of the last successfully processed event. Printable ASCII ' +
+          '(0x21–0x7E) only — control characters, spaces, empty values and values longer than 200 ' +
+          'characters are rejected with 400 before the stream starts.',
+        example: 'evt_000000000042',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'Event stream. Frames are separated by blank lines; `id:` carries the event id used for ' +
+        '`Last-Event-ID` resumption, and `event:` names the event type.',
+      headers: {
+        ...commonResponseHeaders,
+        'Content-Type': {
+          description: 'Server-Sent Events media type.',
+          schema: { type: 'string', example: 'text/event-stream' },
+        },
+        'Cache-Control': {
+          description: '`no-cache, no-transform` — the stream must not be cached or transformed.',
+          schema: { type: 'string', example: 'no-cache, no-transform' },
+        },
+        'Connection': {
+          description: 'Keeps the underlying HTTP/1.1 connection open for the stream.',
+          schema: { type: 'string', example: 'keep-alive' },
+        },
+        'X-Accel-Buffering': {
+          description: 'Disables reverse-proxy response buffering so frames flush immediately.',
+          schema: { type: 'string', example: 'no' },
+        },
+      },
+      content: {
+        'text/event-stream': {
+          schema: SseEventStream,
+          examples: {
+            updateFrame: {
+              summary: 'stream_update event',
+              description: 'Live or replayed update. The `id:` line is the cursor for resumption.',
+              value:
+                ': ok\n\n' +
+                'retry: 5000\n\n' +
+                'id: evt_000000000042\n' +
+                'event: stream_update\n' +
+                'data: {"type":"stream_update","streamId":"stream-abc123","eventId":"evt_000000000042","payload":{"status":"active","streamedAmount":"250.0000000"},"correlationId":"req_abc123"}\n\n',
+            },
+            heartbeatFrame: {
+              summary: 'Heartbeat comment',
+              description: 'Sent every 30 seconds so proxies do not reap the idle connection.',
+              value: ': heartbeat\n\n',
+            },
+            closeFrame: {
+              summary: 'close event',
+              description:
+                'Written when the server ends the stream. Clients should reconnect per their retry policy.',
+              value: 'event: close\ndata: {"reason":"max_duration"}\n\n',
+            },
+            errorFrame: {
+              summary: 'error event (evicted replay cursor)',
+              description:
+                'Emitted when `Last-Event-ID` refers to an evicted cursor; the server then ends the ' +
+                'response. Resync from the last trusted `fromLedger` checkpoint.',
+              value:
+                'event: error\ndata: {"code":"STALE_CURSOR","message":"Replay cursor no longer exists; resync from fromLedger"}\n\n',
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error — the `Last-Event-ID` header is empty, contains characters outside ' +
+        'printable ASCII (0x21–0x7E), or exceeds 200 characters. Returned as JSON before the ' +
+        'event stream is opened.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            invalidLastEventId: {
+              summary: 'Invalid Last-Event-ID',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message:
+                    'Last-Event-ID contains invalid characters or exceeds the 200-character limit',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '404': errorResponses['404'],
+    '429': {
+      description:
+        'Connection limit exceeded (per IP, per API key, or process-wide). The response is a JSON ' +
+        'error envelope and no event stream is opened. Wait for the number of seconds in ' +
+        '`Retry-After` before reconnecting.',
+      headers: {
+        ...commonResponseHeaders,
+        'Retry-After': retryAfterHeader,
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            globalLimit: {
+              summary: 'Global connection cap reached',
+              value: {
+                success: false,
+                error: {
+                  code: 'TOO_MANY_REQUESTS',
+                  message: 'Too many active SSE connections',
+                  details: {
+                    reason: 'global_limit',
+                    maxConnectionsPerIp: 10,
+                    maxGlobalConnections: 1000,
+                    retryAfterSeconds: 15,
+                  },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/poll',
+  summary: 'Long-poll for a single stream update',
+  description:
+    'Long-polling fallback for clients that cannot use WebSockets or SSE. The request is held open ' +
+    'until an update for the stream arrives or the timeout elapses, then answered with the same ' +
+    'update envelope the SSE endpoint uses, or `data: null` on timeout.\n\n' +
+    '**`since`** — opaque event id cursor; only events after this cursor are returned. Same ' +
+    'validation as `Last-Event-ID`: printable ASCII (0x21–0x7E), at most 200 characters.\n\n' +
+    '**`timeout`** — values from 1 to 1000 are interpreted as seconds; values greater than 1000 are ' +
+    'interpreted as milliseconds (e.g. `timeout=5` and `timeout=5000` both mean 5 seconds). The ' +
+    'hold time is capped at 30 seconds (30 000 ms) and at the deployment maximum connection ' +
+    'duration. Omitting `timeout` defaults to 30 seconds.\n\n' +
+    '**Responses** — `200` with an update envelope when an event arrives, or `200` with ' +
+    '`data: null` when the timeout elapses. A `since` cursor that no longer exists returns ' +
+    '`400 VALIDATION_ERROR` with `error.details.code: "STALE_CURSOR"`; resync from the last ' +
+    'trusted `fromLedger` checkpoint.\n\n' +
+    '**Limits** — per-IP, per-API-key and global connection caps reject with ' +
+    '`429 TOO_MANY_REQUESTS` and a `Retry-After` header.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    query: z.object({
+      since: z.string().optional().openapi({
+        description:
+          'Opaque event id cursor; only events after it are returned. Printable ASCII (0x21–0x7E), ' +
+          'maximum 200 characters.',
+        example: 'evt_000000000042',
+      }),
+      timeout: z.string().optional().openapi({
+        description:
+          'Maximum time to hold the request open. 1–1000 is interpreted as seconds; values above ' +
+          '1000 are interpreted as milliseconds. Capped at 30 seconds. Defaults to 30 seconds. ' +
+          'Non-numeric, zero, or more than 15 digits returns 400.',
+        example: '25',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description:
+        'An update arrived (envelope) or the timeout elapsed (`data: null`). Both are successful ' +
+        'responses — a timeout is not an error.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: successSchema(z.union([StreamUpdateEnvelope, z.null()])),
+          examples: {
+            event: {
+              summary: 'Update delivered',
+              value: {
+                success: true,
+                data: {
+                  type: 'stream_update',
+                  streamId: 'stream-abc123',
+                  eventId: 'evt_000000000042',
+                  payload: { status: 'active', streamedAmount: '250.0000000' },
+                  correlationId: 'req_abc123',
+                },
+                meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+              },
+            },
+            timeout: {
+              summary: 'Timeout elapsed with no update',
+              description:
+                '`data` is `null` when no event arrived before `timeout`. Re-poll with the last ' +
+                '`eventId` as `since`.',
+              value: {
+                success: true,
+                data: null,
+                meta: { timestamp: '2026-01-01T00:00:30.000Z', requestId: 'req_abc123' },
+              },
+            },
+          },
+        },
+      },
+    },
+    '400': {
+      description:
+        'Validation error. A stale `since` cursor returns `error.code: "VALIDATION_ERROR"` with ' +
+        '`error.details.code: "STALE_CURSOR"`; an invalid `timeout` or `since` value returns the ' +
+        'same code with a message naming the offending parameter.',
+      headers: commonResponseHeaders,
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            staleCursor: {
+              summary: 'Stale since cursor',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'Replay cursor no longer exists; resync from fromLedger',
+                  details: { code: 'STALE_CURSOR' },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+            invalidTimeout: {
+              summary: 'Invalid timeout',
+              value: {
+                success: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  message: 'timeout must be a positive integer',
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '404': errorResponses['404'],
+    '429': {
+      description:
+        'Connection limit exceeded (per IP, per API key, or process-wide). Wait for the number of ' +
+        'seconds in `Retry-After` before re-polling.',
+      headers: {
+        ...commonResponseHeaders,
+        'Retry-After': retryAfterHeader,
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          examples: {
+            perIpLimit: {
+              summary: 'Per-IP connection cap reached',
+              value: {
+                success: false,
+                error: {
+                  code: 'TOO_MANY_REQUESTS',
+                  message: 'Too many active long-polling connections from this IP address',
+                  details: {
+                    reason: 'per_ip_limit',
+                    maxConnectionsPerIp: 10,
+                    maxGlobalConnections: 1000,
+                    retryAfterSeconds: 15,
+                  },
+                  requestId: 'req_abc123',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/streams/{id}/export.jsonld',
+  summary: 'Export a stream as JSON-LD',
+  description:
+    'Returns a single stream as a self-describing JSON-LD `PaymentStream` document ' +
+    '(`application/ld+json`). The body is the raw JSON-LD object — there is no success envelope — ' +
+    'so linked-data processors can consume it directly.\n\n' +
+    '**Context** — the `Link` response header advertises the context document ' +
+    '(`rel="http://www.w3.org/ns/json-ld#context"`), which is also served unauthenticated at ' +
+    '`/ns/v1`. The document `@context` always matches that URI.\n\n' +
+    '**Caching** — `ETag` is a weak entity-tag derived from the stream id and `updated_at`, and ' +
+    '`Last-Modified` is the stream update timestamp. Send `If-None-Match` to receive ' +
+    '`304 Not Modified` with an empty body when the representation is unchanged. `Cache-Control` ' +
+    'is `public, max-age=300, stale-while-revalidate=60` for terminal streams and ' +
+    '`private, no-store` otherwise.\n\n' +
+    '**Authorization** — requires an API key with the `streams:read` scope.',
+  tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
+  request: {
+    params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }),
+    headers: z.object({
+      'If-None-Match': z.string().optional().openapi({
+        description:
+          'Conditional request header (RFC 7232 §3.2). Accepts `*`, a single entity-tag, or a ' +
+          'comma-separated list; weak comparison is used.',
+        example: 'W/"abc123..."',
+      }),
+    }),
+  },
+  responses: {
+    '200': {
+      description: 'JSON-LD `PaymentStream` document (no success envelope).',
+      headers: {
+        ...commonResponseHeaders,
+        'Content-Type': {
+          description: 'JSON-LD media type.',
+          schema: { type: 'string', example: 'application/ld+json' },
+        },
+        'Link': {
+          description:
+            'Advertises the JSON-LD context document for this representation ' +
+            '(`rel="http://www.w3.org/ns/json-ld#context"`).',
+          schema: {
+            type: 'string',
+            example: `<${FLUXORA_JSONLD_CONTEXT}>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"`,
+          },
+        },
+        'ETag': {
+          description: 'Weak entity-tag derived from the stream id and `updated_at`.',
+          schema: { type: 'string', example: 'W/"abc123..."' },
+        },
+        'Last-Modified': {
+          description: 'Last modification timestamp of the stream.',
+          schema: { type: 'string', format: 'http-date', example: 'Thu, 01 Jan 2026 00:00:00 GMT' },
+        },
+        'Cache-Control': {
+          description:
+            '`public, max-age=300, stale-while-revalidate=60` for terminal streams; ' +
+            '`private, no-store` for mutable ones.',
+          schema: { type: 'string', example: 'public, max-age=300, stale-while-revalidate=60' },
+        },
+      },
+      content: {
+        'application/ld+json': {
+          schema: StreamJsonLd,
+          examples: {
+            activeStream: {
+              summary: 'Active stream as JSON-LD',
+              value: {
+                '@context': FLUXORA_JSONLD_CONTEXT,
+                '@type': 'PaymentStream',
+                '@id': 'https://fluxora.dev/streams/stream-abc123',
+                identifier: 'stream-abc123',
+                sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+                recipient: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+                depositAmount: '1000000.0000000',
+                streamedAmount: '0.0000000',
+                remainingAmount: '1000000.0000000',
+                ratePerSecond: '0.0000116',
+                startTime: 1700000000,
+                endTime: 0,
+                status: 'active',
+                contractId: 'api-created',
+                transactionHash:
+                  '0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b',
+              },
+            },
+          },
+        },
+      },
+    },
+    '304': {
+      description:
+        'Not Modified — the `If-None-Match` entity-tag matches the current representation. The ' +
+        'body is empty and the same `ETag` and `Last-Modified` validators are returned.',
+      headers: {
+        ...commonResponseHeaders,
+        'ETag': {
+          description: 'Weak entity-tag of the unchanged representation.',
+          schema: { type: 'string', example: 'W/"abc123..."' },
+        },
+        'Last-Modified': {
+          description: 'Last modification timestamp of the stream.',
+          schema: { type: 'string', format: 'http-date', example: 'Thu, 01 Jan 2026 00:00:00 GMT' },
+        },
+      },
+    },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '404': errorResponses['404'],
+    '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -908,6 +1891,56 @@ registry.registerPath({
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
+  path: '/api/auth/revoke',
+  summary: 'Revoke a JWT',
+  description:
+    'Admin-only endpoint that adds a JWT ID to the Redis-backed revocation list before its natural expiry.',
+  tags: ['auth'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: RevokeRequestSchema.openapi({
+            description: 'JWT revocation request',
+          }),
+          example: {
+            jti: '2a4f6c8e-1234-5678-90ab-cdef12345678',
+            exp: 1798761600,
+            ttl: 3600,
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        jti: z.string(),
+        revoked: z.boolean(),
+        ttl: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          jti: '2a4f6c8e-1234-5678-90ab-cdef12345678',
+          revoked: true,
+          ttl: 3600,
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Token revoked successfully'
+    ),
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
   },
 });
 
@@ -920,21 +1953,92 @@ registry.registerPath({
   tags: ['audit'],
   security: [{ bearerAuth: [] }],
   responses: {
+    '200': successResponse(
+      z.object({
+        entries: z.array(z.record(z.string(), z.unknown())),
+        total: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-01-01T00:00:00.000Z',
+              action: 'stream.create',
+              resourceType: 'stream',
+              resourceId: 'stream-abc123',
+              correlationId: 'req_abc123',
+              meta: null,
+            },
+          ],
+          total: 1,
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Audit entries'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/audit/export',
+  summary: 'Export the durable audit log',
+  description:
+    'Streams the durable audit_logs table as CSV or NDJSON. Exporting is itself recorded as an AUDIT_EXPORTED audit event.',
+  tags: ['audit'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    query: z.object({
+      format: z.enum(['csv', 'ndjson']).optional().openapi({ example: 'csv' }),
+      actor: z.string().optional().openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+      actionType: z.string().optional().openapi({ example: 'STREAM_CREATED' }),
+      resourceType: z.string().optional().openapi({ example: 'stream' }),
+      resourceId: z.string().optional().openapi({ example: 'stream-abc123' }),
+      dateFrom: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/)
+        .optional()
+        .openapi({ example: '2026-01-01T00:00:00.000Z' }),
+      dateTo: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/)
+        .optional()
+        .openapi({ example: '2026-01-31T23:59:59.999Z' }),
+    }),
+  },
+  responses: {
     '200': {
-      description: 'Audit entries',
+      description: 'Audit export stream',
+      headers: {
+        'Content-Disposition': {
+          description: 'Server-generated attachment filename',
+          schema: { type: 'string', example: 'attachment; filename="audit-export-2026-01-01T00-00-00-000Z.csv"' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
       content: {
-        'application/json': {
-          schema: successSchema(
-            z.object({
-              entries: z.array(z.record(z.string(), z.unknown())),
-              total: z.number().int(),
-            })
-          ),
+        'text/csv': {
+          schema: z.string(),
+          example:
+            'id,seq,timestamp,action,resource_type,resource_id,correlation_id,meta\n' +
+            '"audit-001","1","2026-01-01T00:00:00.000Z","STREAM_CREATED","stream","stream-abc123","req_abc123","{}"\n',
+        },
+        'application/x-ndjson': {
+          schema: z.string(),
+          example:
+            '{"id":"audit-001","seq":1,"timestamp":"2026-01-01T00:00:00.000Z","action":"STREAM_CREATED","resourceType":"stream","resourceId":"stream-abc123","correlationId":"req_abc123","meta":{}}\n',
         },
       },
     },
+    '400': errorResponses['400'],
     '401': errorResponses['401'],
     '403': errorResponses['403'],
+    '500': errorResponses['500'],
   },
 });
 
@@ -1010,8 +2114,38 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Full PII policy including trustBoundaries array',
-      content: { 'application/json': { schema: PrivacyPolicyResponseSchema } },
+      content: {
+        'application/json': {
+          schema: PrivacyPolicyResponseSchema,
+          example: {
+            service: 'fluxora-backend',
+            version: '0.1.0',
+            piiPolicy: {
+              summary:
+                'Fluxora stores only chain-derived pseudonymous data (Stellar public keys and on-chain amounts).',
+              dataClassifications: [
+                { level: 'PUBLIC', description: 'Stellar public keys and amounts' },
+              ],
+              fieldPolicies: {
+                streamFields: {},
+                requestFields: {},
+              },
+              retentionSchedule: [],
+              trustBoundaries: [
+                {
+                  actor: 'Anonymous client',
+                  description: 'Unauthenticated public internet request.',
+                  allowed: ['Read public stream list and individual stream details'],
+                  denied: ['Create or mutate stream records (future: requires auth)'],
+                },
+              ],
+            },
+            _links: { self: '/api/privacy/policy' },
+          },
+        },
+      },
     },
+    '406': errorResponses['406'],
   },
 });
 
@@ -1023,8 +2157,212 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Retention schedule',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            retentionSchedule: [
+              { dataClass: 'STREAM_METADATA', retentionDays: 365 },
+              { dataClass: 'AUDIT_LOG', retentionDays: 90 },
+            ],
+            _links: { self: '/api/privacy/retention', fullPolicy: '/api/privacy/policy' },
+          },
+        },
+      },
     },
+    '406': errorResponses['406'],
+  },
+});
+
+const PrivacyConsentResponseSchema = z.object({
+  analytics_optout: z.boolean(),
+  marketing_optout: z.boolean(),
+  biometric_processing_consent: z.boolean(),
+  created_at: z.string().datetime(),
+  updated_at: z.string().datetime(),
+});
+
+registry.registerPath({
+  method: 'put',
+  path: '/api/privacy/consent',
+  summary: 'Update privacy consent preferences',
+  tags: ['privacy'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: PrivacyConsentSchema.openapi({
+            description: 'Stellar address and CCPA/BIPA consent preferences',
+          }),
+          example: {
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': successResponse(
+      z.object({ consent: PrivacyConsentResponseSchema }),
+      {
+        success: true,
+        data: {
+          consent: {
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Consent preferences stored'
+    ),
+    '400': errorResponses['400'],
+    '405': {
+      description: 'Method not allowed',
+      headers: {
+        Allow: {
+          description: 'Allowed HTTP method',
+          schema: { type: 'string', example: 'PUT' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          example: {
+            success: false,
+            error: {
+              code: 'METHOD_NOT_ALLOWED',
+              message: 'POST is not allowed on this resource',
+              requestId: 'req_abc123',
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/privacy/consent/{address}',
+  summary: 'Get privacy consent preferences',
+  tags: ['privacy'],
+  request: {
+    params: z.object({
+      address: z
+        .string()
+        .openapi({
+          description: 'Stellar account address',
+          example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({ consent: PrivacyConsentResponseSchema }),
+      {
+        success: true,
+        data: {
+          consent: {
+            analytics_optout: true,
+            marketing_optout: false,
+            biometric_processing_consent: false,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+          },
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Consent preferences'
+    ),
+    '400': errorResponses['400'],
+    '404': errorResponses['404'],
+    '405': {
+      description: 'Method not allowed',
+      headers: {
+        Allow: {
+          description: 'Allowed HTTP methods',
+          schema: { type: 'string', example: 'GET, HEAD' },
+        },
+        'X-Request-ID': { $ref: '#/components/headers/XRequestId' },
+      },
+      content: {
+        'application/json': {
+          schema: ErrorEnvelope,
+          example: {
+            success: false,
+            error: {
+              code: 'METHOD_NOT_ALLOWED',
+              message: 'POST is not allowed on this resource',
+              requestId: 'req_abc123',
+            },
+          },
+        },
+      },
+    },
+    '503': errorResponses['503'],
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: '/api/privacy/erasure/{recipientAddress}',
+  summary: 'Erase a recipient address from PII columns',
+  description:
+    'Admin-authorised right-to-erasure operation. Streams protected by legal hold are skipped and reported.',
+  tags: ['privacy'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({
+      recipientAddress: z
+        .string()
+        .openapi({
+          description: 'Stellar account address to erase',
+          example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        erased: z.boolean(),
+        rowsErased: z.number().int().nonnegative(),
+        rowsSkippedLegalHold: z.number().int().nonnegative(),
+        message: z.string(),
+      }),
+      {
+        success: true,
+        data: {
+          erased: true,
+          rowsErased: 2,
+          rowsSkippedLegalHold: 1,
+          message: '2 row(s) erased. 1 row(s) skipped due to legal hold.',
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Erasure completed'
+    ),
+    '400': errorResponseWithExample(
+      'Invalid recipient address',
+      'INVALID_ADDRESS',
+      'recipientAddress must be a valid Stellar account address.'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '500': errorResponseWithExample(
+      'Erasure failed',
+      'ERASURE_FAILED',
+      'An internal error occurred while processing the erasure request.'
+    ),
   },
 });
 
@@ -1036,14 +2374,15 @@ registry.registerPath({
   summary: 'Read pause flags (no auth)',
   tags: ['admin'],
   responses: {
-    '200': {
-      description: 'Pause flags',
-      content: {
-        'application/json': {
-          schema: successSchema(z.object({ pauseFlags: z.record(z.string(), z.boolean()) })),
-        },
+    '200': successResponse(
+      z.object({ pauseFlags: z.record(z.string(), z.boolean()) }),
+      {
+        success: true,
+        data: { pauseFlags: { streamCreation: false, ingestion: false } },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'Pause flags'
+    ),
   },
 });
 
@@ -1054,20 +2393,23 @@ registry.registerPath({
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   responses: {
-    '200': {
-      description: 'Admin status',
-      content: {
-        'application/json': {
-          schema: successSchema(
-            z.object({
-              pauseFlags: z.record(z.string(), z.boolean()),
-              reindex: z.record(z.string(), z.unknown()),
-            })
-          ),
+    '200': successResponse(
+      z.object({
+        pauseFlags: z.record(z.string(), z.boolean()),
+        reindex: z.record(z.string(), z.unknown()),
+      }),
+      {
+        success: true,
+        data: {
+          pauseFlags: { streamCreation: false, ingestion: false },
+          reindex: { status: 'idle', lastCompletedAt: null },
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'Admin status'
+    ),
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1078,11 +2420,17 @@ registry.registerPath({
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   responses: {
-    '200': {
-      description: 'Pause flags',
-      content: { 'application/json': { schema: successSchema(z.record(z.string(), z.boolean())) } },
-    },
+    '200': successResponse(
+      z.record(z.string(), z.boolean()),
+      {
+        success: true,
+        data: { streamCreation: false, ingestion: false },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Pause flags'
+    ),
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1107,21 +2455,62 @@ registry.registerPath({
     },
   },
   responses: {
-    '200': {
-      description: 'Updated pause flags',
-      content: {
-        'application/json': {
-          schema: successSchema(
-            z.object({ message: z.string(), pauseFlags: z.record(z.string(), z.boolean()) })
-          ),
+    '200': successResponse(
+      z.object({ message: z.string(), pauseFlags: z.record(z.string(), z.boolean()) }),
+      {
+        success: true,
+        data: {
+          message: 'Pause flags updated.',
+          pauseFlags: { streamCreation: true, ingestion: false },
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'Updated pause flags'
+    ),
     '400': errorResponses['400'],
     '401': errorResponses['401'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
+
+const ReindexTargetSchema = z
+  .object({
+    contract_id: z.string().openapi({ example: 'CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC' }),
+    ledger: z.number().int().nonnegative().openapi({ example: 7 }),
+    from_block: z.number().int().nonnegative().optional().openapi({ example: 1000 }),
+    to_block: z.number().int().nonnegative().optional().openapi({ example: 2000 }),
+  })
+  .openapi({ description: 'Range of historical contract events to replay' });
+
+const ReindexStateSchema = z
+  .object({
+    status: z.enum(['idle', 'running', 'completed', 'failed', 'cancelled']),
+    startedAt: z.string().nullable(),
+    completedAt: z.string().nullable(),
+    error: z.string().nullable(),
+    processedItems: z
+      .number()
+      .int()
+      .openapi({ description: 'Source rows committed so far, from replay batch results' }),
+    totalItems: z
+      .number()
+      .int()
+      .nullable()
+      .openapi({ description: 'Source rows to replay; null until the replay has counted them' }),
+    target: ReindexTargetSchema.nullable(),
+  })
+  .openapi({ description: 'Reindex job state' });
+
+const exampleReindexState = {
+  status: 'running',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  completedAt: null,
+  error: null,
+  processedItems: 500,
+  totalItems: 1200,
+  target: { contract_id: 'CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC', ledger: 7 },
+};
 
 registry.registerPath({
   method: 'get',
@@ -1130,11 +2519,17 @@ registry.registerPath({
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   responses: {
-    '200': {
-      description: 'Reindex state',
-      content: { 'application/json': { schema: successSchema(z.record(z.string(), z.unknown())) } },
-    },
+    '200': successResponse(
+      ReindexStateSchema,
+      {
+        success: true,
+        data: exampleReindexState,
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Reindex state'
+    ),
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1142,21 +2537,64 @@ registry.registerPath({
   method: 'post',
   path: '/api/admin/reindex',
   summary: 'Trigger reindex',
+  description:
+    'Replays the given contract/ledger range through the indexer. Progress comes from committed ' +
+    'replay batches; poll GET /api/admin/reindex until status is completed, failed or cancelled.',
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
-  responses: {
-    '202': {
-      description: 'Reindex started',
+  request: {
+    body: {
+      required: true,
       content: {
         'application/json': {
-          schema: successSchema(
-            z.object({ message: z.string(), reindex: z.record(z.string(), z.unknown()) })
-          ),
+          schema: ReindexTargetSchema,
+          example: { contract_id: 'CASTMR2YNF5IXHFNX3H6B4ICCMSDKRSXNB4YVG5MXXHN74ABCIRTISIC', ledger: 7 },
         },
       },
     },
+  },
+  responses: {
+    '202': successResponse(
+      z.object({ message: z.string(), reindex: ReindexStateSchema }),
+      {
+        success: true,
+        data: {
+          message: 'Reindex started.',
+          reindex: { ...exampleReindexState, processedItems: 0, totalItems: null },
+        },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Reindex started'
+    ),
+    '400': errorResponses['400'],
     '401': errorResponses['401'],
     '409': errorResponses['409'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'delete',
+  path: '/api/admin/reindex',
+  summary: 'Cancel reindex',
+  description:
+    'Stops the running reindex at its next replay batch boundary. Committed batches are kept and ' +
+    'the job ends as cancelled. 409 when no reindex is running.',
+  tags: ['admin'],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    '202': successResponse(
+      z.object({ message: z.string(), reindex: ReindexStateSchema }),
+      {
+        success: true,
+        data: { message: 'Reindex cancellation requested.', reindex: exampleReindexState },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Cancellation requested'
+    ),
+    '401': errorResponses['401'],
+    '409': errorResponses['409'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1178,23 +2616,27 @@ registry.registerPath({
     },
   },
   responses: {
-    '200': {
-      description: 'WebSocket subscribers disconnected',
-      content: {
-        'application/json': {
-          schema: successSchema(
-            z.object({
-              message: z.string(),
-              stream_id: z.string(),
-              disconnectedCount: z.number().int(),
-            })
-          ),
+    '200': successResponse(
+      z.object({
+        message: z.string(),
+        stream_id: z.string(),
+        disconnectedCount: z.number().int(),
+      }),
+      {
+        success: true,
+        data: {
+          message: 'WebSocket subscribers disconnected.',
+          stream_id: 'stream-abc123',
+          disconnectedCount: 3,
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'WebSocket subscribers disconnected'
+    ),
     '400': errorResponses['400'],
     '401': errorResponses['401'],
     '503': errorResponses['503'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1205,15 +2647,28 @@ registry.registerPath({
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   responses: {
-    '200': {
-      description: 'API key list',
-      content: {
-        'application/json': {
-          schema: successSchema(z.object({ apiKeys: z.array(z.record(z.string(), z.unknown())) })),
+    '200': successResponse(
+      z.object({ apiKeys: z.array(z.record(z.string(), z.unknown())) }),
+      {
+        success: true,
+        data: {
+          apiKeys: [
+            {
+              id: 'ck1abc123',
+              name: 'my-service',
+              prefix: 'flx_a1b2',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              lastUsedAt: null,
+              revokedAt: null,
+            },
+          ],
         },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
       },
-    },
+      'API key list'
+    ),
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1228,7 +2683,10 @@ registry.registerPath({
       required: true,
       content: {
         'application/json': {
-          schema: z.object({ name: z.string().openapi({ example: 'my-service' }) }),
+          schema: z.object({
+            name: z.string().openapi({ example: 'my-service' }),
+            scopes: z.array(z.nativeEnum(Permission)).optional(),
+          }),
         },
       },
     },
@@ -1236,10 +2694,23 @@ registry.registerPath({
   responses: {
     '201': {
       description: 'API key created (raw key returned once)',
-      content: { 'application/json': { schema: ApiKeyCreatedSchema } },
+      content: {
+        'application/json': {
+          schema: ApiKeyCreatedSchema,
+          example: {
+            id: 'ck1abc123',
+            name: 'my-service',
+            key: 'flx_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6',
+            prefix: 'flx_a1b2',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            scopes: ['streams:read', 'streams:write'],
+          },
+        },
+      },
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1253,10 +2724,23 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'New raw key returned once',
-      content: { 'application/json': { schema: ApiKeyCreatedSchema } },
+      content: {
+        'application/json': {
+          schema: ApiKeyCreatedSchema,
+          example: {
+            id: 'ck1abc123',
+            name: 'my-service',
+            key: 'flx_newrotatedkey000000000000000000',
+            prefix: 'flx_new',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            scopes: ['streams:read', 'streams:write'],
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
     '404': errorResponses['404'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1271,6 +2755,7 @@ registry.registerPath({
     '204': { description: 'Key revoked' },
     '401': errorResponses['401'],
     '404': errorResponses['404'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1285,6 +2770,41 @@ const DeprecatedRouteEntry = registry.register(
     daysUntilSunset: z.number().int().openapi({ example: 93, description: 'Days until sunset; negative if already past sunset date' }),
   }).openapi({ description: 'A deprecated route entry with sunset metadata' })
 );
+
+registry.registerPath({
+  method: 'get',
+  path: '/api/admin/ban-store/status',
+  summary: 'Ban store health',
+  description:
+    'Reports whether the global HybridBanStore is initialised (`available`) and whether it is ' +
+    'currently serving bans from its in-memory fallback because Redis is unreachable (`usingFallback`).',
+  tags: ['admin'],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    '200': successResponse(
+      z.object({
+        banStore: z.object({
+          available: z.boolean().openapi({
+            description: 'True once the global HybridBanStore has been initialised',
+          }),
+          usingFallback: z.boolean().openapi({
+            description: 'True while bans are served from the in-memory fallback instead of Redis',
+          }),
+        }),
+      }),
+      {
+        success: true,
+        data: { banStore: { available: true, usingFallback: false } },
+        meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+      },
+      'Ban store status'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '406': errorResponses['406'],
+    '503': errorResponses['503'],
+  },
+});
 
 registry.registerPath({
   method: 'get',
@@ -1303,11 +2823,24 @@ registry.registerPath({
             data: z.array(DeprecatedRouteEntry),
             meta: z.object({ timestamp: z.string() }),
           }),
+          example: {
+            success: true,
+            data: [
+              {
+                route: '/api/rate-limits/config',
+                sunsetDate: '2026-09-30T00:00:00.000Z',
+                link: '/docs/api/deprecation-policy.md#current-deprecations',
+                daysUntilSunset: 93,
+              },
+            ],
+            meta: { timestamp: '2026-01-01T00:00:00.000Z' },
+          },
         },
       },
     },
     '401': errorResponses['401'],
     '403': errorResponses['403'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1317,6 +2850,9 @@ registry.registerPath({
   method: 'get',
   path: '/admin/dlq',
   summary: 'List dead-letter queue entries',
+  description:
+    'Lists dead-lettered deliveries. Each entry carries `error` (the first recorded failure cause, ' +
+    'never overwritten) and `failureHistory` (every recorded failure, oldest first).',
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   request: {
@@ -1329,7 +2865,47 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'DLQ entries',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            success: true,
+            data: {
+              entries: [
+                {
+                  id: 'dlq_001',
+                  topic: 'stream.created',
+                  payload: { streamId: 'stream-abc123' },
+                  error: 'RPC timeout',
+                  attempts: 2,
+                  firstFailedAt: '2026-01-01T00:00:00.000Z',
+                  lastFailedAt: '2026-01-01T00:05:00.000Z',
+                  failureHistory: [
+                    {
+                      error: 'RPC timeout',
+                      attempt: 1,
+                      failedAt: '2026-01-01T00:00:00.000Z',
+                      source: 'enqueue',
+                    },
+                    {
+                      error: 'signature mismatch',
+                      attempt: 2,
+                      failedAt: '2026-01-01T00:05:00.000Z',
+                      source: 'replay',
+                    },
+                  ],
+                },
+              ],
+              total: 1,
+              limit: 50,
+              offset: 0,
+              has_more: false,
+              suspendedTopics: [],
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
@@ -1341,13 +2917,68 @@ registry.registerPath({
   method: 'get',
   path: '/admin/dlq/{id}',
   summary: 'Get DLQ entry',
+  description:
+    'Fetches one dead-lettered delivery, including its full `failureHistory` and its first/last ' +
+    'recorded causes. The history is append-only: a later attempt never replaces an earlier cause.',
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
   request: { params: z.object({ id: z.string() }) },
   responses: {
     '200': {
       description: 'DLQ entry',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            success: true,
+            data: {
+              entry: {
+                id: 'dlq_001',
+                topic: 'stream.created',
+                payload: { streamId: 'stream-abc123' },
+                error: 'RPC timeout',
+                attempts: 2,
+                firstFailedAt: '2026-01-01T00:00:00.000Z',
+                lastFailedAt: '2026-01-01T00:05:00.000Z',
+                failureHistory: [
+                  {
+                    error: 'RPC timeout',
+                    attempt: 1,
+                    failedAt: '2026-01-01T00:00:00.000Z',
+                    source: 'enqueue',
+                  },
+                  {
+                    error: 'signature mismatch',
+                    attempt: 2,
+                    failedAt: '2026-01-01T00:05:00.000Z',
+                    source: 'replay',
+                  },
+                ],
+              },
+              failureHistory: [
+                {
+                  error: 'RPC timeout',
+                  attempt: 1,
+                  failedAt: '2026-01-01T00:00:00.000Z',
+                  source: 'enqueue',
+                },
+                {
+                  error: 'signature mismatch',
+                  attempt: 2,
+                  failedAt: '2026-01-01T00:05:00.000Z',
+                  source: 'replay',
+                },
+              ],
+              failureCount: 2,
+              firstFailure: 'RPC timeout',
+              latestFailure: 'signature mismatch',
+              consumerSuspended: false,
+              consecutiveFailures: 0,
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
     '403': errorResponses['403'],
@@ -1365,7 +2996,16 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Entry deleted',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            success: true,
+            data: { message: 'DLQ entry removed', id: 'dlq_001' },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
     '403': errorResponses['403'],
@@ -1375,16 +3015,56 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
-  path: '/admin/dlq/{id}/retry',
+  path: '/admin/dlq/{id}/replay',
   summary: 'Retry DLQ entry',
+  description:
+    'Replays a dead-lettered entry. The response echoes the entry’s `failureHistory` as stored ' +
+    'after the call. When a retry is known to have failed, the reported cause is appended to that ' +
+    'history — the original cause recorded in `entry.error` is never replaced.',
   tags: ['admin'],
   security: [{ bearerAuth: [] }],
-  request: { params: z.object({ id: z.string() }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    body: {
+      required: false,
+      content: {
+        'application/json': {
+          schema: z.object({
+            failed: z.boolean().optional().openapi({ example: false }),
+            error: z.string().optional().openapi({ example: 'signature mismatch' }),
+          }),
+          example: { failed: true, error: 'signature mismatch' },
+        },
+      },
+    },
+  },
   responses: {
     '200': {
       description: 'Retry queued',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            success: true,
+            data: {
+              message: 'DLQ entry replayed',
+              id: 'dlq_001',
+              topic: 'stream.created',
+              failureHistory: [
+                {
+                  error: 'RPC timeout',
+                  attempt: 1,
+                  failedAt: '2026-01-01T00:00:00.000Z',
+                  source: 'enqueue',
+                },
+              ],
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
+    '400': errorResponses['400'],
     '401': errorResponses['401'],
     '403': errorResponses['403'],
     '404': errorResponses['404'],
@@ -1401,8 +3081,19 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Rate-limit status',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            limit: 100,
+            remaining: 95,
+            resetAt: '2026-01-01T00:01:00.000Z',
+            windowMs: 60000,
+          },
+        },
+      },
     },
+    '406': errorResponses['406'],
   },
 });
 
@@ -1415,9 +3106,20 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Rate-limit config',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            ip: { windowMs: 60000, max: 100, enabled: true },
+            apiKey: { windowMs: 60000, max: 200, enabled: true },
+            admin: { windowMs: 60000, max: 50, enabled: true },
+            source: 'default',
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1463,11 +3165,24 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Updated config',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            message: 'Rate-limit config updated.',
+            config: {
+              ip: { windowMs: 60000, max: 200, enabled: true },
+              apiKey: { windowMs: 60000, max: 200, enabled: true },
+              admin: { windowMs: 60000, max: 50, enabled: true },
+            },
+          },
+        },
+      },
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
     '409': errorResponses['409'],
+    '406': errorResponses['406'],
   },
 });
 
@@ -1707,10 +3422,11 @@ registry.registerPath({
         },
       },
     },
-    '413': {
-      description: 'Payload too large',
-      content: { 'application/json': { schema: ErrorEnvelope } },
-    },
+    '413': errorResponseWithExample(
+      'Payload too large',
+      'PAYLOAD_TOO_LARGE',
+      'Request payload exceeds the maximum allowed size'
+    ),
     '429': errorResponses['429'],
     '503': errorResponses['503'],
   },
@@ -1753,7 +3469,35 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Offset-paginated event list ordered by `ledger` ASC, `eventId` ASC.',
-      content: { 'application/json': { schema: successSchema(z.record(z.string(), z.unknown())) } },
+      content: {
+        'application/json': {
+          schema: successSchema(z.record(z.string(), z.unknown())),
+          example: {
+            success: true,
+            data: {
+              events: [
+                {
+                  eventId: 'evt-abc-001',
+                  ledger: 512345,
+                  contractId: 'CBIELTK6YBZJU5UP2WWQEQPMCSB5TTNBMMKVDPKA2QCMXGFQKQKJ4AB',
+                  topic: 'stream.created',
+                  txHash: 'a3f4b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3',
+                  txIndex: 0,
+                  operationIndex: 0,
+                  eventIndex: 0,
+                  payload: { streamId: 'stream-abc123' },
+                  happenedAt: '2026-01-01T00:00:00.000Z',
+                  ledgerHash: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+                },
+              ],
+              total: 1,
+              limit: 100,
+              offset: 0,
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
   },
@@ -1795,13 +3539,288 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Cursor-paginated event page ordered by `ledger` ASC, `eventId` ASC.',
-      content: { 'application/json': { schema: successSchema(z.record(z.string(), z.unknown())) } },
+      content: {
+        'application/json': {
+          schema: successSchema(z.record(z.string(), z.unknown())),
+          example: {
+            success: true,
+            data: {
+              events: [
+                {
+                  eventId: 'evt-abc-002',
+                  ledger: 512400,
+                  contractId: 'CBIELTK6YBZJU5UP2WWQEQPMCSB5TTNBMMKVDPKA2QCMXGFQKQKJ4AB',
+                  topic: 'stream.cancelled',
+                  txHash: 'b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5',
+                  txIndex: 1,
+                  operationIndex: 0,
+                  eventIndex: 0,
+                  payload: { streamId: 'stream-abc123' },
+                  happenedAt: '2026-01-02T00:00:00.000Z',
+                  ledgerHash: 'b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6b1b2c3d4e5f6b1b2',
+                },
+              ],
+              hasMore: false,
+              nextAfterEventId: null,
+            },
+            meta: { timestamp: '2026-01-01T00:00:00.000Z', requestId: 'req_abc123' },
+          },
+        },
+      },
     },
     '401': errorResponses['401'],
   },
 });
 
+registry.registerPath({
+  method: 'post',
+  path: '/internal/indexer/events/replay',
+  summary: 'Trigger historical DB backfill',
+  tags: ['indexer'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: ReplayRequestOpenApiSchema,
+        },
+      },
+    },
+  },
+  responses: {
+    '202': {
+      description: 'Replay accepted and running asynchronously.',
+      content: {
+        'application/json': {
+          schema: successSchema(
+            z.object({
+              message: z.string(),
+              status: ReplayProgressOpenApiSchema,
+            })
+          ),
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '409': errorResponses['409'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/internal/indexer/status',
+  summary: 'Get current replay progress',
+  tags: ['indexer'],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    '200': {
+      description: 'Replay progress snapshot.',
+      content: { 'application/json': { schema: successSchema(ReplayProgressOpenApiSchema) } },
+    },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+    '500': errorResponses['500'],
+  },
+});
+
 // ── Webhooks ──────────────────────────────────────────────────────────────────
+
+const webhookOffsetPaginationQuery = z.object({
+  limit: z.string().regex(/^\d+$/).optional().openapi({
+    description: `Maximum number of results to return (${MIN_PAGE_LIMIT}–${MAX_PAGE_LIMIT}, default ${DEFAULT_PAGE_LIMIT}).`,
+    example: String(DEFAULT_PAGE_LIMIT),
+  }),
+  offset: z.string().regex(/^\d+$/).optional().openapi({
+    description: 'Number of results to skip. Must be non-negative. Default 0.',
+    example: '0',
+  }),
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/internal/webhooks/deliveries',
+  summary: 'List webhook deliveries',
+  tags: ['webhooks'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    query: webhookOffsetPaginationQuery.extend({
+      status: z.string().optional().openapi({
+        description: 'Filter deliveries by status.',
+      }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        total: z.number(),
+        limit: z.number(),
+        offset: z.number(),
+        deliveries: z.array(z.object({
+          id: z.string(),
+          deliveryId: z.string(),
+          eventId: z.string(),
+          eventType: z.string(),
+          status: z.string(),
+          attemptCount: z.number(),
+          createdAt: z.string(),
+          updatedAt: z.string(),
+        })),
+      }),
+      {
+        success: true,
+        data: {
+          total: 1,
+          limit: DEFAULT_PAGE_LIMIT,
+          offset: 0,
+          deliveries: [{
+            id: 'delivery_001',
+            deliveryId: 'deliv_001',
+            eventId: 'event_001',
+            eventType: 'stream.created',
+            status: 'delivered',
+            attemptCount: 1,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:01.000Z',
+          }],
+        },
+        meta: { timestamp: '2026-01-01T00:00:01.000Z', requestId: 'req_abc123' },
+      },
+      'Paginated webhook deliveries'
+    ),
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/internal/webhooks/dlq',
+  summary: 'List webhook dead-letter queue items',
+  tags: ['webhooks'],
+  security: [{ bearerAuth: [] }],
+  request: { query: webhookOffsetPaginationQuery },
+  responses: {
+    '200': successResponse(
+      z.object({
+        total: z.number(),
+        limit: z.number(),
+        offset: z.number(),
+        items: z.array(z.object({
+          id: z.string(),
+          deliveryId: z.string(),
+          eventId: z.string(),
+          eventType: z.string(),
+          endpointUrl: z.string(),
+          failureReason: z.string(),
+          attemptCount: z.number(),
+          createdAt: z.string(),
+          processedAt: z.string().nullable(),
+        })),
+      }),
+      {
+        success: true,
+        data: {
+          total: 1,
+          limit: DEFAULT_PAGE_LIMIT,
+          offset: 0,
+          items: [{
+            id: 'dlq_001',
+            deliveryId: 'deliv_001',
+            eventId: 'event_001',
+            eventType: 'stream.created',
+            endpointUrl: 'https://receiver.example/webhooks',
+            failureReason: 'Receiver returned 500',
+            attemptCount: 3,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            processedAt: null,
+          }],
+        },
+        meta: { timestamp: '2026-01-01T00:00:01.000Z', requestId: 'req_abc123' },
+      },
+      'Paginated webhook dead-letter queue items'
+    ),
+    '400': errorResponses['400'],
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+  },
+});
+
+registry.registerPath({
+  method: 'get',
+  path: '/internal/webhooks/circuit-breakers',
+  summary: 'Inspect a webhook receiver circuit breaker',
+  description:
+    'Returns the receiver circuit state, whether deliveries are paused, the pause reason, and the latest time the pause may end. With no endpointUrl, returns an empty states array and an explanatory note.',
+  tags: ['webhooks'],
+  security: [{ bearerAuth: [] }],
+  request: {
+    query: z.object({
+      endpointUrl: z.string().optional().openapi({
+        example: 'https://receiver.example/webhooks',
+        description: 'Receiver URL to inspect. Omit to receive an empty states list.',
+      }),
+    }),
+  },
+  responses: {
+    '200': successResponse(
+      z.object({
+        total: z.number(),
+        states: z.array(z.object({
+          endpointUrl: z.string(),
+          state: z.enum(['closed', 'open', 'half-open']),
+          paused: z.boolean(),
+          reason: z.enum([
+            'deliveries-allowed',
+            'failure-threshold',
+            'reset-elapsed',
+            'half-open-probe-in-flight',
+          ]),
+          consecutiveFailures: z.number(),
+          failureCount: z.number(),
+          threshold: z.number(),
+          resetMs: z.number(),
+          lastFailureTime: z.string().nullable(),
+          resumeAt: z.string().nullable(),
+          nextAttemptTime: z.string().nullable(),
+        })),
+        note: z.string().optional(),
+        observedAt: z.string().optional(),
+      }),
+      {
+        success: true,
+        data: {
+          total: 1,
+          states: [{
+            endpointUrl: 'https://receiver.example/webhooks',
+            state: 'open',
+            paused: true,
+            reason: 'failure-threshold',
+            consecutiveFailures: 4,
+            failureCount: 4,
+            threshold: 4,
+            resetMs: 300000,
+            lastFailureTime: '2023-11-14T22:13:20.003Z',
+            resumeAt: '2023-11-14T22:18:20.003Z',
+            nextAttemptTime: '2023-11-14T22:18:20.003Z',
+          }],
+          observedAt: '2023-11-14T22:14:20.003Z',
+        },
+        meta: { timestamp: '2023-11-14T22:14:20.003Z', requestId: 'req_abc123' },
+      },
+    ),
+    '400': errorResponseWithExample(
+      'Invalid endpointUrl query parameter',
+      'INVALID_ENDPOINT_URL',
+      'endpointUrl must be a string'
+    ),
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
+  },
+});
 
 registry.registerPath({
   method: 'post',
@@ -1833,14 +3852,21 @@ registry.registerPath({
             eventType: z.string().nullable().openapi({ example: 'stream.created' }),
             event: z.record(z.string(), z.unknown()).nullable().openapi({ description: 'Parsed event payload' }),
           }),
+          example: {
+            ok: true,
+            deliveryId: 'del_01HXYZ',
+            eventType: 'stream.created',
+            event: { streamId: 'stream-abc123', amount: '1000000.0000000' },
+          },
         },
       },
     },
     '400': errorResponses['400'],
-    '401': {
-      description: 'Invalid signature or missing required headers',
-      content: { 'application/json': { schema: ErrorEnvelope } },
-    },
+    '401': errorResponseWithExample(
+      'Invalid signature or missing required headers',
+      'UNAUTHORIZED',
+      'Webhook signature verification failed'
+    ),
     '409': {
       description: 'Duplicate delivery — already processed this delivery ID',
       content: {
@@ -1850,13 +3876,19 @@ registry.registerPath({
             message: z.string(),
             deliveryId: z.string(),
           }),
+          example: {
+            error: 'duplicate_delivery',
+            message: 'Duplicate delivery id',
+            deliveryId: 'del_01HXYZ',
+          },
         },
       },
     },
-    '413': {
-      description: 'Payload too large (> 1 MB)',
-      content: { 'application/json': { schema: ErrorEnvelope } },
-    },
+    '413': errorResponseWithExample(
+      'Payload too large (> 1 MB)',
+      'PAYLOAD_TOO_LARGE',
+      'Request payload exceeds the maximum allowed size'
+    ),
   },
 });
 
@@ -1874,7 +3906,16 @@ registry.registerPath({
   responses: {
     '200': {
       description: 'Queued',
-      content: { 'application/json': { schema: z.record(z.string(), z.unknown()) } },
+      content: {
+        'application/json': {
+          schema: z.record(z.string(), z.unknown()),
+          example: {
+            ok: true,
+            outboxId: 'out_01HXYZ',
+            message: 'Webhook queued for delivery',
+          },
+        },
+      },
     },
     '400': errorResponses['400'],
   },
@@ -1886,11 +3927,31 @@ registry.registerPath({
   method: 'get',
   path: '/metrics',
   summary: 'Prometheus metrics',
+  description:
+    'Returns Prometheus-format metrics for scraping. Protected by Bearer token authorization using ADMIN_API_KEY or an authorized JWT token with admin/data-protection-officer role. Unauthorised requests are refused and logged.',
   tags: ['observability'],
+  security: [{ bearerAuth: [] }],
   responses: {
     '200': {
       description: 'Prometheus text format',
-      content: { 'text/plain': { schema: z.string() } },
+      content: {
+        'text/plain': {
+          schema: z.string(),
+          example:
+            '# HELP http_requests_total Total HTTP requests\n' +
+            '# TYPE http_requests_total counter\n' +
+            'http_requests_total{method="GET",path="/health"} 42\n',
+        },
+      },
+    },
+    '401': {
+      description: 'Unauthorized — missing or invalid Bearer authorization scheme/token',
+    },
+    '403': {
+      description: 'Forbidden — invalid admin credentials or insufficient role',
+    },
+    '503': {
+      description: 'Service Unavailable — admin API / ADMIN_API_KEY is not configured',
     },
   },
 });
@@ -1927,13 +3988,18 @@ export function buildOpenApiSpec(): Record<string, unknown> {
     openapi: '3.1.0',
     info: {
       title: 'Fluxora Backend API',
-      version: '0.1.0',
+      version: '0.2.0',
       description:
         'REST API and WebSocket protocol for the Fluxora treasury streaming protocol on Stellar.\n\n' +
         '### WebSocket Protocol\n' +
         'Fluxora exposes real-time stream updates on the WebSocket endpoint `/ws/streams` (Switching Protocols upgrade).\n' +
         'Clients can connect and send JSON control frames over the open channel. ' +
         'See components `WebSocketSubscribeMessage`, `WebSocketUnsubscribeMessage`, and `WebSocketSubscriptionFilter` for client payload schemas.\n\n' +
+        '### Content Negotiation\n' +
+        'The API only produces `application/json`. The supported `Accept` media ranges are ' +
+        '`application/json`, `application/*`, `application/*+json` (vendor JSON subtypes), and `*/*`. ' +
+        'A request whose `Accept` header cannot be satisfied by any of these — or that disallows them ' +
+        'with `q=0` — is rejected with `406 Not Acceptable` and the standard error envelope.\n\n' +
         'Covers stream CRUD, health, admin, indexer ingestion, webhook delivery, and observability.',
       contact: {
         name: 'Fluxora Engineering',

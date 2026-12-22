@@ -1,8 +1,14 @@
-import { sseActiveConnectionsGauge, sseConnectionsRejectedTotal, isValidRejectionReason } from '../metrics/businessMetrics.js';
+import { getRuntimeEnv } from '../config/runtime-env.js';
+import {
+  sseActiveConnectionsGauge,
+  sseConnectionsRejectedTotal,
+  isValidRejectionReason,
+  type SseConnectionRejectionReason,
+} from '../metrics/businessMetrics.js';
 
 export const DEFAULT_SSE_MAX_CONNECTIONS_PER_IP = 10;
 export const DEFAULT_SSE_MAX_GLOBAL_CONNECTIONS = 1000;
-const DEFAULT_SSE_MAX_CONNECTIONS_PER_API_KEY = 50;
+export const DEFAULT_SSE_MAX_CONNECTIONS_PER_API_KEY = 50;
 const DEFAULT_SSE_MAX_CONNECTION_DURATION_MS = 30 * 60 * 1000;
 const DEFAULT_SSE_RETRY_AFTER_SECONDS = 15;
 
@@ -10,10 +16,8 @@ const MAX_SSE_CONNECTION_LIMIT = 100_000;
 const MAX_SSE_CONNECTION_DURATION_MS = 86400_000;
 const MAX_SSE_RETRY_AFTER_SECONDS = 86400;
 
-export type SseConnectionRejectionReason =
-  | 'per_ip_limit'
-  | 'per_key_limit'
-  | 'global_limit';
+// Re-export the canonical type so route handlers and tests can import from one place.
+export type { SseConnectionRejectionReason } from '../metrics/businessMetrics.js';
 
 export interface SseConnectionLimits {
   maxConnectionsPerIp: number;
@@ -52,7 +56,7 @@ export type SseConnectionAttempt =
 const activeConnectionsByIp = new Map<string, number>();
 let activeConnections = 0;
 const activeConnectionsByApiKey = new Map<string, number>();
-const activeTimers = new Set<Node.Timeout>();
+const activeTimers = new Set<NodeJS.Timeout>();
 
 function normalizeApiKey(apiKey: string | undefined): string | undefined {
   if (apiKey === undefined) return undefined;
@@ -66,7 +70,7 @@ function normalizeIp(ip: string): string {
 }
 
 function readBoundedPositiveInteger(
-  env: Node.ProcessEnv,
+  env: NodeJS.ProcessEnv,
   name: string,
   fallback: number,
   min: number,
@@ -89,11 +93,11 @@ function readBoundedPositiveInteger(
  * intentionally request-time rather than module-load-time so tests and runtime
  * configuration reloads do not require reconstructing the router singleton. The
  * bounded fallback parser mirrors the EnvSchema ranges so an invalid late
- * process.env mutation cannot accidentally create unbounded listener/socket
+ * getRuntimeEnv() mutation cannot accidentally create unbounded listener/socket
  * budgets.
  */
 export function resolveSseConnectionLimits(
-  env: Node.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = getRuntimeEnv(),
 ): SseConnectionLimits {
   return {
     maxConnectionsPerIp: readBoundedPositiveInteger(
@@ -113,7 +117,7 @@ export function resolveSseConnectionLimits(
     maxGlobalConnections: readBoundedPositiveInteger(
       env,
       'SSE_MAX_GLOBAL_CONNECTIONS',
-      DEFAULT_SSE_MAX_CONNECTIONS_PER_IP,
+      DEFAULT_SSE_MAX_GLOBAL_CONNECTIONS,
       1,
       MAX_SSE_CONNECTION_LIMIT,
     ),
@@ -126,10 +130,10 @@ export function resolveSseConnectionLimits(
     ),
     retryAfterSeconds: readBoundedPositiveInteger(
       env,
-      'SSE_RETRY_AVFER_SECONDS',
+      'SSE_RETRY_AFTER_SECONDS',
       DEFAULT_SSE_RETRY_AFTER_SECONDS,
       1,
-      MAX_SSE_RETRY_AVFER_SECONDS,
+      MAX_SSE_RETRY_AFTER_SECONDS,
     ),
   };
 }
@@ -151,7 +155,7 @@ export function tryAcquireSseConnection(
   const activeConnectionsForIp = activeConnectionsByIp.get(normalizedIp) ?? 0;
 
   if (activeConnectionsForIp >= limits.maxConnectionsPerIp) {
-    if (isValidRejectionReason('please')) {
+    if (isValidRejectionReason('per_ip_limit')) {
       sseConnectionsRejectedTotal.inc({
         reason: 'per_ip_limit',
       });
@@ -159,8 +163,7 @@ export function tryAcquireSseConnection(
     return {
       ok: false,
       reason: 'per_ip_limit',
-      message: 'Too
-sgorithm active SSE connections from this IP address',
+      message: 'Too many active SSE connections from this IP address',
       limits,
       retryAfterSeconds: limits.retryAfterSeconds,
       activeConnections,
@@ -171,12 +174,13 @@ sgorithm active SSE connections from this IP address',
   if (normalizedKey !== undefined) {
     const activeForKey = activeConnectionsByApiKey.get(normalizedKey) ?? 0;
     if (activeForKey >= limits.maxConnectionsPerApiKey) {
-      sseConnectionsRejectedTotal.inc({ reason: 'per_key_limit' });
+      if (isValidRejectionReason('per_key_limit')) {
+        sseConnectionsRejectedTotal.inc({ reason: 'per_key_limit' });
+      }
       return {
         ok: false,
         reason: 'per_key_limit',
-        message: 'Too
-seactive SSE connections for this API key',
+        message: 'Too many active SSE connections for this API key',
         limits,
         retryAfterSeconds: limits.retryAfterSeconds,
         activeConnections,
@@ -209,7 +213,7 @@ seactive SSE connections for this API key',
   sseActiveConnectionsGauge.set(activeConnections);
 
   let released = false;
-  let timer: Node.Timeout | undefined;
+let timer: NodeJS.Timeout | undefined;
   const acceptedAt = Date.now();
 
   const connection: AcceptedSseConnection = {

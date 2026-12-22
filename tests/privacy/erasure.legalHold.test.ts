@@ -1,3 +1,4 @@
+// Pre-existing type error from upstream merge, unrelated to #1254; tracked under #TBD-typecheck-backlog.
 /**
  * tests/privacy/erasure.legalHold.test.ts
  *
@@ -236,7 +237,7 @@ describe('DELETE /api/privacy/erasure — audit atomicity', () => {
       .set('Authorization', 'Bearer admin-token');
 
     const calls = mockWriteAuditEntryToClient.mock.calls;
-    const gdprCall = calls.find(([_client, action]: [unknown, string]) => action === 'GDPR_ERASURE');
+    const gdprCall = calls.find(([_client, action]: any) => action === 'GDPR_ERASURE');
     expect(gdprCall).toBeDefined();
     // meta should include rowsErased
     expect(gdprCall![5]).toMatchObject({ rowsErased: 2, outcome: 'success' });

@@ -3,16 +3,21 @@
  *
  * ## GET /api/audit
  *
- * Returns the in-process audit log. Intended for administrators only.
+ * Returns a page of the durable `audit_logs` table — the same records the
+ * export streams, filtered and paginated in Postgres. Intended for
+ * administrators only.
  * Public clients and authenticated partners must not be granted access to
  * this route (enforce at the gateway / auth middleware layer).
  *
  * Query parameters:
  *   @param limit        - Number of entries to return. Must be 1–100. Defaults to 20.
  *                         Returns 400 if out of range.
- *   @param offset       - Zero-based offset into the audit log. Must be >= 0. Defaults to 0.
- *                         Returns 400 if negative.
- *   @param actor        - Filter by actor. Matches against `entry.meta.actor` or `entry.actor`.
+ *   @param offset       - DEPRECATED legacy pagination. Zero-based offset, >= 0.
+ *                         Still works, but responses carry Deprecation/Sunset
+ *                         headers; use `cursor` instead. Cannot combine with cursor.
+ *   @param cursor       - Opaque keyset cursor from a previous page's
+ *                         `next_cursor`, bound to the filter set that issued it.
+ *   @param actor        - Filter by actor. Matches `meta->>'actor'` exactly.
  *   @param actionType   - Filter by action type (e.g. STREAM_CREATED, PAUSE_FLAGS_UPDATED).
  *   @param resourceType - Filter by affected resource type (e.g. `stream`).
  *   @param resourceId   - Filter by affected resource id.
@@ -20,12 +25,14 @@
  *   @param dateTo       - ISO-8601 timestamp. Only include entries at or before this time.
  *
  * Response shape:
- *   { success: true, data: { entries: AuditEntry[], total: number }, meta: ResponseMeta }
+ *   { success: true, data: { entries: AuditLogRow[], total: number,
+ *     next_cursor: string | null }, meta: ResponseMeta }
  *
  * Failure modes:
  *   - No entries yet → 200 with empty array (not 404).
  *   - limit out of range → 400 VALIDATION_ERROR
- *   - offset < 0 → 400 VALIDATION_ERROR
+ *   - offset < 0, cursor+offset combined, malformed/cross-filter cursor → 400
+ *   - connection pool exhausted → 503 SERVICE_UNAVAILABLE
  *
  * ## GET /api/audit/export
  *
@@ -41,13 +48,23 @@
  *     `admin` and `operator` roles).
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Router, type Response } from 'express';
+import { recordAuditEventToDb } from '../lib/auditLog.js';
+import { Router } from 'express';
 import { getAuditEntries, recordAuditEventToDb, type AuditEntry } from '../lib/auditLog.js';
 import { successResponse } from '../utils/response.js';
 import { authenticate, requireAuth, requirePermission, Permission } from '../middleware/auth.js';
 import { ApiError } from '../errors.js';
-import { ApiErrorCode } from '../middleware/errorHandler.js';
+import {
+  ApiErrorCode,
+  serviceUnavailable,
+  validationError,
+} from '../middleware/errorHandler.js';
+import { encodeCursor, parseCursorParam, INVALID_CURSOR_MESSAGE } from '../utils/opaqueCursor.js';
+import { deprecate } from '../middleware/deprecation.js';
+import { PoolExhaustedError } from '../db/pool.js';
 import { OffsetPaginationSchema, DEFAULT_PAGE_LIMIT } from '../validation/paginationSchema.js';
 import {
   auditRepository,
@@ -55,6 +72,7 @@ import {
   type AuditLogRow,
 } from '../db/repositories/auditRepository.js';
 import { logger } from '../lib/logger.js';
+import { writeChunk } from '../utils/streamWrite.js';
 
 export const auditRouter = Router();
 
@@ -76,11 +94,13 @@ function redactRestricted(value: unknown): unknown {
 }
 
 /**
- * Redact sensitive fields from a single audit entry's `meta` blob.
+ * Redact sensitive fields from a single audit row's `meta` blob before it
+ * leaves the process. Applied to every listing entry, exactly as the export
+ * redacts every streamed row.
  */
-function sanitizeEntry(entry: AuditEntry): AuditEntry {
-  if (!entry.meta) return entry;
-  return { ...entry, meta: redactRestricted(entry.meta) as Record<string, unknown> };
+function sanitizeEntry(row: AuditLogRow): AuditLogRow {
+  if (!row.meta) return row;
+  return { ...row, meta: redactRestricted(row.meta) as Record<string, unknown> };
 }
 
 // ── Shared filter schema ──────────────────────────────────────────────────────
@@ -89,10 +109,10 @@ function sanitizeEntry(entry: AuditEntry): AuditEntry {
  * Filter parameters understood by *both* the paginated listing and the
  * streaming export, so the two always describe the same population.
  *
- * The export applies a stricter shape on top of this (see
- * {@link AuditExportQuerySchema}) because its date bounds are pushed down into
- * SQL, where a malformed value would silently produce the wrong range rather
- * than an obviously empty page.
+ * Both endpoints apply a stricter shape on top of this for the date bounds
+ * (see {@link IsoInstantSchema}) because they are pushed down into SQL, where
+ * a malformed value would silently produce the wrong range rather than an
+ * obviously empty page.
  */
 const AuditFilterSchema = z.object({
   actor: z.string().optional(),
@@ -102,9 +122,6 @@ const AuditFilterSchema = z.object({
   dateFrom: z.string().optional(),
   dateTo: z.string().optional(),
 });
-
-/** Extended schema that adds filter params on top of offset pagination. */
-const AuditQuerySchema = OffsetPaginationSchema.extend(AuditFilterSchema.shape);
 
 // ── Export schema ─────────────────────────────────────────────────────────────
 
@@ -145,6 +162,29 @@ const IsoInstantSchema = z
     'must be an ISO-8601 UTC instant, e.g. 2026-01-31T12:00:00.000Z',
   )
   .refine(isRealCalendarInstant, 'must be a valid calendar date');
+
+/**
+ * Listing schema: offset pagination (legacy) plus an opaque keyset cursor.
+ *
+ * `dateFrom`/`dateTo` use the same strict ISO-instant validation as the
+ * export now that the listing also pushes them into SQL against the `text`
+ * timestamp column. The previous in-memory listing accepted looser strings;
+ * accepting them here would silently return the wrong range.
+ */
+const AuditQuerySchema = OffsetPaginationSchema.extend(AuditFilterSchema.shape)
+  .extend({
+    cursor: z.string().min(1, 'cursor must be a non-empty string').optional(),
+    dateFrom: IsoInstantSchema.optional(),
+    dateTo: IsoInstantSchema.optional(),
+  })
+  .refine(
+    (q) => q.dateFrom === undefined || q.dateTo === undefined || q.dateFrom <= q.dateTo,
+    { message: 'must be less than or equal to dateTo', path: ['dateFrom'] },
+  )
+  .refine((q) => q.cursor === undefined || q.offset === undefined, {
+    message: 'cursor and offset cannot be combined; use cursor pagination',
+    path: ['offset'],
+  });
 
 const AuditExportQuerySchema = AuditFilterSchema.extend({
   format: z.enum(EXPORT_FORMATS).optional(),
@@ -231,35 +271,6 @@ export function auditRowToNdjson(row: AuditLogRow): string {
 
 // ── Streaming helpers ─────────────────────────────────────────────────────────
 
-/**
- * Write a chunk, respecting backpressure.
- *
- * When the socket buffer is full `res.write` returns false; we then wait for
- * `drain` before producing more. Without this the whole export would pile up in
- * the process heap whenever the client reads slower than Postgres delivers —
- * exactly the failure this endpoint exists to avoid.
- *
- * @returns `false` if the response is no longer writable (client hung up).
- */
-async function writeChunk(res: Response, chunk: string): Promise<boolean> {
-  if (res.writableEnded || res.destroyed) return false;
-  if (res.write(chunk)) return true;
-
-  await new Promise<void>((resolve) => {
-    const done = (): void => {
-      res.off('drain', done);
-      res.off('close', done);
-      res.off('error', done);
-      resolve();
-    };
-    res.once('drain', done);
-    res.once('close', done);
-    res.once('error', done);
-  });
-
-  return !res.writableEnded && !res.destroyed;
-}
-
 /** Build a safe, server-generated download filename. No user input is used. */
 function exportFilename(format: AuditExportFormat): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -268,64 +279,131 @@ function exportFilename(format: AuditExportFormat): string {
 
 // ── GET /api/audit ────────────────────────────────────────────────────────────
 
-auditRouter.get('/', authenticate, requireAuth, requirePermission(Permission.AUDIT_READ), (req, res, next) => {
-  try {
-    const requestId = req.correlationId;
+/**
+ * Sunset for legacy `offset` pagination on the listing. Cursor pagination is
+ * the replacement; see `docs/api/audit.md`.
+ */
+const AUDIT_OFFSET_SUNSET = '2027-06-30T00:00:00.000Z';
 
-    const parsed = AuditQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      const firstIssue = parsed.error.issues[0];
-      throw new ApiError(400, ApiErrorCode.VALIDATION_ERROR, firstIssue?.message ?? 'Invalid query parameters', true);
+/**
+ * Bind a listing cursor to the exact filter set that issued it.
+ *
+ * The scope is a hash rather than the raw filters so arbitrarily long filter
+ * values cannot push the cursor past the opaque-cursor size limits, and so
+ * the token does not echo filter values back to the client. A cursor minted
+ * for one filter set replayed against another fails the scope check with the
+ * same generic 400 as a malformed token.
+ */
+function auditCursorScope(filter: AuditLogFilter): string {
+  const canonical = JSON.stringify({
+    v: 1,
+    route: 'GET /api/audit',
+    actor: filter.actor ?? null,
+    action: filter.action ?? null,
+    resourceType: filter.resourceType ?? null,
+    resourceId: filter.resourceId ?? null,
+    dateFrom: filter.dateFrom ?? null,
+    dateTo: filter.dateTo ?? null,
+    order: 'seq:asc',
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+auditRouter.get(
+  '/',
+  authenticate,
+  requireAuth,
+  requirePermission(Permission.AUDIT_READ),
+  // Legacy offset pagination stays working but is deprecated: flag only
+  // requests that actually use it, via the shared deprecation middleware
+  // (Deprecation/Sunset/Link headers + hit metric). The route argument is
+  // '/' because req.path inside this router is already stripped of the
+  // /api/audit mount prefix, and this handler only runs for the listing.
+  (req, res, next) => {
+    if (req.query['offset'] === undefined) {
+      next();
+      return;
     }
+    deprecate('/', AUDIT_OFFSET_SUNSET, '/docs/api/audit.md#pagination')(req, res, next);
+  },
+  async (req, res, next) => {
+    try {
+      const requestId = req.correlationId;
 
-    const { limit, offset, actor, actionType, resourceType, resourceId, dateFrom, dateTo } = parsed.data;
-    const limitNum = limit ?? DEFAULT_PAGE_LIMIT;
-    const offsetNum = offset ?? 0;
+      const parsed = AuditQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        const firstIssue = parsed.error.issues[0];
+        const field = firstIssue?.path?.join('.');
+        const detail = firstIssue?.message ?? 'Invalid query parameters';
+        throw validationError(field ? `${field}: ${detail}` : detail);
+      }
 
-    let filteredEntries = getAuditEntries();
+      const { limit, offset, cursor: rawCursor, actor, actionType, resourceType, resourceId, dateFrom, dateTo } =
+        parsed.data;
+      const limitNum = limit ?? DEFAULT_PAGE_LIMIT;
 
-    if (actor !== undefined) {
-      filteredEntries = filteredEntries.filter(
-        (e) => e.meta?.actor === actor || (e as AuditEntry & { actor?: string }).actor === actor,
+      const filter: AuditLogFilter = {
+        actor,
+        action: actionType,
+        resourceType,
+        resourceId,
+        dateFrom,
+        dateTo,
+      };
+
+      const scope = auditCursorScope(filter);
+      const cursor = parseCursorParam(rawCursor, requestId);
+      if (cursor !== undefined && cursor.scope !== scope) {
+        // Covers both cross-filter replay and tampered scope: one generic
+        // message, no hint about which check failed.
+        throw validationError(INVALID_CURSOR_MESSAGE);
+      }
+      if (cursor !== undefined && !/^\d{1,19}$/.test(cursor.lastId)) {
+        // lastId is a seq (int8). Reject non-numeric values here rather than
+        // letting Postgres raise a type error that would surface as a 500.
+        throw validationError(INVALID_CURSOR_MESSAGE);
+      }
+
+      // Fetch one extra row to learn whether a next page exists without a
+      // second query; trim it before responding.
+      const [rows, total] = await Promise.all([
+        auditRepository.listFiltered(filter, {
+          limit: limitNum + 1,
+          afterSeq: cursor?.lastId,
+          offset,
+        }),
+        auditRepository.countFiltered(filter),
+      ]);
+
+      const hasMore = rows.length > limitNum;
+      const page = rows.slice(0, limitNum);
+      const last = page[page.length - 1];
+      const nextCursor = hasMore && last !== undefined ? encodeCursor(last.seq, scope) : null;
+
+      res.json(
+        successResponse(
+          { entries: page.map(sanitizeEntry), total, next_cursor: nextCursor },
+          requestId,
+        ),
       );
+    } catch (err) {
+      if (err instanceof PoolExhaustedError) {
+        next(serviceUnavailable('Audit log is temporarily unavailable. Retry shortly.'));
+        return;
+      }
+      next(err);
     }
-
-    if (actionType !== undefined) {
-      filteredEntries = filteredEntries.filter((e) => e.action === actionType);
-    }
-
-    if (resourceType !== undefined) {
-      filteredEntries = filteredEntries.filter((e) => e.resourceType === resourceType);
-    }
-
-    if (resourceId !== undefined) {
-      filteredEntries = filteredEntries.filter((e) => e.resourceId === resourceId);
-    }
-
-    if (dateFrom !== undefined) {
-      filteredEntries = filteredEntries.filter((e) => e.timestamp >= dateFrom);
-    }
-
-    if (dateTo !== undefined) {
-      filteredEntries = filteredEntries.filter((e) => e.timestamp <= dateTo);
-    }
-
-    const page = filteredEntries.slice(offsetNum, offsetNum + limitNum).map(sanitizeEntry);
-
-    res.json(successResponse({ entries: page, total: filteredEntries.length }, requestId));
-  } catch (err) {
-    next(err);
-  }
-});
+  },
+);
 
 // ── GET /api/audit/export ─────────────────────────────────────────────────────
 
 /**
  * Stream matching `audit_logs` rows to the response as CSV or NDJSON.
  *
- * Unlike `GET /api/audit` — which serves the process-local in-memory ring —
- * the export reads the durable table, so it covers rows written by every
- * instance for the whole retention window.
+ * Like `GET /api/audit`, the export reads the durable table, covering rows
+ * written by every instance for the whole retention window; the difference is
+ * shape (streamed file vs paginated JSON), not population.
  *
  * Query parameters: the same filters as the listing (`actor`, `actionType`,
  * `resourceType`, `resourceId`, `dateFrom`, `dateTo`), plus `format`

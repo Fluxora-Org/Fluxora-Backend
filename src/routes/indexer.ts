@@ -1,3 +1,4 @@
+import { getRuntimeEnv } from '../config/runtime-env.js';
 /**
  * Indexer routes.
  *
@@ -16,7 +17,7 @@
  *   - POST /events/replay and GET /status require a JWT with Permission.INDEXER_REPLAY.
  *   - All routes sit behind the shared rate limiter; none are on the public CORS allowlist.
  */
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
   payloadTooLarge,
   unauthorized,
@@ -29,14 +30,18 @@ import {
   INDEXER_RATE_LIMIT_WINDOW_MS,
   defaultIndexerEventStore,
   indexerIngestionService,
-  indexerService,
-} from '../indexer/service.js';
+} from '../indexer/ingestion.js';
+import { indexerService, replayLock, replayState } from '../indexer/service.js';
 import { IndexerDependencyState } from '../indexer/types.js';
 import { authenticate, requireAuth, requirePermission, Permission } from '../middleware/auth.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { ReplayRequestSchema, parseBody, formatZodIssues } from '../validation/schemas.js';
+import { ReplayProgress } from '../types/index.js';
 import { logger } from '../lib/logger.js';
 import { mtlsValidationMiddleware } from '../indexer/mtls.js';
+import { getReindexLock } from '../state/adminState.js';
+import { AdminStateLockError, Lock } from '../state/adminStateLock.js';
+import { recordAuditEvent } from '../lib/auditLog.js';
 
 export const indexerRouter = Router();
 
@@ -46,15 +51,15 @@ indexerRouter.use(mtlsValidationMiddleware);
 // ── Internal worker-token auth ────────────────────────────────────────────────
 
 const INDEXER_AUTH_HEADER = 'x-indexer-worker-token';
-let indexerWorkerToken = process.env.INDEXER_WORKER_TOKEN ?? 'fluxora-dev-indexer-token';
+let indexerWorkerToken = getRuntimeEnv().INDEXER_WORKER_TOKEN ?? 'fluxora-dev-indexer-token';
 
-function resolveActor(req: any): string {
+function resolveActor(req: Request): string {
   const forwardedFor = req.header('x-forwarded-for');
   const remoteAddress = req.ip || req.socket?.remoteAddress || 'unknown';
   return String(forwardedFor ?? remoteAddress);
 }
 
-function requireIndexerToken(req: any): void {
+function requireIndexerToken(req: Request): void {
   const providedToken = req.header(INDEXER_AUTH_HEADER);
   if (typeof providedToken !== 'string' || providedToken.trim() === '') {
     throw unauthorized('Indexer worker authentication is required');
@@ -64,7 +69,7 @@ function requireIndexerToken(req: any): void {
   }
 }
 
-function enforceContentLength(req: any): void {
+function enforceContentLength(req: Request): void {
   const header = req.header('content-length');
   if (!header) return;
   const parsed = Number.parseInt(header, 10);
@@ -84,7 +89,7 @@ function parseIntParam(val: unknown, name = 'Parameter'): number | undefined {
 
 // ── POST /contract-events ─────────────────────────────────────────────────────
 
-indexerRouter.post('/contract-events', async (req: any, res: any, next: any) => {
+indexerRouter.post('/contract-events', async (req: Request, res: Response, next: NextFunction) => {
   try {
     requireIndexerToken(req);
     enforceContentLength(req);
@@ -110,7 +115,7 @@ indexerRouter.post('/contract-events', async (req: any, res: any, next: any) => 
 
 import { StaleCursorError } from '../indexer/store.js';
 
-indexerRouter.get('/events/replay', async (req: any, res: any, next: any) => {
+indexerRouter.get('/events/replay', async (req: Request, res: Response, next: NextFunction) => {
   try {
     requireIndexerToken(req);
 
@@ -145,7 +150,7 @@ indexerRouter.get('/events/replay', async (req: any, res: any, next: any) => {
 
 // ── GET /events ───────────────────────────────────────────────────────────────
 
-indexerRouter.get('/events', async (req: any, res: any, next: any) => {
+indexerRouter.get('/events', async (req: Request, res: Response, next: NextFunction) => {
   try {
     requireIndexerToken(req);
 
@@ -177,33 +182,91 @@ indexerRouter.post(
   authenticate,
   requireAuth,
   requirePermission(Permission.INDEXER_REPLAY),
-  async (req: any, res: any) => {
+  async (req: Request, res: Response, next: NextFunction) => {
     const requestId = req.correlationId;
     const correlationId = req.correlationId;
 
-    const parsed = parseBody(ReplayRequestSchema, req.body);
-    if (!parsed.success) {
-      res.status(400).json(
-        errorResponse('VALIDATION_ERROR', 'Request body validation failed', formatZodIssues(parsed.issues), requestId),
-      );
-      return;
-    }
+    // Express 4 does not catch a rejection from an async handler: anything that
+    // throws below (the lock provider, the audit log) would otherwise leave the
+    // request hanging and surface as an unhandled rejection. Route it to the
+    // shared error handler instead, and give back a lock no replay will release.
+    let lock: Lock | undefined;
+    let replayStarted = false;
+    try {
+      const parsed = parseBody(ReplayRequestSchema, req.body);
+      if (!parsed.success) {
+        res.status(400).json(
+          errorResponse('VALIDATION_ERROR', 'Request body validation failed', formatZodIssues(parsed.issues), requestId),
+        );
+        return;
+      }
 
-    const { contract_id, ledger, from_block, to_block } = parsed.data;
+      const { contract_id, ledger, from_block, to_block } = parsed.data;
 
-    indexerService.replayEvents({ contract_id, ledger, from_block, to_block }).catch((err: unknown) => {
-      logger.error('Replay failed', correlationId, {
+      if (from_block !== undefined && to_block !== undefined && from_block > to_block) {
+        res.status(400).json(
+          errorResponse('VALIDATION_ERROR', 'from_block cannot be greater than to_block', undefined, requestId),
+        );
+        return;
+      }
+
+      // Guard against concurrent control operations
+      if (replayLock.isHeld() || indexerService.getReplayProgress().isReplaying) {
+        res.status(409).json(
+          errorResponse('CONFLICT', 'Replay operation already in progress', undefined, requestId),
+        );
+        return;
+      }
+
+      const lockProvider = getReindexLock();
+
+      if (lockProvider) {
+        try {
+          lock = await lockProvider.acquire();
+        } catch (err) {
+          if (err instanceof AdminStateLockError) {
+            res.status(409).json(
+              errorResponse('CONFLICT', 'A reindex operation is already in progress.', undefined, requestId),
+            );
+            return;
+          }
+          throw err;
+        }
+      }
+
+      recordAuditEvent('REINDEX_TRIGGERED', 'indexer', 'admin', correlationId, {
         contract_id,
         ledger,
-        error: err instanceof Error ? err.message : String(err),
+        from_block,
+        to_block,
       });
-    });
 
-    logger.info('Replay started', correlationId, { contract_id, ledger, from_block, to_block });
+      replayStarted = true;
+      indexerService.replayEvents({ contract_id, ledger, from_block, to_block })
+        .catch((err: unknown) => {
+          logger.error('Replay failed', correlationId, {
+            contract_id,
+            ledger,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        })
+        .finally(() => {
+          if (lock) {
+            lock.release().catch(() => {});
+          }
+        });
 
-    res.status(202).json(
-      successResponse({ message: 'Replay started', status: indexerService.getReplayProgress() }, requestId),
-    );
+      logger.info('Replay started', correlationId, { contract_id, ledger, from_block, to_block });
+
+      res.status(202).json(
+        successResponse({ message: 'Replay started', status: indexerService.getReplayProgress() }, requestId),
+      );
+    } catch (caught) {
+      if (lock && !replayStarted) {
+        lock.release().catch(() => {});
+      }
+      next(caught);
+    }
   },
 );
 
@@ -219,13 +282,13 @@ indexerRouter.get(
   authenticate,
   requireAuth,
   requirePermission(Permission.INDEXER_REPLAY),
-  async (req: any, res: any) => {
+  async (req: Request, res: Response) => {
     const requestId = req.correlationId;
     const correlationId = req.correlationId;
     try {
       // Use the DB-backed extended snapshot so persisted replay checkpoints
       // survive restarts (falls back to the in-memory snapshot on read error).
-      const progress = await indexerService.getReplayProgressExtended();
+      const progress: ReplayProgress = await indexerService.getReplayProgressExtended();
       res.status(200).json(successResponse(progress, requestId));
     } catch (err: unknown) {
       logger.error('Failed to get indexer status', correlationId, {
@@ -237,6 +300,8 @@ indexerRouter.get(
 );
 
 // ── Test helpers (consumed by tests only) ────────────────────────────────────
+
+export { replayLock, replayState };
 
 export function setIndexerIngestAuthToken(token: string): void {
   indexerWorkerToken = token;
@@ -256,10 +321,20 @@ export function resetIndexerState(): void {
   }
   indexerIngestionService.setStore(defaultIndexerEventStore);
   indexerIngestionService.resetRuntimeState();
-  indexerWorkerToken = process.env.INDEXER_WORKER_TOKEN ?? 'fluxora-dev-indexer-token';
+  indexerWorkerToken = getRuntimeEnv().INDEXER_WORKER_TOKEN ?? 'fluxora-dev-indexer-token';
+  replayLock.release();
+  replayState.endReplay();
 }
 
-export function getIndexerHealth() {
+export type IndexerHealth = ReturnType<typeof indexerIngestionService.getHealthSnapshot> & {
+  isReplaying: boolean;
+  authHeader: string;
+  maxBatchSize: number;
+  rateLimit: { requests: number; windowMs: number };
+  catchupTelemetry: ReturnType<typeof indexerIngestionService.getCatchupTelemetry>;
+};
+
+export function getIndexerHealth(): IndexerHealth {
   return {
     ...indexerIngestionService.getHealthSnapshot(),
     isReplaying: indexerService.getReplayProgress().isReplaying,

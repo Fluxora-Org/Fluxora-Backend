@@ -73,6 +73,7 @@ export function createPostgresChecker(
 
   return {
     name: 'postgres',
+    timeoutMs,
     async check() {
       const start = Date.now();
       try {
@@ -123,6 +124,7 @@ export function createStellarRpcChecker(
 
   return {
     name: 'stellar_rpc',
+    timeoutMs,
     async check() {
       const start = Date.now();
       try {
@@ -143,6 +145,24 @@ export function createStellarRpcChecker(
         const raw = err instanceof Error ? err.message : String(err);
         return { latency, error: sanitiseErrorMessage(raw) };
       }
+    },
+  };
+}
+
+/**
+ * Checker for a dependency that is intentionally disabled (e.g. Redis when
+ * REDIS_ENABLED=false). Reports `degraded`, never `healthy`, so readiness
+ * never claims a disabled dependency is up.
+ */
+export function createDisabledChecker(
+  name: string,
+  opts: { timeoutMs?: number } = {},
+): HealthChecker {
+  return {
+    name,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    async check() {
+      return { latency: 0, degraded: true };
     },
   };
 }
@@ -171,6 +191,7 @@ export function createRedisChecker(
 
   return {
     name: 'redis',
+    timeoutMs,
     async check() {
       const start = Date.now();
       try {

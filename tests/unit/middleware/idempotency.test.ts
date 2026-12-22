@@ -2,7 +2,8 @@ import express from 'express';
 import request from 'supertest';
 import { createIdempotencyMiddleware } from '../../../src/middleware/idempotency.js';
 import { InMemoryIdempotencyStore } from '../../../src/redis/idempotencyStore.js';
-import { IdempotencyConflictSchema } from '../../../src/validation/idempotency.js';
+import { ApiErrorCode } from '../../../src/middleware/errorHandler.js';
+import { isErrorEnvelope } from '../../../src/utils/response.js';
 
 describe('Idempotency Middleware', () => {
   let app: express.Express;
@@ -12,6 +13,11 @@ describe('Idempotency Middleware', () => {
     store = new InMemoryIdempotencyStore();
     app = express();
     app.use(express.json({ limit: '1mb' }));
+    app.use((req, _res, next) => {
+      const header = req.headers['x-tenant-id'];
+      req.keyId = (Array.isArray(header) ? header[0] : header) || 'anonymous';
+      next();
+    });
     app.use(createIdempotencyMiddleware(store));
 
     app.post('/test', (req, res) => {
@@ -30,9 +36,13 @@ describe('Idempotency Middleware', () => {
     expect(response.headers['idempotency-replayed']).toBe('false');
     expect(response.body.data).toEqual(body);
 
-    const cached = await store.get('test-key-1');
+    const cached = await store.get('test-key-1', 'anonymous');
     expect(cached).not.toBeNull();
-    expect(cached?.requestFingerprint).toBeDefined();
+    if (cached && cached !== 'in_progress') {
+      expect(cached.requestFingerprint).toBeDefined();
+    } else {
+      expect.fail('expected cached entry');
+    }
   });
 
   it('should return a replayed response on matching body', async () => {
@@ -65,12 +75,10 @@ describe('Idempotency Middleware', () => {
       .send({ foo: 'baz' });
 
     expect(response.status).toBe(409);
-    expect(response.body.error).toBe('idempotency_conflict');
-    expect(response.body.stored_hash).toBeDefined();
-    expect(response.body.incoming_hash).toBeDefined();
-    
-    // Validate with schema
-    IdempotencyConflictSchema.parse(response.body);
+    expect(response.body.error.code).toBe(ApiErrorCode.IDEMPOTENCY_CONFLICT);
+    expect(response.body.error.details.storedHash).toBeDefined();
+    expect(response.body.error.details.incomingHash).toBeDefined();
+    expect(isErrorEnvelope(response.body)).toBe(true);
   });
 
   it('should normalize body: whitespace and key ordering', async () => {
@@ -125,5 +133,34 @@ describe('Idempotency Middleware', () => {
     // Should treat as a fresh request
     expect(response.status).toBe(201);
     expect(response.headers['idempotency-replayed']).toBe('false');
+  });
+
+  it('should isolate keys by tenant (tenant A vs tenant B)', async () => { await request(app).post('/test').set('Idempotency-Key', 'tenant-isolated').set('x-tenant-id', 'tenant-a').send({ foo: 'bar' }); const res2 = await request(app).post('/test').set('Idempotency-Key', 'tenant-isolated').set('x-tenant-id', 'tenant-b').send({ foo: 'baz' }); expect(res2.status).toBe(201); expect(res2.headers['idempotency-replayed']).toBe('false'); });
+
+  it('should reject concurrent requests with 409', async () => { app.post('/delayed', async (req, res) => { await new Promise(r => setTimeout(r, 100)); res.status(201).json({ message: 'success' }); }); const req1 = request(app).post('/delayed').set('Idempotency-Key', 'concurrent-key').send({ foo: 'bar' }); const req2 = request(app).post('/delayed').set('Idempotency-Key', 'concurrent-key').send({ foo: 'bar' }); const [res1, res2] = await Promise.all([req1, req2]); expect([res1.status, res2.status].sort()).toEqual([201, 409]); });
+
+  it('should release reservation on non-2xx response so key can be retried immediately', async () => {
+    let attempts = 0;
+    app.post('/flaky', (_req, res) => {
+      attempts += 1;
+      if (attempts === 1) {
+        res.status(500).json({ error: 'temporary failure' });
+        return;
+      }
+      res.status(201).json({ data: { ok: true } });
+    });
+
+    const first = await request(app)
+      .post('/flaky')
+      .set('Idempotency-Key', 'flaky-key')
+      .send({ foo: 'bar' });
+    expect(first.status).toBe(500);
+
+    const second = await request(app)
+      .post('/flaky')
+      .set('Idempotency-Key', 'flaky-key')
+      .send({ foo: 'bar' });
+    expect(second.status).toBe(201);
+    expect(second.headers['idempotency-replayed']).toBe('false');
   });
 });

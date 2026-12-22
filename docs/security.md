@@ -1,5 +1,17 @@
 # Security: SQL Injection and Dependency Audit
 
+## Request Body Limits
+
+Inbound request bodies are bounded **while they are being read**: oversized and
+deeply nested payloads are refused mid-stream, so a limit protects memory
+instead of merely reporting a violation after the fact. Limits are configurable
+(`MAX_REQUEST_SIZE`, `MAX_JSON_DEPTH`), refusals are counted in
+`fluxora_request_body_too_large_total` and
+`fluxora_request_body_too_deep_total`, and the enforcement order is covered by
+`tests/requestProtection.streaming.test.ts`.
+
+See [request-limits.md](request-limits.md).
+
 ## SQL Injection Regression Tests
 
 We exercise repository entrypoints with adversarial inputs to confirm that
@@ -10,11 +22,44 @@ in `tests/security/streamRepository.sqli.test.ts` and use payloads from
 When running in CI against a real Postgres instance, ensure the test DB is
 isolated and reset between runs.
 
-## Dependency audit (pnpm)
+## Dependency Audit (pnpm)
 
-The repository's CI will run `pnpm audit --audit-level=high --json` and
-fail the build on any high/critical advisories unless an explicit
-exception is recorded in `.pnpm-audit-exceptions` (see CI docs).
+The repository enforces continuous security auditing of all dependencies. Findings at **moderate severity or above** fail the build unless covered by an explicit, time-bound exception.
+
+### Audit Enforcement
+
+The `security` job in CI runs:
+
+```bash
+pnpm run audit:check
+```
+
+This script (`scripts/audit-security.mjs`):
+1. Executes `pnpm audit --audit-level=moderate --json`
+2. Parses moderate/high/critical findings
+3. Validates findings against `.audit-exceptions.json`
+4. Checks exception expiry dates
+5. **Fails the build** if any finding lacks a valid exception or if any exception has expired
+
+### Remediation Windows
+
+| Severity | Maximum Window | Approval Required |
+|----------|---------------|-------------------|
+| Critical | 7 days | Engineering lead |
+| High | 14 days | Team lead |
+| Moderate | 30 days | Peer review |
+
+### Exception Process
+
+Exceptions are recorded in `.audit-exceptions.json` with:
+- Package name
+- Detailed justification (with issue tracker reference)
+- Severity level
+- Expiry date (must align with remediation windows)
+- Approver email
+- Creation date
+
+See `docs/security/dependency-audit-policy.md` for the complete exception process, validation requirements, and policy details.
 
 ## mTLS Client Certificate Validation
 
@@ -33,15 +78,16 @@ To protect browser-originated clients (such as dashboard applications) against C
 
 ### Architecture & Mechanics
 
-1. **Tokens**:
-   - **Cookie**: `fluxora_csrf` (random 32-byte hex string, SameSite=Lax/Strict).
+1. **Token Issuance & Format**:
+   - **Endpoint**: `GET /api/auth/csrf` generates a fresh random 32-byte hex token on every call, sets the `fluxora_csrf` cookie (`SameSite=Lax`, `Secure` when `NODE_ENV=production`, `HttpOnly` omitted so browser JS can read it), sets `Cache-Control: no-store`, and returns `{ token }` in the standard response envelope.
+   - **Cookie**: `fluxora_csrf` (random 32-byte hex string, `SameSite=Lax`, `Secure` in production).
    - **Header**: `X-CSRF-Token` (or case-insensitive `x-csrf-token`).
 
 2. **Scope of Enforcement**:
-   - **Target Endpoints**: Enforced on mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) to `/api/streams` (and mutating `/api` endpoints).
+   - **Target Endpoints**: Enforced on mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) to `/api/streams`, `/api/privacy`, `/api/admin`, and `/api/rate-limits`.
    - **Safe Methods**: `GET`, `HEAD`, and `OPTIONS` bypass CSRF validation.
-   - **Non-Browser Exemption**: Requests authenticated via `Authorization: Bearer <JWT>` or `X-API-Key: <Key>` headers are non-browser/machine-to-machine calls and do not use ambient browser cookies. These requests bypass CSRF checks to maintain backward compatibility with external API integrations.
-   - **Cookie-Authenticated Sessions**: Requests that rely on ambient browser cookies (and do not supply Bearer or API-key credentials) MUST present both the `fluxora_csrf` cookie and matching `X-CSRF-Token` header.
+   - **Non-Browser Exemption**: Header-only requests (e.g., `Authorization: Bearer <JWT>` or `X-API-Key: <Key>`) that do not send a `Cookie` header are unaffected and bypass CSRF checks to maintain backward compatibility with external API integrations.
+   - **Cookie-Bearing Sessions**: Any mutating request that sends a `Cookie` header MUST present both the `fluxora_csrf` cookie and a matching `X-CSRF-Token` header.
 
 3. **Constant-Time Token Comparison**:
    Token comparison is executed in constant time using the same HMAC-SHA256 approach as `src/webhooks/signature.ts`. Both inputs are HMAC-hashed before comparison with `crypto.timingSafeEqual` to eliminate timing side-channels from variable-length inputs:

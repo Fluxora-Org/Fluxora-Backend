@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The project tsconfig targets ES2020 without DOM lib; `HeadersInit` comes from
+// the Fetch API type surface, so alias the narrow shape used by these stubs.
+type HeadersInit = Record<string, string>;
 import { WebhookDispatcher } from '../../src/webhooks/service.js';
 import type { EnhancedRetryPolicy } from '../../src/webhooks/retry.js';
 import { FakeRedisClient } from '../../src/redis/__test__/fakeRedisClient.js';
@@ -7,8 +11,8 @@ import { RedisWebhookCircuitBreakerStore } from '../../src/redis/webhookCircuitB
 interface MockClient {
   queries: Array<{ sql: string; params: unknown[] | undefined }>;
   rows: unknown[];
-  query: ReturnType<typeof vi.fn>;
-  release: ReturnType<typeof vi.fn>;
+  query: any;
+  release: any;
 }
 
 const policy: EnhancedRetryPolicy = {
@@ -51,7 +55,7 @@ function createDispatcher(
     batchSize: 5,
     policy,
     pool: {
-      connect: vi.fn(async () => client),
+      connect: vi.fn(async () => client) as any,
     },
     circuitBreakerStore: breaker,
   });
@@ -94,9 +98,7 @@ describe('WebhookDispatcher outbox polling', () => {
         created_at: new Date(),
       },
     ]);
-    global.fetch = vi.fn(
-      async () => new Response(null, { status: 204, headers: { 'Content-Type': 'application/json' } })
-    ) as unknown as typeof fetch;
+    global.fetch = vi.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
 
     await createDispatcher(client, breaker).pollOnce();
 
@@ -254,10 +256,10 @@ describe('WebhookDispatcher outbox polling', () => {
       if (sql.includes('UPDATE webhook_outbox SET processed = true')) {
         throw new Error('Simulated crash during DB acknowledgement');
       }
-      return originalQuery(sql, params);
+      return (originalQuery as any)(sql, params);
     });
 
-    let fetchHeaders: HeadersInit | undefined;
+    let fetchHeaders: RequestInit['headers'] | undefined;
     global.fetch = vi.fn(async (url, init) => {
       fetchHeaders = init?.headers;
       return new Response(null, { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -280,7 +282,7 @@ describe('WebhookDispatcher outbox polling', () => {
     vi.spyOn(Date, 'now').mockReturnValue(now2);
     
     const client2 = createClient([originalRow]);
-    let fetchHeaders2: HeadersInit | undefined;
+    let fetchHeaders2: RequestInit['headers'] | undefined;
     global.fetch = vi.fn(async (url, init) => {
       fetchHeaders2 = init?.headers;
       return new Response(null, { status: 200 });
@@ -574,7 +576,7 @@ describe('WebhookDispatcher outbox polling', () => {
         batchSize: 5,
         policy: poisonPolicy,
         pool: {
-          connect: vi.fn(async () => client),
+          connect: vi.fn(async () => client) as any,
         },
         circuitBreakerStore: breaker,
       });
@@ -588,7 +590,35 @@ describe('WebhookDispatcher outbox polling', () => {
       expect(insert).toBeDefined();
     });
 
-    it('succeeds normally when response is 2xx', async () => {
+    it('delivers successfully on 204 without a Content-Type header', async () => {
+      const client = createClient([
+        {
+          id: 'success-204-no-content-type',
+          stream_id: 'stream-success-204',
+          event_type: 'stream.created',
+          payload: { id: 'evt-204', data: 'test' },
+          created_at: new Date(),
+        },
+      ]);
+
+      global.fetch = vi.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+
+      const dispatcher = createDispatcher(client, breaker);
+      await dispatcher.pollOnce();
+
+      expect(global.fetch).toHaveBeenCalledOnce();
+      expect(client.queries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sql: 'UPDATE webhook_outbox SET processed = true WHERE id = $1',
+            params: ['success-204-no-content-type'],
+          }),
+        ])
+      );
+      expect(client.queries.some((q) => q.sql.includes('INSERT INTO webhook_outbox'))).toBe(false);
+    });
+
+    it('succeeds normally with a 200 text/plain response', async () => {
       const client = createClient([
         {
           id: 'success-200-1',
@@ -600,7 +630,8 @@ describe('WebhookDispatcher outbox polling', () => {
       ]);
 
       global.fetch = vi.fn(
-        async () => new Response(null, { status: 200, headers: { 'Content-Type': 'application/json' } })
+        async () =>
+          new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
       ) as unknown as typeof fetch;
 
       const dispatcher = createDispatcher(client, breaker);

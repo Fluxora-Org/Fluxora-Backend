@@ -6,6 +6,14 @@ export async function up(pgm: MigrationBuilder): Promise<void> {
   pgm.sql('ALTER INDEX IF EXISTS contract_events_old_contract_id_idx RENAME TO idx_contract_events_old_contract_id');
   pgm.sql('ALTER INDEX IF EXISTS contract_events_old_tx_hash_idx RENAME TO idx_contract_events_old_tx_hash');
   pgm.sql('ALTER INDEX IF EXISTS contract_events_old_happened_at_idx RENAME TO idx_contract_events_old_happened_at');
+  // node-pg-migrate names indexes <table>_<column>_index and earlier migrations
+  // created named replay indexes; index names do not follow a table rename, so
+  // move them out of the way before the partitioned table recreates them.
+  pgm.sql('ALTER INDEX IF EXISTS contract_events_contract_id_index RENAME TO idx_contract_events_old_contract_id_nm');
+  pgm.sql('ALTER INDEX IF EXISTS contract_events_tx_hash_index RENAME TO idx_contract_events_old_tx_hash_nm');
+  pgm.sql('ALTER INDEX IF EXISTS contract_events_happened_at_index RENAME TO idx_contract_events_old_happened_at_nm');
+  pgm.sql('ALTER INDEX IF EXISTS idx_contract_events_contract_ledger RENAME TO idx_contract_events_old_contract_ledger');
+  pgm.sql('ALTER INDEX IF EXISTS idx_contract_events_pending_ingestion RENAME TO idx_contract_events_old_pending_ingestion');
 
   // 2. Create the new range-partitioned table
   pgm.sql(`

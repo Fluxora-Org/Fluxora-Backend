@@ -9,7 +9,7 @@
 
 import { createStreamHub, getStreamHub } from '../ws/hub.js';
 import type { Server } from 'http';
-import { info, warn } from '../utils/logger.js';
+import { info, warn } from '../lib/logger.js';
 import { addDrainableShutdownHook } from '../shutdown.js';
 
 
@@ -56,7 +56,7 @@ export function attachWebSocketServer(httpServer: Server): void {
       const hub = getStreamHub();
       if (hub) await hub.gracefulClose();
     },
-  });
+  }, { phase: 'intake', name: 'stream-channel-websocket-close', timeoutMs: 5_000 });
   warn('attachWebSocketServer is deprecated - use StreamHub directly for new code');
 }
 

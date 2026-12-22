@@ -25,16 +25,23 @@ import {
   redisCommandQueueLength,
   redisConnectionStatus,
   redisQueueLengthWarningsTotal,
+  redisReconnectsTotal,
+  redisCommandFailuresTotal,
   statusToValue,
   syncRedisGauges,
   deRegisterRedisPoolMetrics,
+  recordRedisReconnect,
+  recordRedisCommandFailure,
 } from '../../src/metrics/redisPool.js';
 import {
   collectRedisSaturationStats,
   startRedisSaturationMetrics,
   stopRedisSaturationMetrics,
   _resetTrackedClients,
+  _trackClient,
+  _untrackClient,
 } from '../../src/redis/client.js';
+import { EventEmitter } from 'node:events';
 import { registry } from '../../src/metrics.js';
 import { logger } from '../../src/lib/logger.js';
 
@@ -58,11 +65,28 @@ async function counterValue(
   return entry?.value ?? 0;
 }
 
+
+/** Minimal stand-in for a raw ioredis client, enough for tracking/stat reads. */
+function makeFakeClient(status = 'ready', queueLength = 0): EventEmitter & {
+  status: string;
+  commandQueue: { length: number };
+} {
+  const fake = new EventEmitter() as EventEmitter & {
+    status: string;
+    commandQueue: { length: number };
+  };
+  fake.status = status;
+  fake.commandQueue = { length: queueLength };
+  return fake;
+}
+
 // ── setup / teardown ─────────────────────────────────────────────────────────
 
 beforeEach(() => {
   deRegisterRedisPoolMetrics();
   redisQueueLengthWarningsTotal.reset();
+  redisReconnectsTotal.reset();
+  redisCommandFailuresTotal.reset();
   _resetTrackedClients();
 });
 
@@ -70,6 +94,8 @@ afterEach(() => {
   stopRedisSaturationMetrics();
   deRegisterRedisPoolMetrics();
   redisQueueLengthWarningsTotal.reset();
+  redisReconnectsTotal.reset();
+  redisCommandFailuresTotal.reset();
   _resetTrackedClients();
 });
 
@@ -279,10 +305,68 @@ describe('collectRedisSaturationStats', () => {
   });
 
   it('reports 0 queue length when commandQueue is undefined', () => {
-    // This tests the fallback in the access pattern:
-    // (client as any).commandQueue?.length ?? 0
-    // We can't easily inject a client without a commandQueue in the current
-    // architecture, but the nullish coalescing ensures undefined → 0.
+    const fake = new EventEmitter() as EventEmitter & { status: string };
+    fake.status = 'ready';
+    _trackClient('no-queue', fake as never);
+
+    const stats = collectRedisSaturationStats();
+
+    expect(stats).toHaveLength(1);
+    expect(stats[0]).toEqual({ commandQueueLength: 0, status: 'ready', instanceName: 'no-queue' });
+  });
+
+  it('reports one entry per tracked client instead of only the last one', () => {
+    const idempotency = makeFakeClient('ready', 3);
+    const leader = makeFakeClient('reconnecting', 7);
+
+    _trackClient('idempotency', idempotency as never);
+    _trackClient('leader-election', leader as never);
+
+    const stats = collectRedisSaturationStats();
+
+    expect(stats).toHaveLength(2);
+    expect(stats.map((s) => s.instanceName).sort()).toEqual(['idempotency', 'leader-election']);
+    expect(stats.find((s) => s.instanceName === 'idempotency')?.commandQueueLength).toBe(3);
+    expect(stats.find((s) => s.instanceName === 'leader-election')?.commandQueueLength).toBe(7);
+    expect(stats.find((s) => s.instanceName === 'leader-election')?.status).toBe('reconnecting');
+  });
+
+  it('gives clients that share a base label distinct, bounded labels', () => {
+    const first = _trackClient('default', makeFakeClient() as never);
+    const second = _trackClient('default', makeFakeClient() as never);
+    const third = _trackClient('default', makeFakeClient() as never);
+
+    expect(first).toBe('default');
+    expect(second).toBe('default-2');
+    expect(third).toBe('default-3');
+    expect(collectRedisSaturationStats().map((s) => s.instanceName)).toEqual([
+      'default',
+      'default-2',
+      'default-3',
+    ]);
+  });
+
+  it('untracks a client when it is closed', () => {
+    const client = makeFakeClient();
+    const name = _trackClient('idempotency', client as never);
+
+    _untrackClient(name, client as never);
+
+    expect(collectRedisSaturationStats()).toEqual([]);
+  });
+
+  it('ignores an untrack call from a client that does not own the label', () => {
+    const tracked = makeFakeClient();
+    const other = makeFakeClient();
+    const name = _trackClient('idempotency', tracked as never);
+
+    _untrackClient(name, other as never);
+
+    expect(collectRedisSaturationStats()).toHaveLength(1);
+
+    _untrackClient(name, tracked as never);
+
+    expect(collectRedisSaturationStats()).toEqual([]);
   });
 });
 
@@ -399,5 +483,73 @@ describe('re-registration after deregister', () => {
     const val = await redisCommandQueueLength.get();
     const entry = val.values.find((v) => v.labels['instance'] === 'default');
     expect(entry?.value).toBe(7);
+  });
+});
+
+
+// ── Reconnect vs command-failure counters (separate failure paths) ───────────
+
+describe('redis_reconnects_total / redis_command_failures_total', () => {
+  it('recordRedisReconnect increments only the reconnect counter', async () => {
+    recordRedisReconnect('default');
+    recordRedisReconnect('default');
+
+    expect(await counterValue(redisReconnectsTotal, 'default')).toBe(2);
+    expect(await counterValue(redisCommandFailuresTotal, 'default')).toBe(0);
+  });
+
+  it('recordRedisCommandFailure increments only the command-failure counter', async () => {
+    recordRedisCommandFailure('default');
+    recordRedisCommandFailure('default');
+    recordRedisCommandFailure('default');
+
+    expect(await counterValue(redisCommandFailuresTotal, 'default')).toBe(3);
+    expect(await counterValue(redisReconnectsTotal, 'default')).toBe(0);
+  });
+
+  it('reconnect and command-failure counters remain independent when both fire', async () => {
+    recordRedisReconnect('default');
+    recordRedisCommandFailure('default');
+    recordRedisReconnect('default');
+
+    expect(await counterValue(redisReconnectsTotal, 'default')).toBe(2);
+    expect(await counterValue(redisCommandFailuresTotal, 'default')).toBe(1);
+  });
+
+  it('drives reconnect via tracked client reconnecting event and asserts published value', async () => {
+    const fake = new EventEmitter() as EventEmitter & {
+      status: string;
+      commandQueue: { length: number };
+    };
+    fake.status = 'ready';
+    fake.commandQueue = { length: 0 };
+
+    _trackClient('default', fake as never);
+
+    // Drive the failure path: emit reconnecting (not a command error)
+    fake.emit('reconnecting');
+    fake.emit('reconnecting');
+
+    expect(await counterValue(redisReconnectsTotal, 'default')).toBe(2);
+    // Command failures must stay untouched — different cause, different counter
+    expect(await counterValue(redisCommandFailuresTotal, 'default')).toBe(0);
+  });
+
+  it('instance labels stay bounded to application-controlled names', async () => {
+    recordRedisReconnect('idempotency');
+    recordRedisCommandFailure('rate-limit');
+
+    const reconnectData = await redisReconnectsTotal.get();
+    const failureData = await redisCommandFailuresTotal.get();
+
+    for (const entry of [...reconnectData.values, ...failureData.values]) {
+      const label = entry.labels['instance'];
+      expect(typeof label).toBe('string');
+      // No error messages / keys / hosts as labels
+      expect(label).not.toMatch(/Error|ECONN|localhost|:\d+/);
+    }
+
+    expect(reconnectData.values.some((v) => v.labels['instance'] === 'idempotency')).toBe(true);
+    expect(failureData.values.some((v) => v.labels['instance'] === 'rate-limit')).toBe(true);
   });
 });

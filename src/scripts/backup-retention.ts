@@ -1,3 +1,4 @@
+import { getRuntimeEnv } from '../config/runtime-env.js';
 /**
  * src/scripts/backup-retention.ts
  *
@@ -179,6 +180,8 @@ export function _resetRestoreJobs(): void {
 
 // ─── Restore Execution ────────────────────────────────────────────────────────
 
+const DEFAULT_BACKUP_PREFIX = 'backups/';
+
 /**
  * Validates that `backupId` is safe to use as an S3 key.
  *
@@ -192,7 +195,6 @@ export function _resetRestoreJobs(): void {
  * @param backupId - Raw input from the HTTP request body.
  * @throws {ValidationError} when the key is unsafe.
  */
-const DEFAULT_BACKUP_PREFIX = 'backups/';
 
 /**
  * Normalize a configured S3 prefix to a non-ambiguous directory boundary.
@@ -275,7 +277,7 @@ async function executeRestore(job: RestoreJob, bucket: string, region: string): 
 
   try {
     // Derive destination key:  restored/<env>/<ts>-<filename>
-    const prefix = normalizeBackupPrefix(process.env.S3_BACKUP_PREFIX ?? DEFAULT_BACKUP_PREFIX);
+    const prefix = normalizeBackupPrefix(getRuntimeEnv().S3_BACKUP_PREFIX ?? DEFAULT_BACKUP_PREFIX);
     const filename = job.backupId.slice(prefix.length);
     const destKey = `${prefix}restored/${job.targetEnvironment}/${job.queuedAt.replace(/[:.]/g, '-')}-${filename}`;
     if (!destKey.startsWith(prefix) || destKey.includes('..')) {
@@ -328,27 +330,26 @@ export function queueRestoreJob(request: RestoreRequest): RestoreJob {
     backupId,
     confirmProduction = false,
     targetEnvironment = 'staging',
-    correlationId,
     onStatusChange,
   } = request;
 
   // ── Input validation ──────────────────────────────────────────────────────
-  const configuredPrefix = process.env.S3_BACKUP_PREFIX ?? DEFAULT_BACKUP_PREFIX;
+  const configuredPrefix = getRuntimeEnv().S3_BACKUP_PREFIX ?? DEFAULT_BACKUP_PREFIX;
   const resolvedBackupId = resolveBackupObjectKey(backupId, configuredPrefix);
 
   if (targetEnvironment === 'production' && !confirmProduction) {
-    throw new Error(
+    throw new ValidationError(
       'Restoring into the production environment requires confirmProduction: true. ' +
         'Set this flag explicitly to acknowledge the risk.'
     );
   }
 
-  const bucket = process.env.S3_BACKUP_BUCKET;
+  const bucket = getRuntimeEnv().S3_BACKUP_BUCKET;
   if (!bucket) {
-    throw new Error('S3_BACKUP_BUCKET environment variable is required for restore operations.');
+    throw new ConfigurationError('S3_BACKUP_BUCKET environment variable is required for restore operations.');
   }
 
-  const region = process.env.AWS_REGION ?? 'us-east-1';
+  const region = getRuntimeEnv().AWS_REGION ?? 'us-east-1';
 
   // ── Create job record ─────────────────────────────────────────────────────
   const job: RestoreJob = {
@@ -398,7 +399,7 @@ export function queueRestoreJob(request: RestoreRequest): RestoreJob {
 /**
  * Represents a backed-up object with metadata.
  */
-interface BackupObject {
+export interface BackupObject {
   key: string;
   size: number;
   lastModified: Date;
@@ -409,7 +410,7 @@ interface BackupObject {
 /**
  * Retention policy tiers.
  */
-interface RetentionPolicy {
+export interface RetentionPolicy {
   dailyDays: number;
   weeklyDays: number;
   monthlyDays: number;
@@ -427,8 +428,7 @@ const DEFAULT_POLICY: RetentionPolicy = {
 /**
  * Calculates the age of an object in days.
  */
-export function calculateAgeInDays(lastModified: Date): number {
-  const now = new Date();
+export function calculateAgeInDays(lastModified: Date, now: Date = new Date()): number {
   const ageMs = now.getTime() - lastModified.getTime();
   return Math.floor(ageMs / (1000 * 60 * 60 * 24));
 }
@@ -476,13 +476,11 @@ export function classifyBackup(
  */
 export function filterRetainedObjects(
   objects: BackupObject[],
-  policy: RetentionPolicy
+  _policy: RetentionPolicy
 ): BackupObject[] {
   const daily = objects.filter((o) => o.classification === 'daily');
   const weekly = objects.filter((o) => o.classification === 'weekly');
   const monthly = objects.filter((o) => o.classification === 'monthly');
-  const expired = objects.filter((o) => o.classification === 'expired');
-
   // Sort each tier by last modified (newest first)
   weekly.sort((a, b) => b.lastModified.getTime() - a.lastModified.getTime());
   monthly.sort((a, b) => b.lastModified.getTime() - a.lastModified.getTime());
@@ -527,12 +525,41 @@ export function filterRetainedObjects(
 }
 
 /**
+ * Shared selection oracle for identifying which objects to retain and delete.
+ * Enforces legal holds and retention policy on all available objects.
+ */
+export function selectObjectsForDeletion(
+  allObjects: BackupObject[],
+  policy: RetentionPolicy,
+  legalHolds: string[] = []
+): { retained: BackupObject[]; toDelete: BackupObject[] } {
+  // 1. Identify objects that match a legal hold
+  const heldKeys = new Set<string>();
+  for (const obj of allObjects) {
+    if (legalHolds.some(hold => obj.key === hold || obj.key.startsWith(hold))) {
+      heldKeys.add(obj.key);
+    }
+  }
+
+  // 2. Filter out held objects from retention logic
+  const objectsNotHeld = allObjects.filter(obj => !heldKeys.has(obj.key));
+  const retainedNotHeld = filterRetainedObjects(objectsNotHeld, policy);
+  
+  // 3. Compute deletions and retentions
+  const toDelete = objectsNotHeld.filter((obj) => !retainedNotHeld.find((r) => r.key === obj.key));
+  const retained = allObjects.filter(obj => !toDelete.find((d) => d.key === obj.key));
+
+  return { retained, toDelete };
+}
+
+/**
  * Fetches all backup objects from S3.
  */
 async function fetchBackupObjects(
   client: S3Client,
   bucket: string,
-  prefix: string
+  prefix: string,
+  now: Date = new Date()
 ): Promise<BackupObject[]> {
   const objects: BackupObject[] = [];
   let continuationToken: string | undefined;
@@ -550,7 +577,7 @@ async function fetchBackupObjects(
       for (const item of response.Contents) {
         if (!item.Key || !item.LastModified || item.Size === undefined) continue;
 
-        const ageInDays = calculateAgeInDays(item.LastModified);
+        const ageInDays = calculateAgeInDays(item.LastModified, now);
         const obj: BackupObject = {
           key: item.Key,
           size: item.Size,
@@ -627,22 +654,39 @@ async function validateBucket(client: S3Client, bucket: string): Promise<void> {
   }
 }
 
+export interface BackupRetentionOptions {
+  dryRun?: boolean;
+  prefix?: string;
+  now?: Date;
+  legalHolds?: string[];
+  confirmDeletion?: boolean;
+}
+
 /**
  * Main retention policy enforcement function.
  */
-async function enforceBackupRetention(options: {
-  dryRun?: boolean;
-  prefix?: string;
-}): Promise<void> {
-  const bucket = process.env.S3_BACKUP_BUCKET;
-  const defaultPrefix = process.env.S3_BACKUP_PREFIX ?? 'backups/';
+// Deliberate CLI exception: this standalone command is also used as an
+// operator-facing terminal tool and can run before request logging exists.
+// Its console calls are documented and excluded from the production no-console
+// rule; request/job code must use src/lib/logger.ts instead.
+export async function enforceBackupRetention(options: BackupRetentionOptions = {}): Promise<void> {
+  const bucket = getRuntimeEnv().S3_BACKUP_BUCKET;
+  const defaultPrefix = getRuntimeEnv().S3_BACKUP_PREFIX ?? 'backups/';
   const prefix = options.prefix ?? defaultPrefix;
-  const region = process.env.AWS_REGION ?? 'us-east-1';
+  const region = getRuntimeEnv().AWS_REGION ?? 'us-east-1';
   const dryRun = options.dryRun ?? false;
+  const now = options.now ?? new Date();
+  const legalHolds = options.legalHolds ?? [];
+  const confirmDeletion = options.confirmDeletion ?? false;
 
   // Validate required environment variables
   if (!bucket) {
     throw new Error('S3_BACKUP_BUCKET environment variable is required');
+  }
+
+  // Deletion confirmation check
+  if (!dryRun && !confirmDeletion) {
+    throw new Error('confirmDeletion must be true when executing actual deletion.');
   }
 
   const client = new S3Client({ region });
@@ -654,7 +698,7 @@ async function enforceBackupRetention(options: {
 
     // Fetch all backup objects
     console.log(`[INFO] Fetching backup objects from s3://${bucket}/${prefix}`);
-    const allObjects = await fetchBackupObjects(client, bucket, prefix);
+    const allObjects = await fetchBackupObjects(client, bucket, prefix, now);
 
     console.log(`[INFO] Found ${allObjects.length} backup objects`);
 
@@ -663,9 +707,8 @@ async function enforceBackupRetention(options: {
       return;
     }
 
-    // Classify and filter objects
-    const retained = filterRetainedObjects(allObjects, DEFAULT_POLICY);
-    const toDelete = allObjects.filter((obj) => !retained.find((r) => r.key === obj.key));
+    // Classify and filter objects using the shared selection oracle
+    const { retained, toDelete } = selectObjectsForDeletion(allObjects, DEFAULT_POLICY, legalHolds);
 
     // Log classification summary
     const dailyCount = allObjects.filter((o) => o.classification === 'daily').length;
@@ -742,9 +785,10 @@ async function enforceBackupRetention(options: {
  */
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const options = {
+  const options: BackupRetentionOptions = {
     dryRun: args.includes('--dry-run'),
-    prefix: undefined as string | undefined,
+    confirmDeletion: args.includes('--confirm-deletion'),
+    prefix: undefined,
   };
 
   // Parse --prefix argument

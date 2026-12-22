@@ -1,3 +1,4 @@
+import { loadConfig, type Config } from '../config/env-config.js';
 /**
  * Read-replica PostgreSQL connection pool for Fluxora Backend.
  *
@@ -28,21 +29,24 @@ import { dbReplicationLagSeconds } from '../metrics/dbMetrics.js';
 
 const { Pool } = pg;
 
-function envInt(name: string, fallback: number): number {
-  const v = process.env[name];
-  if (!v) return fallback;
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 // ── Internal state ────────────────────────────────────────────────────────────
 
 let _replicaPool: pg.Pool | null = null;
 let _replicaHealthy = false;
 let _healthCheckDone = false;
-let _lastLagCheckTime = 0;
+let _lastLagCheckTime: number | null = null;
 let _lastLagValue: number | null = null;
+let _lagFallbackActive = false;
 const LAG_CHECK_INTERVAL_MS = 30000; // 30 seconds
+
+/**
+ * Maximum replication lag (seconds) before reads are routed to the primary.
+ * Configurable via REPLICA_MAX_LAG_SECONDS (default 30 s).
+ * Set to 0 to disable lag-based fallback entirely.
+ */
+function getLagMaxSeconds(): number {
+  return loadConfig().replicaMaxLagSeconds;
+}
 
 /**
  * Extract hostname from a connection string for safe logging.
@@ -71,24 +75,19 @@ function safeHostname(connectionString: string): string {
  *   REPLICA_QUEUE_LIMIT — max queued connection requests before fast-failing
  *     (default 25). Keeps replica saturation observable separately from primary.
  */
-export function resolveReplicaPoolConfig(): PoolConfig | null {
-  const replicaUrl = process.env['DATABASE_REPLICA_URL'];
+export function resolveReplicaPoolConfig(config: Config = loadConfig()): PoolConfig | null {
+  const replicaUrl = config.databaseReplicaUrl;
   if (!replicaUrl) {
     return null;
   }
 
-  const primaryCfg = resolvePoolConfig();
-  const raw = process.env['REPLICA_STATEMENT_TIMEOUT_MS'];
-  const parsed = raw !== undefined ? parseInt(raw, 10) : NaN;
-  const replicaStatementTimeoutMs = Number.isFinite(parsed) && parsed >= 0
-    ? parsed
-    : primaryCfg.statementTimeoutMs;
+  const primaryCfg = resolvePoolConfig(config);
 
   return {
     ...primaryCfg,
     connectionString: replicaUrl,
-    replicaStatementTimeoutMs,
-    queueLimit: envInt('REPLICA_QUEUE_LIMIT', 25),
+    replicaStatementTimeoutMs: config.replicaStatementTimeoutMs,
+    queueLimit: config.replicaQueueLimit,
     poolName: 'replica',
   };
 }
@@ -122,6 +121,7 @@ export function createReplicaPool(config?: PoolConfig): pg.Pool {
     max: cfg.max,
     connectionTimeoutMillis: cfg.connectionTimeoutMillis,
     idleTimeoutMillis: cfg.idleTimeoutMillis,
+    ...(cfg.ssl !== undefined ? { ssl: cfg.ssl } : {}),
   });
 
   // Store queueLimit on the pool instance (same pattern as primary pool).
@@ -192,7 +192,7 @@ export async function checkReplicationLag(): Promise<number | null> {
   }
 
   const now = Date.now();
-  if (now - _lastLagCheckTime < LAG_CHECK_INTERVAL_MS) {
+  if (_lastLagCheckTime !== null && now - _lastLagCheckTime < LAG_CHECK_INTERVAL_MS) {
     return _lastLagValue;
   }
 
@@ -208,8 +208,9 @@ export async function checkReplicationLag(): Promise<number | null> {
         END AS lag_seconds
     `);
 
-    const lagSeconds = result.rows[0]?.lag_seconds as number | null;
-    _lastLagValue = lagSeconds ?? null;
+    const rawLag = result.rows[0]?.lag_seconds;
+    const parsedLag = rawLag === null || rawLag === undefined ? null : Number(rawLag);
+    _lastLagValue = parsedLag !== null && Number.isFinite(parsedLag) ? parsedLag : null;
     _lastLagCheckTime = now;
 
     // Update the metric
@@ -270,7 +271,31 @@ export async function getReadPool(options: GetReadPoolOptions = {}): Promise<pg.
 
   // Fast path: already resolved.
   if (_healthCheckDone) {
-    return _replicaHealthy && _replicaPool ? _replicaPool : getPool();
+    if (!_replicaHealthy || !_replicaPool) return getPool();
+
+    // Enforce lag-based fallback: if the replica is lagging beyond the
+    // configured threshold, route this read to the primary instead.
+    const maxLagSeconds = getLagMaxSeconds();
+    if (maxLagSeconds > 0) {
+      const lag = await checkReplicationLag();
+      if (lag !== null && lag > maxLagSeconds) {
+        if (!_lagFallbackActive) {
+          _lagFallbackActive = true;
+          logger.warn('Replica lag exceeds threshold — routing read to primary', undefined, {
+            lagSeconds: lag,
+            thresholdSeconds: maxLagSeconds,
+          });
+        }
+        return getPool();
+      }
+    }
+
+    if (_lagFallbackActive) {
+      _lagFallbackActive = false;
+      logger.info('Replica lag back within threshold — resuming replica reads');
+    }
+
+    return _replicaPool;
   }
 
   const cfg = resolveReplicaPoolConfig();
@@ -305,8 +330,9 @@ export function resetReplicaPool(): void {
   _replicaPool = null;
   _replicaHealthy = false;
   _healthCheckDone = false;
-  _lastLagCheckTime = 0;
+  _lastLagCheckTime = null;
   _lastLagValue = null;
+  _lagFallbackActive = false;
 }
 
 /** Replace the singleton replica pool (for tests only). */

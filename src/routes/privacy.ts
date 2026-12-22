@@ -18,6 +18,7 @@ import {
   STREAM_FIELD_POLICIES,
   REQUEST_FIELD_POLICIES,
   RETENTION_SCHEDULE,
+  LEGAL_HOLD_POLICY,
   TRUST_BOUNDARIES,
   DataClassification,
 } from '../pii/policy.js';
@@ -37,13 +38,15 @@ import {
   validationError,
   tooManyRequests,
 } from '../middleware/errorHandler.js';
-import { successResponse } from '../utils/response.js';
+import { successResponse, errorResponse } from '../utils/response.js';
 import { requireAdminAuth } from '../middleware/adminAuth.js';
+import { requireAuth } from '../middleware/auth.js';
 import { recordAuditEventToDb, recordErasureAuditLog, writeAuditEntryToClient } from '../lib/auditLog.js';
 import { hashStringSHA256 } from '../lib/security.js';
 import { getCorrelationId } from '../tracing/middleware.js';
 import { logger } from '../lib/logger.js';
 import { requireJsonContentType } from '../middleware/contentType.js';
+import { isValidStellarAccountAddress } from '../validation/stellarAddress.js';
 
 export const privacyRouter = Router();
 
@@ -99,12 +102,12 @@ function rejectUnsupportedMethods(allowedMethods: string[]) {
   return (req: Request, res: Response): void => {
     const allow = allowedMethods.join(', ');
     res.setHeader('Allow', allow);
-    res.status(405).json({
-      error: {
-        code: 'METHOD_NOT_ALLOWED',
-        message: `${req.method} is not allowed on this resource`,
-      },
-    });
+    res.status(405).json(
+      errorResponse(
+        'METHOD_NOT_ALLOWED',
+        `${req.method} is not allowed on this resource`,
+      ),
+    );
   };
 }
 
@@ -162,6 +165,26 @@ function resolvePgcryptoKey(req: Request): string {
 /** Compute the deterministic consent lookup key without storing plaintext. */
 function computeConsentAddressHash(req: Request, address: string): string {
   return computeAddressHash(address, resolvePgcryptoKey(req));
+}
+
+const BYPASS_ROLES = new Set(['admin', 'data-protection-officer']);
+
+/**
+ * Return true when the authenticated caller is either the owner of `address`
+ * or holds an admin/DPO role.
+ *
+ * Address comparison is done via the same HMAC hash used for storage so
+ * the check is normalisation-safe and never exposes the plaintext key to
+ * comparison operators.
+ */
+function isOwnerOrAdmin(req: Request, address: string): boolean {
+  const user = req.user as { address?: string; role?: string } | undefined;
+  if (!user) return false;
+  if (user.role && BYPASS_ROLES.has(user.role)) return true;
+  // Compare hashes to avoid case/whitespace divergence in raw string compare.
+  const callerHash = computeConsentAddressHash(req, user.address ?? '');
+  const targetHash = computeConsentAddressHash(req, address);
+  return callerHash === targetHash;
 }
 
 /** Parse and validate a consent write body through the shared Zod schema. */
@@ -234,15 +257,24 @@ privacyRouter.all('/policy', rejectUnsupportedMethods(['GET', 'HEAD']));
 /**
  * GET /api/privacy/retention
  *
- * Lightweight view of just the retention schedule for quick
- * compliance checks.
+ * The complete data-retention schedule for the service: every class of
+ * persisted data, the period committed to for it, the mechanism that enforces
+ * that period, and whether a legal hold can override it.
+ *
+ * This is the machine-readable half of `docs/retention-schedule.md`; both are
+ * generated from the same manifest (`RETENTION_MANIFEST` in
+ * `src/pii/retention.ts`) and `scripts/check-retention-schedule.ts` fails CI
+ * when they diverge. It is the endpoint a subject-access or erasure request
+ * should be answered from.
  */
 privacyRouter.get('/retention', (_req: Request, res: Response) => {
   res.json({
     retentionSchedule: RETENTION_SCHEDULE,
+    legalHold: LEGAL_HOLD_POLICY,
     _links: {
       self: '/api/privacy/retention',
       fullPolicy: '/api/privacy/policy',
+      document: 'docs/retention-schedule.md',
     },
   });
 });
@@ -254,11 +286,22 @@ privacyRouter.all('/retention', rejectUnsupportedMethods(['GET', 'HEAD']));
  * Upserts the recipient consent-preference document. The plaintext Stellar
  * address is accepted only at the HTTP boundary, converted to a keyed HMAC via
  * computeAddressHash, and never stored in privacy_consents.
+ *
+ * Requires a valid Bearer token. The authenticated caller must be the owner of
+ * the address in the request body, or hold an admin or data-protection-officer
+ * role.
  */
 privacyRouter.put(
   '/consent',
+  requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
     const input = parseConsentBody(req.body);
+
+    if (!isOwnerOrAdmin(req, input.address)) {
+      // Return 404 to avoid confirming that a record exists for the target address.
+      throw notFound('Privacy consent');
+    }
+
     const addressHash = computeConsentAddressHash(req, input.address);
 
     let result;
@@ -309,11 +352,23 @@ privacyRouter.all('/consent', rejectUnsupportedMethods(['PUT']));
  * Returns the stored consent preferences for a Stellar address by hashing the
  * route parameter and querying privacy_consents.address_hash. The response does
  * not echo the plaintext address or its keyed hash.
+ *
+ * Requires a valid Bearer token. The authenticated caller must be the owner of
+ * the address in the path, or hold an admin or data-protection-officer role.
+ * Cross-address requests return 404 (not 403) so the endpoint does not confirm
+ * whether a record exists for a third-party address.
  */
 privacyRouter.get(
   '/consent/:address',
+  requireAuth,
   asyncHandler(async (req: Request, res: Response) => {
     const address = parseConsentAddressParam(req.params['address']);
+
+    if (!isOwnerOrAdmin(req, address)) {
+      // Return 404, not 403, so the response does not confirm record existence.
+      throw notFound('Privacy consent');
+    }
+
     const addressHash = computeConsentAddressHash(req, address);
 
     let result;
@@ -428,12 +483,13 @@ privacyRouter.delete(
     if (
       typeof recipientAddress !== 'string' ||
       recipientAddress.trim().length === 0 ||
-      recipientAddress.length > 256
+      recipientAddress.length > 256 ||
+      !isValidStellarAccountAddress(recipientAddress.trim())
     ) {
       res.status(400).json({
         error: {
           code: 'INVALID_ADDRESS',
-          message: 'recipientAddress must be a non-empty string of at most 256 characters.',
+          message: 'recipientAddress must be a valid Stellar account address.',
         },
       });
       return;
@@ -518,15 +574,20 @@ privacyRouter.delete(
         rowsSkippedLegalHold,
       });
 
-      res.status(200).json({
-        erased: true,
-        rowsErased,
-        rowsSkippedLegalHold,
-        message:
-          rowsSkippedLegalHold > 0
-            ? `${rowsErased} row(s) erased. ${rowsSkippedLegalHold} row(s) skipped due to legal hold.`
-            : `${rowsErased} row(s) erased.`,
-      });
+      res.status(200).json(
+        successResponse(
+          {
+            erased: true,
+            rowsErased,
+            rowsSkippedLegalHold,
+            message:
+              rowsSkippedLegalHold > 0
+                ? `${rowsErased} row(s) erased. ${rowsSkippedLegalHold} row(s) skipped due to legal hold.`
+                : `${rowsErased} row(s) erased.`,
+          },
+          correlationId,
+        ),
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logger.error('PII erasure failed', correlationId, {
@@ -553,12 +614,14 @@ privacyRouter.delete(
         // ignore nested failure
       }
 
-      res.status(500).json({
-        error: {
-          code: 'ERASURE_FAILED',
-          message: 'An internal error occurred while processing the erasure request.',
-        },
-      });
+      res.status(500).json(
+        errorResponse(
+          'ERASURE_FAILED',
+          'An internal error occurred while processing the erasure request.',
+          undefined,
+          correlationId,
+        ),
+      );
     }
   },
 );

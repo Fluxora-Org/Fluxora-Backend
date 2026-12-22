@@ -24,7 +24,7 @@ import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
-import { Resource } from '@opentelemetry/resources';
+import { resourceFromAttributes } from '@opentelemetry/resources';
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -49,6 +49,40 @@ function safeUrl(value: string | undefined, fallback: string): string {
   }
 }
 
+/**
+ * Determine whether an incoming HTTP request URL is an internal health probe
+ * or metrics scrape that should be excluded from HTTP auto-instrumentation.
+ *
+ * Ignored paths (query strings and trailing slashes are stripped before matching):
+ * - `/health` and `/health/*` (e.g. `/health/ready`, `/health/live`)
+ * - `/metrics` (e.g. Prometheus scrapes like `/metrics?format=prometheus`)
+ * - `/grpc.health.v1.Health/*` (gRPC health check HTTP/2 paths)
+ *
+ * Intentionally NOT ignored:
+ * - `/health/deployment` — operator deployment-parity checklist endpoint that
+ *   runs live dependency checks and should remain traced for diagnostics.
+ * - Lookalike paths such as `/healthz-not` or `/metrics-extra`.
+ */
+export function isProbeRequest(url: string | undefined): boolean {
+  if (!url) return false;
+
+  const queryIdx = url.indexOf('?');
+  const hashIdx = url.indexOf('#');
+  let end = url.length;
+  if (queryIdx !== -1 && queryIdx < end) end = queryIdx;
+  if (hashIdx !== -1 && hashIdx < end) end = hashIdx;
+
+  const rawPath = url.slice(0, end);
+  const pathname = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+
+  if (pathname === '/health/deployment') return false;
+  if (pathname === '/health' || pathname.startsWith('/health/')) return true;
+  if (pathname === '/metrics') return true;
+  if (pathname.startsWith('/grpc.health.v1.Health/')) return true;
+
+  return false;
+}
+
 import { addShutdownHook } from '../shutdown.js';
 import { getTracer, initializeTracer } from './hooks.js';
 
@@ -57,38 +91,49 @@ import { getTracer, initializeTracer } from './hooks.js';
 let sdk: NodeSDK | null = null;
 
 /**
+ * Dependency-free access to the tracing-related environment variables.
+ *
+ * Reads straight from `process.env` so that the preload module
+ * (`src/instrumentation.ts`) never pulls in `src/config/env.ts` (which
+ * validates every secret) or the logger.
+ */
+function getTracingEnv(): Record<string, string | undefined> {
+  return process.env;
+}
+
+/**
  * Start the OpenTelemetry SDK.
  *
  * Idempotent — calling it more than once is a no-op.
  * Returns true if the SDK was started, false if disabled or already running.
  */
 export function startTracing(): boolean {
-  if (process.env.OTEL_SDK_DISABLED === 'true') return false;
+  const env = getTracingEnv();
+  if (env.OTEL_SDK_DISABLED === 'true') return false;
   if (sdk !== null) return false;
 
   try {
     const endpoint = safeUrl(
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
+      env.OTEL_EXPORTER_OTLP_ENDPOINT,
       'http://localhost:4318',
     );
 
     const exporter = new OTLPTraceExporter({
       url: `${endpoint}/v1/traces`,
-      headers: parseOtlpHeaders(process.env.OTEL_EXPORTER_OTLP_HEADERS),
+      headers: parseOtlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS),
     });
 
     sdk = new NodeSDK({
-      resource: new Resource({
-        [ATTR_SERVICE_NAME]: process.env.OTEL_SERVICE_NAME ?? 'fluxora-backend',
-        [ATTR_SERVICE_VERSION]: process.env.npm_package_version ?? '0.0.0',
+      resource: resourceFromAttributes({
+        [ATTR_SERVICE_NAME]: env.OTEL_SERVICE_NAME ?? 'fluxora-backend',
+        [ATTR_SERVICE_VERSION]: env.npm_package_version ?? '0.0.0',
       }),
       traceExporter: exporter,
       instrumentations: [
         // Propagates W3C traceparent on inbound HTTP and outbound fetch/http calls.
         new HttpInstrumentation({
-          // Suppress internal health-check noise.
-          ignoreIncomingRequestHook: (req) =>
-            req.url === '/health' || req.url === '/metrics',
+          // Suppress internal health-check and metrics-scrape noise.
+          ignoreIncomingRequestHook: (req) => isProbeRequest(req.url),
         }),
         // Auto-instruments Express route handlers and middleware.
         new ExpressInstrumentation(),
@@ -109,7 +154,7 @@ export function startTracing(): boolean {
     // Register shutdown hook to flush all pending spans and stop SDK on exit
     addShutdownHook(async () => {
       await stopTracing();
-    });
+    }, { phase: 'telemetry', name: 'opentelemetry-flush', timeoutMs: 10_000 });
 
     return true;
   } catch (err) {
@@ -124,6 +169,20 @@ export function startTracing(): boolean {
     sdk = null;
     return false;
   }
+}
+
+/**
+ * Register the tracing flush hook with the application shutdown registry.
+ *
+ * Kept out of {@link startTracing} so the preload module does not
+ * transitively import `src/shutdown.ts` → logger → config. Call this from
+ * `src/index.ts` after the application has started.
+ */
+export async function registerTracingShutdownHook(): Promise<void> {
+  const { addShutdownHook } = await import('../shutdown.js');
+  addShutdownHook(async () => {
+    await stopTracing();
+  });
 }
 
 /**
@@ -170,13 +229,14 @@ import type { SamplingConfig } from './hooks.js';
  * @returns A fully-typed {@link SamplingConfig} representing the current config.
  */
 export function getSamplingConfig(): SamplingConfig {
-  const strategy = (process.env.TRACING_SAMPLING_STRATEGY ?? 'head') as string;
+  const env = getTracingEnv();
+  const strategy = (env.TRACING_SAMPLING_STRATEGY ?? 'head') as string;
 
   // Shared helpers
   const parseRate = (raw: string | undefined, fallback: number): number => {
     if (!raw || raw.trim() === '') return fallback;
     const n = Number.parseFloat(raw);
-    return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback;
+    return Number.isFinite(n) && !Number.isNaN(n) && n >= 0 && n <= 1 ? n : fallback;
   };
 
   const parseBool = (raw: string | undefined, fallback: boolean): boolean => {
@@ -187,7 +247,7 @@ export function getSamplingConfig(): SamplingConfig {
     return fallback;
   };
 
-  const globalRate = parseRate(process.env.TRACING_SAMPLE_RATE, 1);
+  const globalRate = parseRate(env.TRACING_SAMPLE_RATE, 1);
 
   if (strategy === 'always') return { strategy: 'always' };
   if (strategy === 'never') return { strategy: 'never' };
@@ -195,43 +255,45 @@ export function getSamplingConfig(): SamplingConfig {
   if (strategy === 'tail') {
     return {
       strategy: 'tail',
-      sampleRate: parseRate(process.env.TRACING_HEAD_SAMPLE_RATE, globalRate),
-      keepErrorSpans: parseBool(process.env.TRACING_TAIL_KEEP_ERRORS, true),
+      sampleRate: parseRate(env.TRACING_HEAD_SAMPLE_RATE, globalRate),
+      keepErrorSpans: parseBool(env.TRACING_TAIL_KEEP_ERRORS, true),
     };
   }
 
   // Default: head-based sampling
-  const headRate = parseRate(process.env.TRACING_HEAD_SAMPLE_RATE, globalRate);
+  const headRate = parseRate(env.TRACING_HEAD_SAMPLE_RATE, globalRate);
 
-  let perRouteOverrides: Record<string, number> | undefined;
-  const rawOverrides = process.env.TRACING_PER_ROUTE_OVERRIDES;
-  if (rawOverrides && rawOverrides.trim().length > 0) {
+  const parseOverrides = (raw: string | undefined, name: string): Record<string, number> | undefined => {
+    if (!raw || raw.trim().length === 0) return undefined;
     try {
-      const parsed = JSON.parse(rawOverrides) as unknown;
+      const parsed = JSON.parse(raw) as unknown;
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        // Validate: only keep entries with numeric values in [0, 1]
         const validated: Record<string, number> = {};
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (typeof v === 'number' && v >= 0 && v <= 1) {
+          if (typeof v === 'number' && Number.isFinite(v) && !Number.isNaN(v) && v >= 0 && v <= 1) {
             validated[k] = v;
           }
         }
         if (Object.keys(validated).length > 0) {
-          perRouteOverrides = validated;
+          return validated;
         }
       }
     } catch {
-      // Malformed JSON — ignore overrides, log to stderr for visibility
       process.stderr.write(
-        `[tracing] TRACING_PER_ROUTE_OVERRIDES is not valid JSON — per-route overrides disabled\n`,
+        `[tracing] ${name} is not valid JSON — overrides disabled\n`,
       );
     }
-  }
+    return undefined;
+  };
+
+  const perRouteOverrides = parseOverrides(env.TRACING_PER_ROUTE_OVERRIDES, 'TRACING_PER_ROUTE_OVERRIDES');
+  const perTenantOverrides = parseOverrides(env.TRACING_PER_TENANT_OVERRIDES, 'TRACING_PER_TENANT_OVERRIDES');
 
   const config: SamplingConfig = {
     strategy: 'head',
     sampleRate: headRate,
     ...(perRouteOverrides !== undefined ? { perRouteOverrides } : {}),
+    ...(perTenantOverrides !== undefined ? { perTenantOverrides } : {}),
   };
   return config;
 }
@@ -259,17 +321,18 @@ export function getOTelBatchConfig(): OTelBatchConfig {
     return Number.isFinite(n) && n >= min ? n : fallback;
   };
 
+  const env = getTracingEnv();
   return {
     maxExportBatchSize: parseNum(
-      process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE ?? process.env.TRACING_BATCH_MAX_SIZE,
+      env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE ?? env.TRACING_BATCH_MAX_SIZE,
       512,
     ),
     scheduledDelayMillis: parseNum(
-      process.env.OTEL_BSP_SCHEDULED_DELAY_MILLIS ?? process.env.TRACING_BATCH_TIMEOUT_MS,
+      env.OTEL_BSP_SCHEDULED_DELAY_MILLIS ?? env.TRACING_BATCH_TIMEOUT_MS,
       5000,
     ),
     maxQueueSize: parseNum(
-      process.env.OTEL_BSP_MAX_QUEUE_SIZE ?? process.env.TRACING_BATCH_QUEUE_SIZE,
+      env.OTEL_BSP_MAX_QUEUE_SIZE ?? env.TRACING_BATCH_QUEUE_SIZE,
       2048,
     ),
   };
