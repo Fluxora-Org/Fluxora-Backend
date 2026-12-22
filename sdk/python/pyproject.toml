@@ -5,6 +5,7 @@ build-backend = "flit.core.buildapi"
 [project]
 name = "fluxora-sdk"
 version = "1.0.0"
+version = "0.2.0"
 description = "Fluxora Backend: Off-chain companion to the streaming contract."
 readme = "README.md"
 authors = [

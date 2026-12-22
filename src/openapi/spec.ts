@@ -3988,7 +3988,7 @@ export function buildOpenApiSpec(): Record<string, unknown> {
     openapi: '3.1.0',
     info: {
       title: 'Fluxora Backend API',
-      version: '0.1.0',
+      version: '0.2.0',
       description:
         'REST API and WebSocket protocol for the Fluxora treasury streaming protocol on Stellar.\n\n' +
         '### WebSocket Protocol\n' +

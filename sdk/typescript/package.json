@@ -1,6 +1,7 @@
 {
   "name": "@fluxora/sdk",
   "version": "1.0.0",
+  "version": "0.2.0",
   "description": "Typed TypeScript client SDK for the Fluxora Backend API — generated from openapi.yaml.",
   "main": "./src/index.ts",
   "module": "./src/index.ts",
