@@ -159,8 +159,10 @@ issue #1519). 163 variables across 11 subsystems.
 | `SSE_RETRY_AFTER_SECONDS` | Seconds advertised to SSE clients after a 429 via Retry-After. @default 15 | `15` |
 | `SSE_RETRY_MS` | Milliseconds the browser EventSource waits before reconnecting (sent as SSE retry: directive). @default 5000 | `5000` |
 | `WORKER_ENABLED` | Run background queue workers inside this process. @default false | `false` |
+| `WS_ABUSE_THRESHOLD` | Rejected WebSocket attempts within the abuse window before an IP is banned. @default 5 | `5` |
 | `WS_ALLOWED_ORIGINS` | Comma-separated allowed origins for WebSocket connections. | — |
 | `WS_AUTH_REQUIRED` | Require Origin allowlist checks on WebSocket upgrades. @default false | `false` |
+| `WS_BAN_TTL_S` | Duration of a WebSocket abuse ban, in seconds (1–2592000). @default 3600 | `3600` |
 | `WS_BATCH_FLUSH_MS` | WebSocket micro-batch flush window in ms; clamped to 5–5000. @default 50 | `50` |
 | `WS_BATCH_MAX_SIZE` | Max events coalesced into one `stream_update_batch` frame; clamped to 1–500. @default 25 | `25` |
 | `WS_MAX_CONNECTIONS_PER_IP` | Max concurrent WebSocket connections per client IP. @default 10 | `10` |

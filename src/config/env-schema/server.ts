@@ -113,6 +113,10 @@ export const serverEnvSchema = {
   WS_RECONNECT_LIMIT: integerEnv('WS_RECONNECT_LIMIT', 1, 100_000).default(20),
   /** Sliding window for WS reconnect limiting, in ms. @default 60000 */
   WS_RECONNECT_WINDOW_MS: integerEnv('WS_RECONNECT_WINDOW_MS', 1, 86_400_000).default(60_000),
+  /** Rejected WebSocket attempts within the abuse window before an IP is banned. @default 5 */
+  WS_ABUSE_THRESHOLD: integerEnv('WS_ABUSE_THRESHOLD', 1).default(5),
+  /** Duration of a WebSocket abuse ban, in seconds (max 30 days). @default 3600 */
+  WS_BAN_TTL_S: integerEnv('WS_BAN_TTL_S', 1, 86400 * 30).default(3600),
 
   /** SSE connections allowed per client IP. @default 10 */
   SSE_MAX_CONNECTIONS_PER_IP: integerEnv('SSE_MAX_CONNECTIONS_PER_IP', 1, 100_000).default(10),
