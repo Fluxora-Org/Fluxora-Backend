@@ -11,7 +11,6 @@ import {
   serviceUnavailable,
   validationError,
 } from '../../middleware/errorHandler.js';
-import { authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { recordServerTimingPhase } from '../../middleware/serverTiming.js';
 import { isEnabled as isFlagEnabled } from '../../config/featureFlags.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
@@ -34,9 +33,10 @@ import { respondNotModified, setValidatorHeaders } from '../../utils/conditional
 import { debug, info, warn } from '../../lib/logger.js';
 import {
   assertCallerMayList,
-  enforceStreamScope,
+  assertCallerMayRead,
   getFeatureFlagRequesterId,
   rethrowDbError,
+  streamReadAuth,
   withDbErrors,
 } from './guards.js';
 import { isStreamListingHealthy } from './state.js';
@@ -219,6 +219,7 @@ async function getStreamHandler(req: Request, res: Response): Promise<void> {
 
   const record = await withDbErrors(() => streamRepository.getById(id));
   if (!record) throw notFound('Stream', id);
+  assertCallerMayRead(req.callerAddress, record);
 
   if (respondNotModified(req, res, record)) return;
 
@@ -245,6 +246,7 @@ async function exportStreamJsonLdHandler(req: Request, res: Response): Promise<v
 
   const record = await withDbErrors(() => streamRepository.getById(id));
   if (!record) throw notFound('Stream', id);
+  assertCallerMayRead(req.callerAddress, record);
 
   if (respondNotModified(req, res, record)) return;
 
@@ -258,9 +260,9 @@ async function exportStreamJsonLdHandler(req: Request, res: Response): Promise<v
 
 export function registerReadRoutes(router: Router): void {
   // Registration order matters: '/export' must precede '/:id'.
-  router.get('/', authenticateApiKey, requireScope('streams:read'), enforceStreamScope, asyncHandler(listStreamsHandler));
-  router.get('/export', authenticateApiKey, requireScope('streams:read'), enforceStreamScope, asyncHandler(exportStreamsHandler));
+  router.get('/', ...streamReadAuth, asyncHandler(listStreamsHandler));
+  router.get('/export', ...streamReadAuth, asyncHandler(exportStreamsHandler));
   router.head('/:id', asyncHandler(headStreamHandler));
-  router.get('/:id', authenticateApiKey, requireScope('streams:read'), asyncHandler(getStreamHandler));
-  router.get('/:id/export.jsonld', authenticateApiKey, requireScope('streams:read'), asyncHandler(exportStreamJsonLdHandler));
+  router.get('/:id', ...streamReadAuth, asyncHandler(getStreamHandler));
+  router.get('/:id/export.jsonld', ...streamReadAuth, asyncHandler(exportStreamJsonLdHandler));
 }
