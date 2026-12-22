@@ -9,6 +9,7 @@
  * check and payload validation on top of this. See docs/auth.md.
  */
 import jwt, { type SignOptions, type VerifyOptions } from 'jsonwebtoken';
+import { randomUUID } from 'crypto';
 import { getConfig } from '../config/env.js';
 import { warn } from './logger.js';
 
@@ -37,6 +38,10 @@ export function generateToken(payload: UserPayload): string {
     algorithm: JWT_ALGORITHM,
     issuer: JWT_ISSUER,
     audience: JWT_AUDIENCE,
+    // Every issued token receives a unique jti so the revocation endpoint can
+    // immediately invalidate it. randomUUID() is cryptographically random and
+    // collision-free in practice (2^122 UUID space). (#2069)
+    jwtid: randomUUID(),
   };
   if (jwtExpiresIn !== undefined && jwtExpiresIn !== '') {
     // `jsonwebtoken` brands the string form as `StringValue`; users pass plain

@@ -100,6 +100,8 @@ describe('EnvSchema fragment composition (#1519)', () => {
     expect(env.RATE_LIMIT_ENABLED).toBe(true);
     expect(env.STARTUP_PROBE_BUDGET_MS).toBe(30_000);
     expect(env.DLQ_RETENTION_DAYS).toBe(30);
+    expect(env.WS_ABUSE_THRESHOLD).toBe(5);
+    expect(env.WS_BAN_TTL_S).toBe(3600);
   });
 
   it('preserves unknown (passthrough) variables', () => {
@@ -207,6 +209,19 @@ describe('EnvSchema accept/reject matrix', () => {
       invalidType: 'slow',
       belowMin: 0,
       aboveMax: 86_400_001,
+    },
+    {
+      variable: 'WS_ABUSE_THRESHOLD',
+      valid: '2',
+      invalidType: 'many',
+      belowMin: 0,
+    },
+    {
+      variable: 'WS_BAN_TTL_S',
+      valid: '120',
+      invalidType: 'long',
+      belowMin: 0,
+      aboveMax: 86400 * 30 + 1,
     },
     {
       variable: 'SSE_MAX_CONNECTIONS_PER_API_KEY',
