@@ -172,7 +172,7 @@ surface is intentionally small:
 | `putPrivacyConsent(consent)` | PUT /api/privacy/consent |
 | `getPrivacyConsent(address)` | GET /api/privacy/consent/:address |
 | `queueWebhook(payload)` | POST /internal/webhooks/queue |
-| `getWebhookDelivery(id)` | GET /internal/webhooks/:id |
+| `getWebhookDelivery(id)` | GET /internal/webhooks/deliveries/:id |
 
 ---
 

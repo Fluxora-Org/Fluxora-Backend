@@ -425,11 +425,18 @@ export class FluxoraClient {
     return res.data;
   }
 
-  /** GET /internal/webhooks/:id — Retrieve a webhook delivery record. */
+  /**
+   * GET /internal/webhooks/deliveries/:id — Retrieve a webhook delivery record.
+   *
+   * @param id - The delivery identifier.
+   * @throws {ValidationError} When `id` is empty.
+   * @throws {FluxoraApiError} On 404 (not found) or 503.
+   */
   async getWebhookDelivery(id: string): Promise<WebhookDelivery> {
+    if (!id) throw new ValidationError('id is required');
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'GET',
-      `/internal/webhooks/${id}`,
+      `/internal/webhooks/deliveries/${encodeURIComponent(id)}`,
     );
     return res.data;
   }
