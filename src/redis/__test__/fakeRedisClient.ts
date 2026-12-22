@@ -242,6 +242,7 @@ export class FakeRedisClient implements RedisClient {
         this.sweepExpired(key);
         if (this.strings.get(key) === value) {
             this.strings.delete(key);
+            this.sortedSets.delete(key);
             this.ttls.delete(key);
             this.expiryAt.delete(key);
         }
