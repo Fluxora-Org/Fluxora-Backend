@@ -75,6 +75,13 @@ const LIVE_SCHEMA = {
     column('ledger_hash', 'text', 'text', 'YES'),
     column('ingested_at', 'timestamp with time zone', 'timestamptz'),
   ],
+  replay_checkpoints: [
+    column('cursor_id', 'text', 'text'),
+    column('total', 'bigint', 'int8'),
+    column('last_committed_offset', 'bigint', 'int8'),
+    column('status', 'text', 'text'),
+    column('updated_at', 'timestamp with time zone', 'timestamptz'),
+  ],
 };
 
 const cloneSchema = () => JSON.parse(JSON.stringify(LIVE_SCHEMA));
@@ -102,6 +109,11 @@ describe('parseInterfaces / parseTypeAliases', () => {
     expect(Object.keys(parsed.interfaces.StreamEventRecord)).toHaveLength(12);
     expect(parsed.interfaces.StreamEventRecord.ledgerHash.type).toBe('string | null');
     expect(parsed.interfaces.StreamEventRecord.payload.type).toBe('Record<string, unknown>');
+
+    expect(Object.keys(parsed.interfaces.ReplayCheckpointRecord)).toHaveLength(5);
+    expect(parsed.interfaces.ReplayCheckpointRecord.status.type).toBe(
+      "'in-progress' | 'completed'",
+    );
 
     expect(parsed.aliases.StreamStatus).toBe('ApiStreamStatus');
   });
@@ -286,11 +298,12 @@ describe('formatReport', () => {
 });
 
 describe('contract wiring', () => {
-  it('maps the three migrated tables to their declared interfaces', () => {
+  it('maps the four migrated tables to their declared interfaces', () => {
     expect(SCHEMA_TYPE_CONTRACT.map((entry) => entry.table)).toEqual([
       'streams',
       'api_keys',
       'contract_events',
+      'replay_checkpoints',
     ]);
     expect(
       SCHEMA_TYPE_CONTRACT.find((entry) => entry.table === 'api_keys').overrides.scopes.pg,

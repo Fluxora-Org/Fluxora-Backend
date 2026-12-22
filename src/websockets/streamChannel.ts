@@ -56,7 +56,7 @@ export function attachWebSocketServer(httpServer: Server): void {
       const hub = getStreamHub();
       if (hub) await hub.gracefulClose();
     },
-  });
+  }, { phase: 'intake', name: 'stream-channel-websocket-close', timeoutMs: 5_000 });
   warn('attachWebSocketServer is deprecated - use StreamHub directly for new code');
 }
 

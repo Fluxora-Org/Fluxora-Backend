@@ -4,7 +4,7 @@
  *
  * @module routes/streams/guards
  */
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import crypto from 'crypto';
 import {
   compareDecimalStringToZero,
@@ -17,7 +17,9 @@ import {
   validationError,
   serviceUnavailable,
   forbidden,
+  notFound,
 } from '../../middleware/errorHandler.js';
+import { authenticate, authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { canonicalizeBody } from '../../middleware/idempotency.js';
 import { SerializationLogger } from '../../lib/logger.js';
 import { PoolExhaustedError } from '../../db/pool.js';
@@ -193,11 +195,18 @@ export function getFeatureFlagRequesterId(req: Request): string {
 }
 
 /**
- * Middleware to enforce stream visibility based on JWT roles and addresses.
- * Operators bypass scoping; everyone else has their address attached as
- * `req.callerAddress` for downstream authorization checks.
+ * Middleware to enforce stream visibility based on principal type, JWT roles,
+ * and addresses.
+ *
+ * API-key principals have no Stellar address and act as server-to-server
+ * operators (bypassing per-address scoping). JWT operators also bypass
+ * scoping; all other JWT callers have their address attached as
+ * `req.callerAddress` for downstream ownership checks.
  */
 export function enforceStreamScope(req: Request, res: Response, next: NextFunction): void {
+  if (req.principal?.kind === 'api_key') {
+    return next();
+  }
   if (!req.user || req.user.role === 'operator') {
     return next();
   }
@@ -212,6 +221,21 @@ export function enforceStreamScope(req: Request, res: Response, next: NextFuncti
   req.callerAddress = callerAddress;
   next();
 }
+
+/**
+ * Shared authentication, authorization, and tenant-scoping middleware chain
+ * for all stream read routes (list, export, single-get, JSON-LD, SSE, long-poll).
+ *
+ * Accepts either a JWT Bearer token (`authenticate`) or an API key
+ * (`authenticateApiKey`), verifies the `streams:read` scope, and attaches
+ * `req.callerAddress` for scoped JWT principals.
+ */
+export const streamReadAuth: readonly RequestHandler[] = [
+  authenticate,
+  authenticateApiKey,
+  requireScope('streams:read'),
+  enforceStreamScope,
+];
 
 /** Scoped callers may only list streams where they are the sender or recipient. */
 export function assertCallerMayList(
@@ -228,6 +252,17 @@ export function assertCallerMayList(
   }
   if (recipient && recipient !== callerAddress) {
     throw forbidden('You are not authorized to query streams for this recipient');
+  }
+}
+
+/** Scoped callers may only read streams where they are the sender or recipient. */
+export function assertCallerMayRead(
+  callerAddress: string | undefined,
+  record: { id: string; sender_address: string; recipient_address: string },
+): void {
+  if (!callerAddress) return;
+  if (record.sender_address !== callerAddress && record.recipient_address !== callerAddress) {
+    throw notFound('Stream', record.id);
   }
 }
 

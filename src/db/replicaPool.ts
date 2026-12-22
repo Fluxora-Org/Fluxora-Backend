@@ -1,4 +1,4 @@
-import { getRuntimeEnv } from '../config/runtime-env.js';
+import { loadConfig, type Config } from '../config/env-config.js';
 /**
  * Read-replica PostgreSQL connection pool for Fluxora Backend.
  *
@@ -29,13 +29,6 @@ import { dbReplicationLagSeconds } from '../metrics/dbMetrics.js';
 
 const { Pool } = pg;
 
-function envInt(name: string, fallback: number): number {
-  const v = getRuntimeEnv()[name];
-  if (!v) return fallback;
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 // ── Internal state ────────────────────────────────────────────────────────────
 
 let _replicaPool: pg.Pool | null = null;
@@ -52,10 +45,7 @@ const LAG_CHECK_INTERVAL_MS = 30000; // 30 seconds
  * Set to 0 to disable lag-based fallback entirely.
  */
 function getLagMaxSeconds(): number {
-  const v = getRuntimeEnv()['REPLICA_MAX_LAG_SECONDS'];
-  if (v === undefined || v === '') return 30;
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) && n >= 0 ? n : 30;
+  return loadConfig().replicaMaxLagSeconds;
 }
 
 /**
@@ -85,24 +75,19 @@ function safeHostname(connectionString: string): string {
  *   REPLICA_QUEUE_LIMIT — max queued connection requests before fast-failing
  *     (default 25). Keeps replica saturation observable separately from primary.
  */
-export function resolveReplicaPoolConfig(): PoolConfig | null {
-  const replicaUrl = getRuntimeEnv()['DATABASE_REPLICA_URL'];
+export function resolveReplicaPoolConfig(config: Config = loadConfig()): PoolConfig | null {
+  const replicaUrl = config.databaseReplicaUrl;
   if (!replicaUrl) {
     return null;
   }
 
-  const primaryCfg = resolvePoolConfig();
-  const raw = getRuntimeEnv()['REPLICA_STATEMENT_TIMEOUT_MS'];
-  const parsed = raw !== undefined ? parseInt(raw, 10) : NaN;
-  const replicaStatementTimeoutMs = Number.isFinite(parsed) && parsed >= 0
-    ? parsed
-    : primaryCfg.statementTimeoutMs;
+  const primaryCfg = resolvePoolConfig(config);
 
   return {
     ...primaryCfg,
     connectionString: replicaUrl,
-    replicaStatementTimeoutMs,
-    queueLimit: envInt('REPLICA_QUEUE_LIMIT', 25),
+    replicaStatementTimeoutMs: config.replicaStatementTimeoutMs,
+    queueLimit: config.replicaQueueLimit,
     poolName: 'replica',
   };
 }
@@ -136,6 +121,7 @@ export function createReplicaPool(config?: PoolConfig): pg.Pool {
     max: cfg.max,
     connectionTimeoutMillis: cfg.connectionTimeoutMillis,
     idleTimeoutMillis: cfg.idleTimeoutMillis,
+    ...(cfg.ssl !== undefined ? { ssl: cfg.ssl } : {}),
   });
 
   // Store queueLimit on the pool instance (same pattern as primary pool).

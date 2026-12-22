@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
+import jwt from 'jsonwebtoken';
 import { generateToken } from '../lib/auth.js';
 import { validationError, unauthorized, asyncHandler } from '../middleware/errorHandler.js';
 import { successResponse } from '../utils/response.js';
@@ -9,9 +10,42 @@ import { verifyIdToken } from '../services/oidcProvider.js';
 import { revoke } from '../redis/jwtRevocationStore.js';
 import { Permission, authenticate, requirePermission } from '../middleware/auth.js';
 import { authLockoutMiddleware } from '../middleware/authLockout.js';
+import { generateCsrfToken, setCsrfCookie } from '../middleware/csrf.js';
 import { getClientIp } from '../ws/connectionLimiter.js';
+import { RevokeRequestSchema } from '../validation/schemas.js';
 
 export const authRouter = Router();
+
+/**
+ * @openapi
+ * /api/auth/csrf:
+ *   get:
+ *     summary: Issue a double-submit CSRF token
+ *     description: |
+ *       Generates a fresh CSRF token on every call, sets the `fluxora_csrf`
+ *       cookie (`SameSite=Lax`, `Secure` in production, readable by browser JS),
+ *       and returns the token in the response envelope.
+ *     tags:
+ *       - auth
+ *     responses:
+ *       200:
+ *         description: CSRF token issued
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 token:
+ *                   type: string
+ */
+authRouter.get('/csrf', (req: Request, res: Response) => {
+  const token = generateCsrfToken();
+  const secure = getConfig().nodeEnv === 'production';
+
+  setCsrfCookie(res, token, { sameSite: 'lax', secure });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(successResponse({ token }, req.correlationId));
+});
 
 // Schema for session creation supporting OIDC token exchange and shared-secret fallback
 const SessionRequestSchema = z.object({
@@ -29,51 +63,6 @@ const SessionRequestSchema = z.object({
   path: ['address'],
 });
 
-/**
- * @openapi
- * /api/auth/session:
- *   post:
- *     summary: Create a new session (get JWT)
- *     description: |
- *       Issues a JWT for a dashboard client.
- *       If OIDC is configured and an ID token is provided, uses OIDC exchange.
- *       Otherwise, falls back to the static shared-secret path.
- *     tags:
- *       - auth
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               address:
- *                 type: string
- *                 description: Stellar account address
- *               role:
- *                 type: string
- *                 enum: [operator, viewer]
- *                 default: viewer
- *               idToken:
- *                 type: string
- *                 description: External OIDC ID token
- *     responses:
- *       200:
- *         description: Success
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 token:
- *                   type: string
- *                 user:
- *                   type: object
- *       400:
- *         description: Invalid input
- *       401:
- *         description: Unauthorized
- */
 authRouter.post(
   '/session',
   authLockoutMiddleware,
@@ -109,14 +98,9 @@ authRouter.post(
         throw validationError('OIDC authentication is not configured on this server');
       }
 
+      let verified: Awaited<ReturnType<typeof verifyIdToken>>;
       try {
-        const verified = await verifyIdToken(idToken);
-        if (!targetAddress) {
-          targetAddress = verified.address;
-        }
-        if (!req.body.role) {
-          targetRole = verified.role;
-        }
+        verified = await verifyIdToken(idToken);
       } catch {
         const store = req.authAttemptStore;
         const ip = getClientIp(req);
@@ -128,6 +112,25 @@ authRouter.post(
         }
         throw unauthorized('Invalid credentials');
       }
+
+      const addressMismatch = address !== undefined && address !== verified.address;
+      const roleWasSupplied = req.body.role !== undefined;
+      const roleMismatch = roleWasSupplied && role !== verified.role;
+
+      if (addressMismatch || roleMismatch) {
+        const store = req.authAttemptStore;
+        if (store) {
+          await store.recordFailure(getClientIp(req));
+          if (address) {
+            await store.recordFailure(address);
+          }
+        }
+        throw validationError('Invalid session request');
+      }
+
+      // OIDC identity and permissions must come exclusively from verified claims.
+      targetAddress = verified.address;
+      targetRole = verified.role;
     }
 
     if (!targetAddress) {
@@ -149,69 +152,22 @@ authRouter.post(
       await store.resetAttempts(targetAddress);
     }
 
-    res.json(successResponse({ token, user: { address: targetAddress, role: targetRole } }, requestId));
+    // Decode without re-verifying — we just signed it one line above.
+    // Returning jti and exp lets operators revoke a session without having to
+    // base64-decode the token themselves. (#2069)
+    const decoded = jwt.decode(token) as { jti?: string; exp?: number } | null;
+
+    res.json(successResponse({
+      token,
+      jti: decoded?.jti,
+      exp: decoded?.exp,
+      user: { address: targetAddress, role: targetRole },
+    }, requestId));
   })
 );
 
 // ── Revocation endpoint ──
 
-const RevokeRequestSchema = z.object({
-  jti: z.string().min(1, 'jti is required'),
-  exp: z.coerce.number().int().positive('exp is required'),
-  ttl: z.coerce.number().int().positive().optional(),
-});
-
-/**
- * @openapi
- * /api/auth/revoke:
- *   post:
- *     summary: Revoke a JWT by its jti claim
- *     description: |
- *       Admin-only endpoint to immediately invalidate a JWT before its natural expiry.
- *       Adds the jti to the Redis-backed revocation list. The stored TTL is
- *       derived from the token exp claim (`max(0, exp - now)`) so revocation
- *       covers the full remaining token lifetime without storing past expiry.
- *     tags:
- *       - auth
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               jti:
- *                 type: string
- *                 description: JWT ID (jti) claim to revoke
- *               exp:
- *                 type: integer
- *                 description: JWT exp claim as a Unix timestamp in seconds
- *               ttl:
- *                 type: integer
- *                 description: Optional caller TTL. It is validated, then bounded by exp.
- *     responses:
- *       200:
- *         description: Token revoked successfully
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 success:
- *                   type: boolean
- *                 jti:
- *                   type: string
- *                 ttl:
- *                   type: integer
- *       400:
- *         description: Invalid input
- *       401:
- *         description: Unauthorized
- *       403:
- *         description: Forbidden — admin permission required
- */
 authRouter.post(
   '/revoke',
   // #1579: requirePermission only reads req.user; without `authenticate`
