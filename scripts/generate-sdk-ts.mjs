@@ -259,9 +259,10 @@ Zero external runtime dependencies; uses the standard Web \`fetch\` API.
 | **Full type safety** | Every request/response is typed from \`openapi.yaml\` |
 | **Cursor pagination** | \`StreamPaginator\` wraps keyset cursors behind an ergonomic async generator |
 | **Idempotency** | UUID v4 key generation + canonical SHA-256 body hashing matching the server |
-| **Typed error hierarchy** | \`FluxoraApiError\`, \`IdempotencyConflictError\`, \`ValidationError\` |
+| **Typed error hierarchy** | \`FluxoraApiError\`, \`IdempotencyConflictError\`, \`TimeoutError\`, \`ValidationError\` |
 | **Client-side validation** | Input guards throw \`ValidationError\` before any network round-trip |
 | **Auth support** | Bearer JWT + static API key |
+| **Timeouts & abort** | Optional \`timeoutMs\` and per-call \`AbortSignal\` support |
 | **Deterministic dispatch** | No hidden retries; query params and JSON bodies are sent in caller insertion order |
 
 ---
@@ -290,6 +291,7 @@ import {
 const client = new FluxoraClient({
   baseUrl: 'http://localhost:3000',
   bearerToken: process.env.FLUXORA_TOKEN,
+  timeoutMs: 30_000, // default 30s (matches Python SDK)
 });
 
 // Health probe
@@ -318,7 +320,7 @@ for await (const s of paginator.autoPaginate()) {
 ## Error handling
 
 \`\`\`typescript
-import { FluxoraApiError, IdempotencyConflictError, ValidationError } from '@fluxora/sdk';
+import { FluxoraApiError, IdempotencyConflictError, TimeoutError, ValidationError } from '@fluxora/sdk';
 
 try {
   await client.createStream(payload, 'my-idempotency-key');
@@ -326,6 +328,8 @@ try {
   if (err instanceof IdempotencyConflictError) {
     // Same key, different payload — generate a new key
     console.error('Conflict:', err.storedHash, err.incomingHash);
+  } else if (err instanceof TimeoutError) {
+    console.error('Request timed out:', err.message);
   } else if (err instanceof FluxoraApiError) {
     console.error(\`HTTP \${err.statusCode} [\${err.code}]: \${err.message}\`);
     // err.requestId — correlate with server logs
@@ -333,6 +337,21 @@ try {
     console.error('Bad input:', err.message);
   }
 }
+\`\`\`
+
+## Timeouts and cancellation
+
+Pass \`timeoutMs\` to set a default client timeout (30s matches the Python SDK). Each public method also accepts an optional final \`{ signal }\` argument for per-call cancellation.
+
+\`\`\`typescript
+const client = new FluxoraClient({ timeoutMs: 30_000 });
+
+const stream = await client.getStream('stream-123', { signal: AbortSignal.timeout(5_000) });
+
+// Caller-initiated aborts rethrow the original AbortError.
+const controller = new AbortController();
+const pending = client.listStreams().nextPage(); // inherits client timeout
+controller.abort();
 \`\`\`
 
 ---
@@ -390,6 +409,7 @@ surface is intentionally small:
 | \`bearerToken\` | \`string\` | — | JWT from \`createSession()\` |
 | \`apiKey\` | \`string\` | — | Static API key (\`X-API-Key\` header) |
 | \`headers\` | \`Record<string, string>\` | — | Extra headers merged into every request |
+| \`timeoutMs\` | \`number\` | — | Default request timeout in ms; omit to disable (30_000 matches the Python SDK) |
 
 ### Stream methods
 
@@ -398,6 +418,8 @@ surface is intentionally small:
 | \`createStream(input, key?)\` | POST /api/streams — auto-generates key if omitted |
 | \`getStream(id)\` | GET /api/streams/:id |
 | \`listStreams(params?)\` | Returns a \`StreamPaginator\` |
+| \`pollStreamEvents(id, { since?, timeoutSeconds?, signal? })\` | GET /api/streams/:id/poll — returns update envelope or \`null\` on timeout |
+| \`exportStreams({ resumeFrom?, signal? })\` | GET /api/streams/export — async iterator of streams with \`resumeCursor\` |
 | \`cancelStream(id)\` | DELETE /api/streams/:id |
 | \`updateStreamStatus(id, status)\` | PATCH /api/streams/:id/status |
 
@@ -440,6 +462,22 @@ while (page) {
 
 Cursors are **opaque base64url tokens** — never construct or decode them.
 See [\`docs/openapi/README.md\`](../../docs/openapi/README.md) for full cursor semantics.
+
+---
+
+## Long-poll and NDJSON export
+
+\`\`\`typescript
+// Long-poll for the next stream update (null when the hold window elapses)
+const update = await client.pollStreamEvents('stream-123', { since: 'evt-1', timeoutSeconds: 10 });
+
+// Iterate an NDJSON export, resuming from the last cursor if interrupted
+const exportIter = client.exportStreams({ resumeFrom: lastCursor });
+for await (const stream of exportIter) {
+  process(stream);
+}
+const nextCursor = exportIter.resumeCursor;
+\`\`\`
 
 ---
 
@@ -736,6 +774,35 @@ export interface ListStreamsParams {
   /** Maximum pages to auto-paginate (default 10 000). */
   maxPages?: number;
 }
+
+// ── Long-poll / Export ────────────────────────────────────────────────────────
+
+/** Envelope returned by GET /api/streams/:id/poll when an update is available. */
+export interface StreamUpdateEnvelope {
+  type: 'stream_update';
+  streamId: string;
+  eventId: string;
+  payload: unknown;
+  correlationId?: string;
+}
+
+export interface PollStreamEventsOptions {
+  /** Event ID cursor for historical resumption replay. */
+  since?: string;
+  /** Maximum hold duration in seconds (1-30). */
+  timeoutSeconds?: number;
+}
+
+export interface ExportStreamsOptions {
+  /** Opaque resumption cursor from a previous export line. */
+  resumeFrom?: string;
+}
+
+/** Async iterable of exported streams that also exposes the latest resumption cursor. */
+export interface StreamExportIterator extends AsyncIterable<Stream> {
+  /** Latest resumption cursor seen during iteration, or null if none. */
+  resumeCursor: string | null;
+}
 `;
 }
 
@@ -894,6 +961,34 @@ export class ValidationError extends FluxoraClientError {
   constructor(message: string) {
     super(message);
     this.name = 'ValidationError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+// ── Timeout / Abort ───────────────────────────────────────────────────────────
+
+/**
+ * Thrown when a request exceeds the configured \`timeoutMs\` or an abort signal
+ * fires due to a timeout.
+ *
+ * A caller-initiated abort (a signal passed via request options that was aborted
+ * by the caller) is rethrown as the original abort reason, not as \`TimeoutError\`.
+ */
+export class TimeoutError extends FluxoraClientError {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly requestId?: string;
+  public readonly method?: string;
+  public readonly path?: string;
+
+  constructor(message: string, requestId?: string, method?: string, path?: string) {
+    super(message);
+    this.name = 'TimeoutError';
+    this.statusCode = 0;
+    this.code = 'TIMEOUT';
+    this.requestId = requestId;
+    this.method = method;
+    this.path = path;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -1407,7 +1502,7 @@ function generateClient() {
  * @module @fluxora/sdk/client
  */
 
-import { FluxoraApiError, IdempotencyConflictError, ValidationError } from './errors.js';
+import { FluxoraApiError, IdempotencyConflictError, TimeoutError, ValidationError } from './errors.js';
 import { generateIdempotencyKey } from './idempotency.js';
 import { StreamPaginator } from './pagination.js';
 import type {
@@ -1423,6 +1518,10 @@ import type {
   PrivacyConsentResponse,
   WebhookDelivery,
   ListStreamsParams,
+  StreamUpdateEnvelope,
+  PollStreamEventsOptions,
+  ExportStreamsOptions,
+  StreamExportIterator,
 } from './types.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
@@ -1459,6 +1558,18 @@ export interface FluxoraClientConfig {
    * Per-request headers take precedence over these.
    */
   headers?: Record<string, string>;
+  /**
+   * Default request timeout in milliseconds. When set, requests abort with a
+   * \`TimeoutError\` after this duration. Matches the Python SDK default (30 s)
+   * when callers pass \`30000\`. Omit to disable the client-side timeout.
+   */
+  timeoutMs?: number;
+}
+
+/** Per-request options supported by all public methods. */
+export interface RequestOptions {
+  /** AbortSignal to cancel an in-flight request. */
+  signal?: AbortSignal;
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────
@@ -1474,6 +1585,7 @@ export class FluxoraClient {
   private apiKey?: string;
   private bearerToken?: string;
   private headers: Record<string, string>;
+  private timeoutMs?: number;
 
   constructor(config: FluxoraClientConfig = {}) {
     this.baseUrl = (config.baseUrl ?? 'http://localhost:3000').replace(/\\/+$/, '');
@@ -1484,6 +1596,9 @@ export class FluxoraClient {
       Accept: 'application/json',
       ...config.headers,
     };
+    this.timeoutMs = typeof config.timeoutMs === 'number' && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
+      ? config.timeoutMs
+      : undefined;
   }
 
   /**
@@ -1511,14 +1626,15 @@ export class FluxoraClient {
    * On non-2xx responses the method throws:
    * - \`IdempotencyConflictError\` for 409 \`IDEMPOTENCY_CONFLICT\`
    * - \`FluxoraApiError\` for all other non-2xx responses
+   * - \`TimeoutError\` when the configured timeout elapses
    *
-   * The dispatcher intentionally performs exactly one \`fetch\` call. Retry,
-   * timeout, and abort policies belong to the caller or runtime \`fetch\`
-   * implementation so SDK behavior remains deterministic across deploys.
+   * The dispatcher performs exactly one \`fetch\` call. Retry policy belongs to
+   * the caller. A per-call \`AbortSignal\` and/or client \`timeoutMs\` can be
+   * provided; caller-initiated aborts are rethrown as-is.
    *
    * @param method  - HTTP verb (GET, POST, DELETE, PATCH, PUT).
    * @param path    - Request path (e.g. \`'/api/streams'\`).
-   * @param options - Optional query params, body, and extra headers.
+   * @param options - Optional query params, body, headers, and abort signal.
    */
   private async request<T>(
     method: string,
@@ -1527,6 +1643,7 @@ export class FluxoraClient {
       params?: Record<string, unknown>;
       body?: unknown;
       headers?: Record<string, string>;
+      signal?: AbortSignal;
     } = {},
   ): Promise<T> {
     let url = \`\${this.baseUrl}\${path}\`;
@@ -1550,11 +1667,25 @@ export class FluxoraClient {
       headers['Content-Type'] = 'application/json';
     }
 
-    const response = await fetch(url, {
-      method: method.toUpperCase(),
-      headers,
-      body: bodyPayload,
-    });
+    const { signal, timedOut } = this.composeSignal(options.signal);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: method.toUpperCase(),
+        headers,
+        body: bodyPayload,
+        signal,
+      });
+    } catch (err) {
+      if (this.isAbortError(err)) {
+        if (timedOut()) {
+          throw new TimeoutError(\`Request timed out after \${this.timeoutMs}ms\`, undefined, method, path);
+        }
+        throw err;
+      }
+      throw err;
+    }
 
     let data: unknown = {};
     const text = await response.text();
@@ -1596,29 +1727,97 @@ export class FluxoraClient {
     return data as T;
   }
 
+  private isAbortError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { name?: unknown; code?: unknown };
+    return e.name === 'AbortError' || e.name === 'TimeoutError' || e.code === 20;
+  }
+
+  private composeSignal(callerSignal?: AbortSignal): { signal?: AbortSignal; timedOut: () => boolean } {
+    const timeoutMs = this.timeoutMs;
+    if (typeof timeoutMs !== 'number' || !(timeoutMs > 0)) {
+      return { signal: callerSignal, timedOut: () => false };
+    }
+
+    const ctor = typeof AbortSignal !== 'undefined'
+      ? AbortSignal as unknown as {
+          timeout?: (ms: number) => AbortSignal;
+          any?: (signals: AbortSignal[]) => AbortSignal;
+        }
+      : undefined;
+    const timeoutSignal = typeof ctor?.timeout === 'function' ? ctor.timeout(timeoutMs) : undefined;
+
+    if (callerSignal && timeoutSignal && typeof ctor?.any === 'function') {
+      const combined = ctor.any([callerSignal, timeoutSignal]);
+      return { signal: combined, timedOut: () => timeoutSignal.aborted && !callerSignal.aborted };
+    }
+    if (!callerSignal && timeoutSignal) {
+      return { signal: timeoutSignal, timedOut: () => timeoutSignal.aborted };
+    }
+
+    const controller = new AbortController();
+    let didTimeout = false;
+    const onAbort = () => {
+      if (!controller.signal.aborted) controller.abort((callerSignal as unknown as { reason?: unknown })?.reason);
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort((callerSignal as unknown as { reason?: unknown }).reason);
+      } else {
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutSignal) {
+      const onTimeout = () => {
+        didTimeout = true;
+        if (!controller.signal.aborted) controller.abort((timeoutSignal as unknown as { reason?: unknown }).reason);
+      };
+      if (timeoutSignal.aborted) onTimeout();
+      else timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+    } else {
+      timeoutId = setTimeout(() => {
+        didTimeout = true;
+        if (!controller.signal.aborted) {
+          const reason = typeof DOMException !== 'undefined'
+            ? new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+            : Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+          controller.abort(reason);
+        }
+      }, timeoutMs);
+      if (typeof (timeoutId as unknown as { unref?: () => void })?.unref === 'function') (timeoutId as unknown as { unref: () => void }).unref();
+    }
+    controller.signal.addEventListener('abort', () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (callerSignal) callerSignal.removeEventListener('abort', onAbort);
+    }, { once: true });
+
+    return { signal: controller.signal, timedOut: () => didTimeout && !callerSignal?.aborted };
+  }
+
   // ── System Endpoints ───────────────────────────────────────────────────────
 
   /** GET / — API root metadata. */
-  async getRoot(): Promise<RootResponse> {
-    const res = await this.request<{ success?: boolean; data?: RootResponse } & RootResponse>('GET', '/');
+  async getRoot(options: RequestOptions = {}): Promise<RootResponse> {
+    const res = await this.request<{ success?: boolean; data?: RootResponse } & RootResponse>('GET', '/', options);
     return (res.data ?? res) as RootResponse;
   }
 
   /** GET /health — Liveness probe. Returns 503 during graceful shutdown. */
-  async getHealth(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health');
+  async getHealth(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health', options);
     return (res.data ?? res) as HealthResponse;
   }
 
   /** GET /health/ready — Readiness probe. Returns 503 if any dependency is unhealthy. */
-  async getHealthReady(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/ready');
+  async getHealthReady(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/ready', options);
     return (res.data ?? res) as HealthResponse;
   }
 
   /** GET /health/live — Detailed liveness report. */
-  async getHealthLive(): Promise<HealthResponse> {
-    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/live');
+  async getHealthLive(options: RequestOptions = {}): Promise<HealthResponse> {
+    const res = await this.request<{ success?: boolean; data?: HealthResponse } & HealthResponse>('GET', '/health/live', options);
     return (res.data ?? res) as HealthResponse;
   }
 
@@ -1634,10 +1833,11 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`address\` is empty.
    * @throws {FluxoraApiError} On 400 (invalid address format).
    */
-  async createSession(address: string, role = 'viewer'): Promise<AuthSessionResponse> {
+  async createSession(address: string, role = 'viewer', options: RequestOptions = {}): Promise<AuthSessionResponse> {
     if (!address) throw new ValidationError('address is required for createSession');
     return this.request<AuthSessionResponse>('POST', '/api/auth/session', {
       body: { address, role },
+      ...options,
     });
   }
 
@@ -1669,7 +1869,7 @@ export class FluxoraClient {
    * });
    * \`\`\`
    */
-  async createStream(input: CreateStreamInput, idempotencyKey?: string): Promise<Stream> {
+  async createStream(input: CreateStreamInput, idempotencyKey?: string, options: RequestOptions = {}): Promise<Stream> {
     if (!input?.sender || !input.recipient || !input.depositAmount || !input.ratePerSecond) {
       throw new ValidationError(
         'CreateStreamInput must include sender, recipient, depositAmount, and ratePerSecond',
@@ -1679,6 +1879,7 @@ export class FluxoraClient {
     const res = await this.request<StreamCreateResponse>('POST', '/api/streams', {
       body: input,
       headers: { 'Idempotency-Key': key },
+      ...options,
     });
     return res.data;
   }
@@ -1690,9 +1891,9 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`streamId\` is empty.
    * @throws {FluxoraApiError} On 404 (not found) or 503.
    */
-  async getStream(streamId: string): Promise<Stream> {
+  async getStream(streamId: string, options: RequestOptions = {}): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
-    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${streamId}\`);
+    const res = await this.request<StreamSingleResponse>('GET', \`/api/streams/\${streamId}\`, options);
     return res.data.stream;
   }
 
@@ -1711,10 +1912,11 @@ export class FluxoraClient {
    * }
    * \`\`\`
    */
-  listStreams(params: ListStreamsParams = {}): StreamPaginator {
+  listStreams(params: ListStreamsParams = {}, options: RequestOptions = {}): StreamPaginator {
     return new StreamPaginator(
       (p) => this.request<StreamListResponse>('GET', '/api/streams', {
         params: p as Record<string, unknown>,
+        ...options,
       }),
       params,
     );
@@ -1727,11 +1929,12 @@ export class FluxoraClient {
    * @throws {ValidationError} When \`streamId\` is empty.
    * @throws {FluxoraApiError} On 404, 409 (already completed/cancelled), or 503.
    */
-  async cancelStream(streamId: string): Promise<{ message: string; id: string }> {
+  async cancelStream(streamId: string, options: RequestOptions = {}): Promise<{ message: string; id: string }> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<{ success: boolean; data: { message: string; id: string } }>(
       'DELETE',
       \`/api/streams/\${streamId}\`,
+      options,
     );
     return res.data;
   }
@@ -1749,12 +1952,13 @@ export class FluxoraClient {
   async updateStreamStatus(
     streamId: string,
     newStatus: 'active' | 'paused' | 'completed' | 'cancelled',
+    options: RequestOptions = {},
   ): Promise<Stream> {
     if (!streamId) throw new ValidationError('streamId is required');
     const res = await this.request<StreamCreateResponse>(
       'PATCH',
       \`/api/streams/\${streamId}/status\`,
-      { body: { status: newStatus } },
+      { body: { status: newStatus }, ...options },
     );
     return res.data;
   }
@@ -1762,13 +1966,13 @@ export class FluxoraClient {
   // ── Privacy Endpoints ──────────────────────────────────────────────────────
 
   /** GET /api/privacy/policy — Retrieve the PII policy document. */
-  async getPrivacyPolicy(): Promise<Record<string, unknown>> {
-    return this.request('GET', '/api/privacy/policy');
+  async getPrivacyPolicy(options: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.request('GET', '/api/privacy/policy', options);
   }
 
   /** GET /api/privacy/retention — Retrieve the data retention schedule. */
-  async getPrivacyRetention(): Promise<Record<string, unknown>> {
-    return this.request('GET', '/api/privacy/retention');
+  async getPrivacyRetention(options: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.request('GET', '/api/privacy/retention', options);
   }
 
   /**
@@ -1780,9 +1984,10 @@ export class FluxoraClient {
     analytics_optout: boolean;
     marketing_optout: boolean;
     biometric_processing_consent: boolean;
-  }): Promise<PrivacyConsent> {
+  }, options: RequestOptions = {}): Promise<PrivacyConsent> {
     const res = await this.request<PrivacyConsentResponse>('PUT', '/api/privacy/consent', {
       body: consent,
+      ...options,
     });
     return res.data.consent;
   }
@@ -1791,31 +1996,173 @@ export class FluxoraClient {
    * GET /api/privacy/consent/:address — Fetch a user's current consent record.
    * @throws {ValidationError} When \`address\` is empty.
    */
-  async getPrivacyConsent(address: string): Promise<PrivacyConsent> {
+  async getPrivacyConsent(address: string, options: RequestOptions = {}): Promise<PrivacyConsent> {
     if (!address) throw new ValidationError('address is required');
-    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${address}\`);
+    const res = await this.request<PrivacyConsentResponse>('GET', \`/api/privacy/consent/\${address}\`, options);
     return res.data.consent;
   }
 
   // ── Webhook Endpoints ──────────────────────────────────────────────────────
 
   /** POST /internal/webhooks/queue — Queue a webhook delivery. */
-  async queueWebhook(payload: Record<string, unknown>): Promise<WebhookDelivery> {
+  async queueWebhook(payload: Record<string, unknown>, options: RequestOptions = {}): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'POST',
       '/internal/webhooks/queue',
-      { body: payload },
+      { body: payload, ...options },
     );
     return res.data;
   }
 
   /** GET /internal/webhooks/:id — Retrieve a webhook delivery record. */
-  async getWebhookDelivery(id: string): Promise<WebhookDelivery> {
+  async getWebhookDelivery(id: string, options: RequestOptions = {}): Promise<WebhookDelivery> {
     const res = await this.request<{ success: boolean; data: WebhookDelivery }>(
       'GET',
       \`/internal/webhooks/\${id}\`,
+      options,
     );
     return res.data;
+  }
+
+  // ── Stream Poll / Export ───────────────────────────────────────────────────
+
+  /**
+   * GET /api/streams/:id/poll — Long-poll for a stream update.
+   *
+   * Returns the update envelope when an event arrives, or \`null\` when the poll
+   * window elapses without an update.
+   */
+  async pollStreamEvents(
+    streamId: string,
+    options: (PollStreamEventsOptions & RequestOptions) = {},
+  ): Promise<StreamUpdateEnvelope | null> {
+    if (!streamId) throw new ValidationError('streamId is required');
+    const { signal, since, timeoutSeconds } = options;
+    const res = await this.request<{ success: boolean; data: StreamUpdateEnvelope | null }>(
+      'GET',
+      \`/api/streams/\${encodeURIComponent(streamId)}/poll\`,
+      {
+        params: { since, timeout: timeoutSeconds },
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return res.data ?? null;
+  }
+
+  /**
+   * GET /api/streams/export — Stream NDJSON export as an async iterable.
+   *
+   * Yields stream records. The returned iterator exposes \`resumeCursor\` with the
+   * latest cursor seen in the export, so callers can resume after interruption.
+   */
+  exportStreams(options: (ExportStreamsOptions & RequestOptions) = {}): StreamExportIterator {
+    const { signal, resumeFrom } = options;
+    const iterator = this.createExportIterator(resumeFrom, signal);
+    return iterator;
+  }
+
+  private createExportIterator(resumeFrom?: string, signal?: AbortSignal): StreamExportIterator {
+    const client = this;
+    let resumeCursor: string | null = resumeFrom ?? null;
+    const iterable: StreamExportIterator = {
+      get resumeCursor() {
+        return resumeCursor;
+      },
+      async *[Symbol.asyncIterator](): AsyncGenerator<Stream, void, unknown> {
+        let url = \`\${client.baseUrl}/api/streams/export\`;
+        if (resumeFrom) {
+          const qs = new URLSearchParams();
+          qs.set('resume_from', resumeFrom);
+          url += \`?\${qs.toString()}\`;
+        }
+
+        const headers: Record<string, string> = { ...client.headers, Accept: 'application/x-ndjson' };
+        if (client.bearerToken) headers['Authorization'] = \`Bearer \${client.bearerToken}\`;
+        if (client.apiKey) headers['X-API-Key'] = client.apiKey;
+
+        const { signal: composed, timedOut } = client.composeSignal(signal);
+
+        let response: Response;
+        try {
+          response = await fetch(url, { method: 'GET', headers, signal: composed });
+        } catch (err) {
+          if (client.isAbortError(err)) {
+            if (timedOut()) {
+              throw new TimeoutError(\`Request timed out after \${client.timeoutMs}ms\`, undefined, 'GET', '/api/streams/export');
+            }
+            throw err;
+          }
+          throw err;
+        }
+
+        if (!response.ok) {
+          const text = await response.text();
+          let data: unknown = {};
+          if (text) {
+            try { data = JSON.parse(text); } catch { data = { message: text }; }
+          }
+          const d = data as Record<string, unknown>;
+          const errObj = d['error'] as Record<string, unknown> | undefined;
+          const requestId = response.headers.get('x-request-id') ?? ((d['meta'] as Record<string, unknown>)?.['requestId'] as string | undefined);
+          const errorCode = (errObj?.['code'] ?? d['code'] ?? 'HTTP_ERROR') as string;
+          const errorMessage = (errObj?.['message'] ?? d['message'] ?? response.statusText) as string;
+          throw new FluxoraApiError(response.status, errorCode, errorMessage, errObj?.['details'] ?? d['details'], requestId);
+        }
+
+        if (!response.body) return;
+        const body = response.body as ReadableStream<Uint8Array> | null;
+        const reader = body && typeof (body as unknown as { getReader?: () => ReadableStreamDefaultReader<Uint8Array> }).getReader === 'function'
+          ? (body as unknown as { getReader: () => ReadableStreamDefaultReader<Uint8Array> }).getReader()
+          : null;
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processLine = (line: string): Stream | null => {
+          const trimmed = line.trim();
+          if (!trimmed) return null;
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (typeof parsed['resumption_cursor'] === 'string') {
+            resumeCursor = parsed['resumption_cursor'] as string;
+            return null;
+          }
+          return parsed as unknown as Stream;
+        };
+
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf('\\n')) >= 0) {
+              const line = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 1);
+              const item = processLine(line);
+              if (item) yield item;
+            }
+          }
+          buffer += decoder.decode();
+        } else {
+          const text = await response.text();
+          buffer = text;
+          let idx;
+          while ((idx = buffer.indexOf('\\n')) >= 0) {
+            const line = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 1);
+            const item = processLine(line);
+            if (item) yield item;
+          }
+        }
+
+        if (buffer.length > 0) {
+          const line = buffer;
+          buffer = '';
+          const item = processLine(line);
+          if (item) yield item;
+        }
+      },
+    };
+    return iterable;
   }
 }
 `;

@@ -443,6 +443,52 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/streams/export:
+    get:
+      summary: Export streams as NDJSON
+      description: >-
+        Streams all matching streams as newline-delimited JSON. Each line is a stream record
+        (camelCase). After each page a cursor line is emitted as
+        `{"resumption_cursor":"..."}` which can be passed back as `resume_from` to resume.
+      operationId: exportStreams
+      tags:
+        - Streams
+      security:
+        - ApiKeyAuth: []
+        - BearerAuth: []
+      parameters:
+        - name: resume_from
+          in: query
+          required: false
+          description: Opaque resumption cursor from a previous export cursor line.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: NDJSON stream export
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+        '400':
+          description: Invalid cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/streams/{streamId}/poll:
     get:
       summary: Long-polling fallback for real-time stream updates
