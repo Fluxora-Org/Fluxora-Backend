@@ -193,8 +193,8 @@ surface is intentionally small:
 | `createSession(address, role?)` | POST /api/auth/session |
 | `getPrivacyPolicy()` | GET /api/privacy/policy |
 | `getPrivacyRetention()` | GET /api/privacy/retention |
-| `putPrivacyConsent(consent)` | PUT /api/privacy/consent |
-| `getPrivacyConsent(address)` | GET /api/privacy/consent/:address |
+| `putPrivacyConsent(consent)` | PUT /api/privacy/consent — **requires Bearer token; caller must own the address or be admin/DPO** |
+| `getPrivacyConsent(address)` | GET /api/privacy/consent/:address — **requires Bearer token; caller must own the address or be admin/DPO** |
 | `queueWebhook(payload)` | POST /internal/webhooks/queue |
 | `getWebhookDelivery(id)` | GET /internal/webhooks/:id |
 
