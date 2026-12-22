@@ -134,6 +134,7 @@ async function wireIdempotencyStore(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'idempotency',
     });
 
     const store = new RedisIdempotencyStore(redisClient, {
@@ -177,6 +178,7 @@ async function wireStreamEventDedupCache(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'stream-event-dedup',
     });
 
     const primary = new RedisDedupCache(redisClient, config.dedupWindowSeconds);
@@ -217,6 +219,7 @@ async function wireInboundWebhookDedupCache(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'inbound-webhook-dedup',
     });
 
     const primary = new RedisDedupCache(redisClient, config.dedupWindowSeconds);
@@ -261,6 +264,7 @@ async function wireWebhookCircuitBreakerStore(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'webhook-circuit-breaker',
     });
 
     const store = createWebhookCircuitBreakerStore(redisClient);
@@ -310,6 +314,7 @@ async function wireAdminStateLock(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'admin-state-lock',
     });
 
     initializeAdminStateLock(redisClient);
@@ -379,6 +384,7 @@ async function wireIndexerLeaderElection(config: Config): Promise<void> {
       sentinelHosts: config.redisSentinelHosts,
       sentinelName: config.redisSentinelName,
       clusterNodes: config.redisClusterNodes,
+      instanceName: 'indexer-leader-election',
     });
 
     initializeIndexerLeaderElection(redisClient);
@@ -581,16 +587,15 @@ export function createApp(options: AppOptions = {}): Express {
 
   // Protected routers: wrap with `protectRouter` so `authenticate` runs
   // structurally before any handler in the group.
-  app.use('/api/admin', protectRouter(adminRouter));
+  app.use('/api/admin', csrfMiddleware, protectRouter(adminRouter));
   app.use('/internal/indexer', protectRouter(indexerRouter));
   app.use('/internal/webhooks', protectRouter(webhooksRouter));
   app.use('/api/audit', protectRouter(auditRouter));
-  app.use('/api/privacy', protectRouter(privacyRouter));
+  app.use('/api/privacy', csrfMiddleware, protectRouter(privacyRouter));
   app.use('/admin/dlq', protectRouter(dlqRouter));
-  app.use('/api/rate-limits', protectRouter(createRateLimitsRouter(rateLimiter, { defaults: getRateLimitConfig(env) })));
+  app.use('/api/rate-limits', csrfMiddleware, protectRouter(createRateLimitsRouter(rateLimiter, { defaults: getRateLimitConfig(env) })));
 
   // Experimental GraphQL federation gateway — feature-flagged off by default.
-  app.use('/api/graphql', graphqlGatewayRouter);
   app.use('/api/graphql', protectRouter(graphqlGatewayRouter));
 
   app.get('/', (_req: Request, res: Response) => {

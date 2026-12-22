@@ -9,6 +9,7 @@ import { successResponse, errorResponse } from '../utils/response.js';
 import { isShuttingDown } from '../shutdown.js';
 import { getIndexerHealth } from './indexer.js';
 import { buildDeploymentChecklistReport } from '../config/deployment.js';
+import { requireAdminAuth } from '../middleware/adminAuth.js';
 
 export const healthRouter = Router();
 
@@ -171,12 +172,12 @@ healthRouter.get('/live', async (req: Request, res: Response) => {
 });
 
 /**
- * GET /health/deployment - Staging-to-prod deployment parity report
+ * GET /health/deployment - Staging-to-prod deployment parity report (admin-only)
  *
  * Checks configured auth, Redis, background workers, indexer, dependency readiness,
  * and operator metrics to report deployment parity.
  */
-healthRouter.get('/deployment', async (req: Request, res: Response) => {
+healthRouter.get('/deployment', requireAdminAuth, async (req: Request, res: Response) => {
   const config = req.app.locals.config as Config | undefined;
   const healthManager = req.app.locals.healthManager as HealthCheckManager | undefined;
   const logger = req.app.locals.logger as Logger | undefined;

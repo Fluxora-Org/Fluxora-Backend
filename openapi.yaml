@@ -1,6 +1,7 @@
 openapi: 3.1.0
 info:
   title: Fluxora HTTP API
+  version: 1.0.0
   version: 0.2.0
   description: |
     Fluxora Backend: Off-chain companion to the streaming contract.
@@ -211,6 +212,7 @@ paths:
         - Streams
       security:
         - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: Idempotency-Key
           in: header
@@ -438,6 +440,58 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
           description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Cancel a stream
+      description: >-
+        Cancels an active or paused stream. Accepts either a Bearer JWT or an
+        X-API-Key with the `streams:write` scope; sending both headers returns
+        `400 AMBIGUOUS_CREDENTIALS`.
+      operationId: cancelStream
+      tags:
+        - Streams
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: 'Stream identifier (format: stream-{timestamp}-{random})'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Stream cancelled
+        '400':
+          description: Ambiguous credentials (both Bearer JWT and X-API-Key provided)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (missing streams:write scope)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Invalid state transition
           content:
             application/json:
               schema:
@@ -1723,6 +1777,15 @@ components:
       description: |
         JWT token for authentication. Include in Authorization header:
         Authorization: Bearer <token>
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Server-to-server API key for authentication. Include in X-API-Key header:
+        X-API-Key: flx_<key>
+        Do not send both Authorization: Bearer and X-API-Key on the same request
+        (stream write endpoints reject mixed credentials with 400 AMBIGUOUS_CREDENTIALS).
     AdminAuth:
       type: http
       scheme: bearer

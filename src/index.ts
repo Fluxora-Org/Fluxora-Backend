@@ -1,3 +1,7 @@
+// NOTE: This import MUST stay first. It starts the OpenTelemetry SDK (and its
+// auto-instrumentation patches for express, pg and ioredis) before any other
+// application module is loaded, so those libraries are patched as they load.
+import './instrumentation.js';
 import { getRuntimeEnv } from './config/runtime-env.js';
 /**
  * Fluxora Backend — process entry point.
@@ -25,8 +29,12 @@ import { getRuntimeEnv } from './config/runtime-env.js';
  */
 
 import { app } from './app.js';
-import { gracefulShutdown } from './shutdown.js';
+import { addShutdownHook, gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
+import { webhookDispatcher } from './webhooks/service.js';
+import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
+import { createStreamHub, getStreamHub } from './ws/hub.js';
+import { defaultIndexerEventStore } from './indexer/ingestion.js';
 import { checkAdminStatePersistence } from './state/adminState.js';
 import {
   captureStartupEnvSnapshot,
@@ -43,16 +51,34 @@ import { prepareReloadFlags } from './config/featureFlags.js';
 import { logger } from './lib/logger.js';
 import { logActiveLogLevel, setLogLevel } from './config/logger.js';
 import { probeStartupDependencies, createBoundedHealthCheckManager } from './config/health.js';
+import { registerTracingShutdownHook } from './tracing/index.js';
+import { checkPendingMigrations } from './db/migrate.js';
+import {
+  createPostgresChecker,
+  createRedisChecker,
+  createStellarRpcChecker,
+  createDisabledChecker,
+  type StellarRpcClient,
+} from './health/checkers.js';
+import { getPool } from './db/pool.js';
 import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
+import { getPool } from './db/pool.js';
+import { sanitiseErrorMessage } from './health/checkers.js';
 import {
   recordConfigReloadFailure,
   recordConfigReloadSuccess,
 } from './metrics.js';
 import {
+  createDegradedDependencyChecker,
+  getReadinessSnapshot,
   markDependenciesReady,
+  markDependencyDegraded,
+  markPoolDegraded,
   markPoolReady,
+  markRedisDegraded,
   markRedisReady,
+  markIndexerDegraded,
   markIndexerReady,
   markReady,
 } from './startup/readiness.js';
@@ -117,11 +143,13 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
     });
 
     // ── OpenTelemetry SDK & Logs Bridge ───────────────────────────────────
-    // Must be called before the first request is served so that
-    // auto-instrumentation patches are active from the start.
-    // startTracing() is a no-op when OTEL_SDK_DISABLED=true or already running.
-    // initLogsBridge() is a no-op when tracingOtelEnabled=false.
-    startTracing();
+    // The SDK itself was already started by the `./instrumentation.js`
+    // preload (first import of this file), so auto-instrumentation patches
+    // are active before express/pg/ioredis were loaded. Here we only register
+    // the flush-on-shutdown hook (kept out of the preload so it does not pull
+    // in shutdown.ts → logger → config) and activate the logs bridge.
+    // Both are no-ops when tracing is disabled.
+    registerTracingShutdownHook();
     initLogsBridge({ enabled: cfg.tracingOtelEnabled });
 
     /**
@@ -192,7 +220,7 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       }
     };
 
-    await probeStartupDependencies({
+    const probeResults = await probeStartupDependencies({
       probes: [
         { name: 'postgres',    tier: 'hard', probe: postgresProbe,   timeoutMs: cfg.startupProbePostgresTimeoutMs },
         { name: 'redis',       tier: 'soft', probe: redisProbe,      timeoutMs: cfg.startupProbeRedisTimeoutMs },
@@ -201,58 +229,200 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       budgetMs: cfg.startupProbeBudgetMs,
     });
 
+    // Refuse a stale schema before binding the port. A pending migration
+    // throws here and lands in the startup:fatal handler below.
+    await checkPendingMigrations();
+
     // Mark startup dependency probes as complete.
     markDependenciesReady();
 
+    if (!redisProbeOk) {
+      markRedisDegraded(redisProbeResult?.error ?? 'Redis startup probe failed');
+    }
+    if (stellarRpcProbeResult && !stellarRpcProbeResult.ok) {
+      markDependencyDegraded(
+        'stellar_rpc',
+        stellarRpcProbeResult.error ?? 'Stellar RPC startup probe failed',
+      );
+    }
+
     void checkAdminStatePersistence();
 
-    // Initialize health check manager with explicit bounded timeouts for /health/ready
+    // ── Real readiness checkers (issue #2133) ─────────────────────────────
+    // /health/ready must reflect the live state of each dependency, so build
+    // real checkers from the pool, a Redis client and Stellar RPC with the
+    // per-dependency timeouts resolved from config.
+    const postgresHealthTimeoutMs =
+      cfg.healthCheckPostgresTimeoutMs ?? cfg.healthCheckTimeoutMs;
+    const redisHealthTimeoutMs =
+      cfg.healthCheckRedisTimeoutMs ?? cfg.healthCheckTimeoutMs;
+    const stellarHealthTimeoutMs =
+      cfg.healthCheckStellarTimeoutMs ?? cfg.healthCheckTimeoutMs;
+
+    let redisHealthClient: { ping(): Promise<string>; on(event: 'error', listener: () => void): unknown } | null = null;
+    if (cfg.redisEnabled) {
+      const { Redis } = await import('ioredis');
+      const client = new Redis(cfg.redisUrl, {
+        lazyConnect: true,
+        connectTimeout: redisHealthTimeoutMs,
+        maxRetriesPerRequest: 0,
+        enableReadyCheck: false,
+      });
+      // Connection errors surface through the health check result, not as
+      // unhandled EventEmitter errors.
+      client.on('error', () => { /* reported by createRedisChecker */ });
+      redisHealthClient = client;
+    }
+
+    const stellarRpcHealthClient: StellarRpcClient = {
+      async getLatestLedger(): Promise<{ sequence: number }> {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), cfg.stellarRpcTimeout);
+        try {
+          const response = await fetch(cfg.stellarRpcUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'getLatestLedger',
+              params: {},
+            }),
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            throw new Error(`Stellar RPC responded with HTTP ${response.status}`);
+          }
+          const json = (await response.json()) as { result?: { sequence?: number } };
+          if (typeof json.result?.sequence !== 'number') {
+            throw new TypeError('Stellar RPC returned an invalid ledger response');
+          }
+          return { sequence: json.result.sequence };
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      },
+    };
+
+    // Initialize health check manager with real per-dependency checkers.
     app.locals.healthManager = createBoundedHealthCheckManager({
       healthCheckTimeoutMs: cfg.healthCheckTimeoutMs,
       healthCheckPostgresTimeoutMs: cfg.healthCheckPostgresTimeoutMs,
       healthCheckRedisTimeoutMs: cfg.healthCheckRedisTimeoutMs,
       healthCheckStellarTimeoutMs: cfg.healthCheckStellarTimeoutMs,
+      extraCheckers: [
+        createDegradedDependencyChecker('indexer', {
+          timeoutMs: cfg.healthCheckTimeoutMs,
+        }),
+        createDegradedDependencyChecker('redis', {
+          timeoutMs: cfg.healthCheckRedisTimeoutMs ?? cfg.healthCheckTimeoutMs,
+          // Redis is a soft dependency: report degradation without blocking readiness.
+          blocking: false,
+        }),
+        createDegradedDependencyChecker('stellar_rpc', {
+          timeoutMs: cfg.healthCheckStellarTimeoutMs ?? cfg.healthCheckTimeoutMs,
+          // Stellar RPC is a soft dependency: report degradation without blocking readiness.
+          blocking: false,
+        }),
+        createPostgresChecker(() => getPool(), { timeoutMs: postgresHealthTimeoutMs }),
+        redisHealthClient
+          ? createRedisChecker(() => redisHealthClient!, { timeoutMs: redisHealthTimeoutMs })
+          : createDisabledChecker('redis', { timeoutMs: redisHealthTimeoutMs }),
+        createStellarRpcChecker(() => stellarRpcHealthClient, { timeoutMs: stellarHealthTimeoutMs }),
+      ],
     });
 
     server = app.listen(cfg.port, () => {
+      // Start the transactional webhook outbox only after the HTTP server is
+      // listening and the startup dependency probes (including Postgres) pass.
+      // WebhookDispatcher.start() is idempotent and logs a clear warning when
+      // WEBHOOK_URL or WEBHOOK_SECRET is not configured.
+      webhookDispatcher.start();
       logger.info('server:listening', undefined, {
         port: cfg.port,
         env: cfg.nodeEnv,
       });
+
+      // Start the optional indexer gRPC gateway after the HTTP listener is up.
+      // Register teardown before binding so graceful shutdown also covers the
+      // small window in which the asynchronous bind is still in progress.
+      void startGrpcGatewayIfEnabled((gatewayServer) => {
+        addShutdownHook(() => stopGrpcGatewayServer(gatewayServer));
+      });
+      // Attach the WebSocket hub to the HTTP server immediately after bind so
+      // that /ws/streams upgrade requests are handled from the first connection.
+      // Guard with getStreamHub() so a reload (SIGHUP) or test double-import
+      // cannot attach a second hub to the same server.
+      if (!getStreamHub()) {
+        createStreamHub(server!, {
+          eventStore: defaultIndexerEventStore,
+        });
+        logger.info('ws:hub:attached', undefined, {
+          path: '/ws/streams',
+          eventStore: defaultIndexerEventStore.kind,
+        });
+      }
 
       // Indexer startup runs asynchronously after server is listening.
       // Mark each stage ready as it completes, then mark the service fully ready.
       indexerService.resumeIncompleteReplay()
         .then(() => {
           // Mark pool ready after the app initializes (which happens during require).
+      void (async () => {
+        // Verify the actual application pool before marking the pool phase ready.
+        try {
+          await getPool().query('SELECT 1');
           markPoolReady();
-          // Mark Redis ready after app initialization.
-          markRedisReady();
-          // Mark indexer ready after replay completes.
-          markIndexerReady();
-          // Finally, mark the entire service ready to accept traffic.
-          markReady();
+        } catch (err) {
+          const message = sanitiseErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+          markPoolDegraded(message);
+          logger.error('startup:pool_unavailable', undefined, { error: message });
+          return;
+        }
 
-          logger.info('startup:complete', undefined, {
-            phase: 'READY',
-            message: 'All dependencies ready; accepting traffic',
-          });
-        })
-        .catch((err) => {
-          logger.error('indexer:resume_failed', undefined, {
-            error: err instanceof Error ? err.message : String(err),
-          });
-          // Even if indexer resume fails, mark as ready so service doesn't block indefinitely.
-          // The indexer health check will report degraded status.
-          markPoolReady();
+        // Redis is ready only when its startup probe passed (or Redis is
+        // disabled). A failed soft probe remains recorded as degraded.
+        if (redisProbeOk) {
           markRedisReady();
+        }
+
+        // Indexer startup runs asynchronously after server is listening.
+        // Mark the indexer phase ready only if replay resume succeeds; a
+        // failure is retained as degraded state for /health/ready.
+        try {
+          await indexerService.resumeIncompleteReplay();
           markIndexerReady();
-          markReady();
+        } catch (err) {
+          const message = sanitiseErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+          logger.error('indexer:resume_failed', undefined, { error: message });
+          markIndexerDegraded(message);
+        }
+
+        // Pool readiness is verified above; indexer/Redis degradation is
+        // visible through readiness state and /health/ready.
+        markReady();
+        const snapshot = getReadinessSnapshot();
+        logger.info('startup:complete', undefined, {
+          phase: snapshot.phase,
+          degraded: snapshot.degraded,
+          degradedReasons: snapshot.degradedReasons,
+          message: snapshot.degraded
+            ? 'Service ready with degraded dependencies; accepting traffic'
+            : 'All dependencies ready; accepting traffic',
         });
+      })().catch((err) => {
+        logger.error('startup:completion_failed', undefined, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     });
 
-    process.on('SIGTERM', () => void gracefulShutdown(server!, 'SIGTERM'));
-    process.on('SIGINT',  () => void gracefulShutdown(server!, 'SIGINT'));
+    process.on('SIGTERM', () => void gracefulShutdown(server!, 'SIGTERM', cfg.shutdownTimeoutMs));
+    process.on('SIGINT', () => void gracefulShutdown(server!, 'SIGINT', cfg.shutdownTimeoutMs));
   })().catch((err) => {
     logger.error('startup:fatal', undefined, {
       error: err instanceof Error ? err.message : String(err),
