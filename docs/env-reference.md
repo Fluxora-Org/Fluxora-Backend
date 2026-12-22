@@ -237,4 +237,3 @@ issue #1519). 163 variables across 11 subsystems.
 | `STARTUP_PROBE_REDIS_TIMEOUT_MS` | Per-attempt timeout for each Redis (soft-tier) retry, in ms. @default 3000 | `3000` |
 | `STARTUP_PROBE_STELLAR_TIMEOUT_MS` | Per-attempt timeout for each Stellar RPC (soft-tier) retry, in ms. @default 5000 | `5000` |
 
-| `HEALTH_CHECK_REDIS_TIMEOUT_MS` | Per-checker timeout override for the Redis health check, in ms. When absent, falls back to HEALTH_CHECK_TIMEOUT_MS. | — |
