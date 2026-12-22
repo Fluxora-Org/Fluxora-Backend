@@ -49,36 +49,44 @@ function isRouterHandler(node: ts.Expression): boolean {
   );
 }
 
-describe('structural auth registration', () => {
-  it('requires protectRouter for every non-public router mount', () => {
-    const appSrc = readFileSync(join(ROOT, 'src', 'app.ts'), 'utf8');
-    const sourceFile = ts.createSourceFile(
-      'src/app.ts',
-      appSrc,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-    const routerMounts: Array<{ path: string; handler: ts.Expression }> = [];
+function loadAppRouterMounts(): {
+  sourceFile: ts.SourceFile;
+  routerMounts: Array<{ path: string; handler: ts.Expression }>;
+} {
+  const appSrc = readFileSync(join(ROOT, 'src', 'app.ts'), 'utf8');
+  const sourceFile = ts.createSourceFile(
+    'src/app.ts',
+    appSrc,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const routerMounts: Array<{ path: string; handler: ts.Expression }> = [];
 
-    function visit(node: ts.Node): void {
-      if (ts.isCallExpression(node) && isAppUse(node)) {
-        const [first, ...remaining] = node.arguments;
-        const hasPath = first && ts.isStringLiteral(first);
-        const path = hasPath ? first.text : '/';
-        const handlers = hasPath ? remaining : node.arguments;
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node) && isAppUse(node)) {
+      const [first, ...remaining] = node.arguments;
+      const hasPath = first && ts.isStringLiteral(first);
+      const path = hasPath ? first.text : '/';
+      const handlers = hasPath ? remaining : node.arguments;
 
-        for (const handler of handlers) {
-          if (ts.isIdentifier(handler) && KNOWN_MIDDLEWARE.has(handler.text)) continue;
-          if (!hasPath && !isRouterHandler(handler)) continue;
-          routerMounts.push({ path, handler });
-        }
+      for (const handler of handlers) {
+        if (ts.isIdentifier(handler) && KNOWN_MIDDLEWARE.has(handler.text)) continue;
+        if (!hasPath && !isRouterHandler(handler)) continue;
+        routerMounts.push({ path, handler });
       }
-
-      ts.forEachChild(node, visit);
     }
 
-    visit(sourceFile);
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return { sourceFile, routerMounts };
+}
+
+describe('structural auth registration', () => {
+  it('requires protectRouter for every non-public router mount', () => {
+    const { sourceFile, routerMounts } = loadAppRouterMounts();
     expect(routerMounts.length).toBeGreaterThan(0);
 
     for (const { path, handler } of routerMounts) {
@@ -87,6 +95,14 @@ describe('structural auth registration', () => {
 
       expect(handler.getText(sourceFile)).toMatch(/^protectRouter\s*\(/);
     }
+  });
+
+  it('mounts /api/graphql exactly once via protectRouter', () => {
+    const { sourceFile, routerMounts } = loadAppRouterMounts();
+    const graphqlMounts = routerMounts.filter(({ path }) => path === '/api/graphql');
+
+    expect(graphqlMounts).toHaveLength(1);
+    expect(graphqlMounts[0].handler.getText(sourceFile)).toMatch(/^protectRouter\s*\(/);
   });
 
   it('lists deliberate public routes', () => {

@@ -9,10 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { RowMappingError } from '../../src/db/rowMapping.js';
 import { rowToReplayCursor } from '../../src/indexer/replayRowMappers.js';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const OFFLINE_TEST_DATABASE_URL = 'postgresql://localhost/fluxora_test';
-const hasExplicitDatabaseUrl = Boolean(DATABASE_URL && DATABASE_URL !== OFFLINE_TEST_DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 const REPLAY_CURSOR_COLUMNS = {
   id: { data_type: 'uuid', udt_name: 'uuid', is_nullable: 'NO' },
@@ -34,12 +31,12 @@ const REPLAY_CURSOR_COLUMNS = {
   },
 } as const;
 
-describe.skipIf(!hasExplicitDatabaseUrl)('replay_cursors row mapping schema contract (live DB)', () => {
+describeLiveDb('replay_cursors row mapping schema contract (live DB)', () => {
   let client: pg.Client;
   let isConnected = false;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     await client.connect();
     isConnected = true;
   });

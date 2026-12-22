@@ -1,6 +1,6 @@
 # @fluxora/sdk — TypeScript Client SDK
 
-> **Version**: 0.1.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
+> **Version**: 1.0.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
 > Do not edit by hand — run `pnpm generate:sdk:ts` to regenerate.
 
 Typed TypeScript client for the [Fluxora Backend API](../../docs/api.md).
@@ -19,7 +19,7 @@ Zero external runtime dependencies; uses the standard Web `fetch` API.
 | **Typed error hierarchy** | `FluxoraApiError`, `IdempotencyConflictError`, `ValidationError` |
 | **Client-side validation** | Input guards throw `ValidationError` before any network round-trip |
 | **Auth support** | Bearer JWT + static API key |
-| **Deterministic dispatch** | No hidden retries; query params and JSON bodies are sent in caller insertion order |
+| **Deterministic dispatch** | Opt-in bounded retries (`maxAttempts: 1` by default); query params and JSON bodies are sent in caller insertion order |
 
 ---
 
@@ -98,8 +98,8 @@ try {
 
 POST /api/streams requires an `Idempotency-Key` header. The SDK handles this automatically:
 
-- If you omit `idempotencyKey`, the SDK auto-generates a UUID v4.
-- The SDK does **not** retry requests internally. If your application retries, supply and reuse the **same key** for every attempt of the same logical create operation.
+- If you omit `idempotencyKey`, the SDK auto-generates a UUID v4 once per `createStream()` call and reuses it across any enabled retry attempts.
+- Retries are **off by default** (`retry.maxAttempts = 1`). Enable opt-in retries via `new FluxoraClient({ retry: { maxAttempts: 3 } })` or supply and reuse your own key across caller-managed retries.
 - Reusing a key with a **different body** throws `IdempotencyConflictError`.
 
 ```typescript
@@ -108,6 +108,29 @@ const stream = await client.createStream(payload, key);
 // On retry:
 const same = await client.createStream(payload, key); // replays cached response
 ```
+
+---
+
+## Retries
+
+Retries are **opt-in** and default to a single attempt (`maxAttempts: 1`) for backward compatibility.
+
+```typescript
+const client = new FluxoraClient({
+  baseUrl: 'http://localhost:3000',
+  retry: {
+    maxAttempts: 3,       // total attempts including the initial request
+    baseDelayMs: 250,     // base delay for full-jitter exponential backoff
+    maxDelayMs: 10_000,   // upper cap for both backoff and Retry-After
+    retryOn: [429, 503],  // retryable HTTP status codes
+  },
+});
+```
+
+- **Safe & idempotent only**: `GET`/`HEAD` and `POST` requests carrying an `Idempotency-Key` (such as `createStream`) are eligible for retry. `PATCH` and `DELETE` are never retried unless opted in per call (`{ retry: true }`).
+- **`Retry-After`**: Delta-seconds and HTTP-date values are honoured and capped by `maxDelayMs`; otherwise full-jitter exponential backoff is used.
+- **In-flight 409**: `409 CONFLICT` with the server's in-flight hint is retried for idempotent `POST`s; `409 IDEMPOTENCY_CONFLICT` is never retried.
+- **Network errors**: Transient `fetch` network errors are retried for `GET`/`HEAD` requests.
 
 ---
 
@@ -147,6 +170,7 @@ surface is intentionally small:
 | `bearerToken` | `string` | — | JWT from `createSession()` |
 | `apiKey` | `string` | — | Static API key (`X-API-Key` header) |
 | `headers` | `Record<string, string>` | — | Extra headers merged into every request |
+| `retry` | `RetryConfig` | `{ maxAttempts: 1 }` | Opt-in bounded retry policy with `Retry-After` support |
 
 ### Stream methods
 

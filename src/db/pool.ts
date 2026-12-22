@@ -24,8 +24,9 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
  *
  * Two features of a plain `pg.Pool` are INCOMPATIBLE with this mode:
  *
- *   1. `SET statement_timeout = $1` on the `connect` event fires once per
- *      logical connection but may land on a different physical server
+ *   1. `SELECT set_config('statement_timeout', $1, false)` on the `connect`
+ *      event fires once per logical connection but may land on a different
+ *      physical server
  *      connection for each transaction. Because PgBouncer resets session
  *      state between transactions, the SET is silently lost, leaving queries
  *      with no timeout at all — a silent correctness failure.
@@ -244,9 +245,9 @@ export function createPool(config?: PoolConfig): pg.Pool {
     on(event: 'connect', cb: (c: pg.PoolClient) => void): void;
   }).on('connect', (client: pg.PoolClient) => {
     syncGauges(pool, poolName);
-    if (!isTransactionMode && cfg.statementTimeoutMs > 0) {
+    if (!isTransactionMode && cfg.statementTimeoutMs > 0 && Number.isSafeInteger(cfg.statementTimeoutMs)) {
       // Fire-and-forget; errors are surfaced via pool.on('error')
-      client.query('SET statement_timeout = $1', [cfg.statementTimeoutMs]).catch((err: Error) => {
+      client.query('SELECT set_config(\'statement_timeout\', $1, false)', [String(cfg.statementTimeoutMs)]).catch((err: Error) => {
         logger.error('Failed to set statement_timeout', undefined, { error: err.message });
       });
     }
