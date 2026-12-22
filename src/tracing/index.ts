@@ -110,7 +110,7 @@ export function startTracing(): boolean {
     // Register shutdown hook to flush all pending spans and stop SDK on exit
     addShutdownHook(async () => {
       await stopTracing();
-    });
+    }, { phase: 'telemetry', name: 'opentelemetry-flush', timeoutMs: 10_000 });
 
     return true;
   } catch (err) {

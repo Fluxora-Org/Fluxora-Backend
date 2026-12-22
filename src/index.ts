@@ -24,7 +24,7 @@ import { getRuntimeEnv } from './config/runtime-env.js';
  * detected and a warning is logged, but their new values are NOT applied.
  */
 
-import { app } from './app.js';
+import { app, registerProcessShutdownHooks } from './app.js';
 import { gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
 import { checkAdminStatePersistence } from './state/adminState.js';
@@ -214,6 +214,7 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       healthCheckStellarTimeoutMs: cfg.healthCheckStellarTimeoutMs,
     });
 
+    registerProcessShutdownHooks(app);
     server = app.listen(cfg.port, () => {
       logger.info('server:listening', undefined, {
         port: cfg.port,

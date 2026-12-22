@@ -142,7 +142,11 @@ export function stopReplayCacheSweepTimer(): void {
 
 if (getRuntimeEnv().NODE_ENV !== 'test') {
   startReplayCacheSweepTimer();
-  addShutdownHook(() => stopReplayCacheSweepTimer());
+  addShutdownHook(() => stopReplayCacheSweepTimer(), {
+    phase: 'workers',
+    name: 'oidc-replay-cache-sweep-stop',
+    timeoutMs: 1_000,
+  });
 }
 
 /**

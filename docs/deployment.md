@@ -1,5 +1,17 @@
 # Deployment
 
+## Graceful shutdown
+
+Shutdown hooks run in this order: `intake` (stop accepting work and drain SSE/WebSocket
+connections), `workers` (stop webhook dispatch, replay, background jobs, and gRPC
+health), `leases` (release leader-election leases), `stores` (close Redis and the
+PostgreSQL pool), then `telemetry` (flush OpenTelemetry). Hooks within a phase run
+in parallel. Each hook has a name and a timeout (5 seconds by default); a timeout
+is logged and counted, and does not prevent later hooks or phases from running.
+
+Process-wide hooks are registered once by startup, not by `createApp`, so building
+additional app instances does not add duplicate teardown work.
+
 ## Tiered startup dependency probing
 
 Fluxora checks dependencies before accepting traffic. Postgres is a hard dependency: one `SELECT 1` probe fails fast and terminates the process. Redis and Stellar RPC are soft dependencies: `PING` and `getLatestLedger` retry with jittered backoff, then the service starts degraded if their shared budget is consumed.
