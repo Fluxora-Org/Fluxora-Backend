@@ -147,6 +147,9 @@ function buildRows(purposes: Map<string, string>): VarDoc[] {
 
   for (const { subsystem, schema } of FRAGMENTS) {
     for (const name of Object.keys(schema)) {
+      if (claimed.has(name)) {
+        throw new Error(`Duplicate environment variable "${name}" in fragment "${subsystem}"`);
+      }
       claimed.add(name);
       docs.push({
         name,
