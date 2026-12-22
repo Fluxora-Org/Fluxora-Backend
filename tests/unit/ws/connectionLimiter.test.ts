@@ -12,6 +12,7 @@ import {
 } from '../../../src/ws/connectionLimiter.js';
 import { InMemoryBanStore, createBanStore } from '../../../src/redis/banStore.js';
 import type { RedisClient } from '../../../src/redis/client.js';
+import { initializeConfig, resetConfig } from '../../../src/config/env.js';
 
 describe('connectionLimiter (Redis-backed bans)', () => {
   const originalEnv = process.env;
@@ -25,9 +26,12 @@ describe('connectionLimiter (Redis-backed bans)', () => {
     process.env.WS_ABUSE_THRESHOLD = '2';
     process.env.WS_BAN_TTL_S = '60';
     process.env.WS_TRUSTED_PROXIES = '127.0.0.1,::1';
+    resetConfig();
+    initializeConfig();
   });
 
   afterAll(() => {
+    resetConfig();
     process.env = originalEnv;
   });
 

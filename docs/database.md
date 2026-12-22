@@ -58,6 +58,10 @@ Without `DATABASE_URL` the check is skipped, matching the other live-database su
 | `DB_IDLE_TIMEOUT` | `30000` | ms before an idle connection is closed |
 | `POOL_QUEUE_LIMIT` | `50` | Max requests allowed to queue before fast-failing with 503 |
 | `STATEMENT_TIMEOUT_MS` | `5000` | Per-connection statement timeout in ms. Set to `0` to disable. |
+| `POOL_MODE` | `session` | PgBouncer/PgCat pool mode (`session` or `transaction`). `transaction` disables session-scoped statement_timeout handling. |
+| `DATABASE_SSL` | `false` | TLS mode for PostgreSQL connections: `true`/`1` verifies certificates, `no-verify` encrypts without certificate checks, `false`/`0` disables TLS. Applied to primary and replica pools. |
+| `REPLICA_MAX_LAG_SECONDS` | `30` | Max replica replication lag in seconds before reads fall back to primary; `0` disables lag-based fallback. |
+| `RYW_PIN_TTL_SECONDS` | `30` | Write-fence pin TTL in seconds; `0` disables pin enforcement. |
 
 ## Pool Idle Lifecycle
 
@@ -83,7 +87,7 @@ required and should not be given to the migration job.
 |---|---|---|
 | `DATABASE_URL` | — | PostgreSQL connection string (required, `postgres://` or `postgresql://`) |
 | `DB_CONNECTION_TIMEOUT` | driver default | ms to wait for a connection (1000-60000) |
-| `DATABASE_SSL` | `false` | `true` enables TLS; `no-verify` enables TLS without certificate verification |
+| `DATABASE_SSL` | `false` | `true`/`1` enables TLS with certificate verification; `no-verify` encrypts without certificate verification; `false`/`0` disables TLS |
 
 ```bash
 DATABASE_URL=postgresql://u:p@localhost:5432/fluxora pnpm run migrate

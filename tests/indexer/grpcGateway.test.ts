@@ -54,6 +54,7 @@ import {
   startGrpcGatewayServer,
   stopGrpcGatewayServer,
   isGrpcGatewayEnabled,
+  startGrpcGatewayIfEnabled,
   GRPC_GATEWAY_MAX_MESSAGE_BYTES,
   GRPC_GATEWAY_MAX_CONCURRENT_STREAMS,
   GRPC_GATEWAY_DEADLINE_MS,
@@ -231,6 +232,40 @@ describe('isGrpcGatewayEnabled', () => {
     expect(isGrpcGatewayEnabled()).toBe(false);
     // Restore for subsequent tests
     mockGetConfig.mockReturnValue({ grpcGatewayEnabled: true, grpcGatewayPort: 0 } as ReturnType<typeof getConfig>);
+  });
+});
+
+describe('startGrpcGatewayIfEnabled', () => {
+  it('starts and returns the gateway when the feature flag is enabled', async () => {
+    mockGetConfig.mockReturnValue({
+      grpcGatewayEnabled: true,
+      grpcGatewayPort: 0,
+    } as ReturnType<typeof getConfig>);
+
+    const onServerCreated = vi.fn();
+    const server = await startGrpcGatewayIfEnabled(onServerCreated);
+
+    expect(server).toBeInstanceOf(grpc.Server);
+    expect(onServerCreated).toHaveBeenCalledWith(server);
+    await stopGrpcGatewayServer(server!, 500);
+  });
+
+  it('does not bind a gateway when the feature flag is disabled', async () => {
+    mockGetConfig.mockReturnValue({
+      grpcGatewayEnabled: false,
+      grpcGatewayPort: 50052,
+    } as ReturnType<typeof getConfig>);
+
+    await expect(startGrpcGatewayIfEnabled()).resolves.toBeUndefined();
+  });
+
+  it('logs a bind failure and continues without a gateway', async () => {
+    mockGetConfig.mockReturnValue({
+      grpcGatewayEnabled: true,
+      grpcGatewayPort: -1,
+    } as ReturnType<typeof getConfig>);
+
+    await expect(startGrpcGatewayIfEnabled()).resolves.toBeUndefined();
   });
 });
 

@@ -1,7 +1,8 @@
 openapi: 3.1.0
 info:
   title: Fluxora HTTP API
-  version: 0.1.0
+  version: 1.0.0
+  version: 0.2.0
   description: |
     Fluxora Backend: Off-chain companion to the streaming contract.
 
@@ -211,6 +212,7 @@ paths:
         - Streams
       security:
         - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: Idempotency-Key
           in: header
@@ -442,6 +444,58 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Cancel a stream
+      description: >-
+        Cancels an active or paused stream. Accepts either a Bearer JWT or an
+        X-API-Key with the `streams:write` scope; sending both headers returns
+        `400 AMBIGUOUS_CREDENTIALS`.
+      operationId: cancelStream
+      tags:
+        - Streams
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: 'Stream identifier (format: stream-{timestamp}-{random})'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Stream cancelled
+        '400':
+          description: Ambiguous credentials (both Bearer JWT and X-API-Key provided)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (missing streams:write scope)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Invalid state transition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/streams/{streamId}/poll:
     get:
@@ -570,6 +624,197 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: Stream already cancelled or completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/streams/{streamId}/status:
+    patch:
+      summary: Update stream status
+      operationId: updateStreamStatus
+      tags:
+        - Streams
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          description: Stream identifier
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - status
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - active
+                    - paused
+                    - completed
+                    - cancelled
+                  description: Target lifecycle status for the stream.
+      responses:
+        '200':
+          description: Stream status updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamUpdateResponse'
+        '400':
+          description: Invalid status value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transition not permitted by state machine
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/policy:
+    get:
+      summary: Retrieve the PII policy document
+      operationId: getPrivacyPolicy
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Full PII policy document with field classifications and retention schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  service:
+                    type: string
+                  version:
+                    type: string
+                  piiPolicy:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/retention:
+    get:
+      summary: Retrieve the data retention schedule
+      operationId: getPrivacyRetention
+      tags:
+        - Privacy
+      responses:
+        '200':
+          description: Data retention schedule for all persisted data classes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retentionSchedule:
+                    type: object
+                  legalHold:
+                    type: object
+                  _links:
+                    type: object
+
+  /api/privacy/consent:
+    put:
+      summary: Record or update user privacy consent
+      operationId: putPrivacyConsent
+      tags:
+        - Privacy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - address
+                - analytics_optout
+                - marketing_optout
+                - biometric_processing_consent
+              properties:
+                address:
+                  type: string
+                  description: Stellar public key identifying the user.
+                  pattern: '^G[A-Z2-7]{55}$'
+                analytics_optout:
+                  type: boolean
+                  description: Whether the user has opted out of analytics.
+                marketing_optout:
+                  type: boolean
+                  description: Whether the user has opted out of marketing.
+                biometric_processing_consent:
+                  type: boolean
+                  description: Whether the user consents to biometric processing.
+      responses:
+        '200':
+          description: Consent record upserted successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid request body or Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/privacy/consent/{address}:
+    get:
+      summary: Fetch a user's current privacy consent record
+      operationId: getPrivacyConsent
+      tags:
+        - Privacy
+      parameters:
+        - name: address
+          in: path
+          required: true
+          description: Stellar public key of the user whose consent record to retrieve.
+          schema:
+            type: string
+            pattern: '^G[A-Z2-7]{55}$'
+      responses:
+        '200':
+          description: User consent record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyConsentResponse'
+        '400':
+          description: Invalid Stellar address format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Consent record not found for this address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database connection pool exhausted
           content:
             application/json:
               schema:
@@ -1224,6 +1469,67 @@ components:
         meta:
           $ref: '#/components/schemas/ResponseMeta'
 
+    StreamUpdateResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          $ref: '#/components/schemas/Stream'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
+    PrivacyConsent:
+      type: object
+      description: A user's stored privacy consent preferences.
+      required:
+        - analytics_optout
+        - marketing_optout
+        - biometric_processing_consent
+      properties:
+        analytics_optout:
+          type: boolean
+          description: Whether the user has opted out of analytics.
+        marketing_optout:
+          type: boolean
+          description: Whether the user has opted out of marketing.
+        biometric_processing_consent:
+          type: boolean
+          description: Whether the user consents to biometric processing.
+        created_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was first created.
+        updated_at:
+          type: string
+          format: date-time
+          description: Timestamp when the consent record was last updated.
+
+    PrivacyConsentResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          type: object
+          required:
+            - consent
+          properties:
+            consent:
+              $ref: '#/components/schemas/PrivacyConsent'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+
     AcceptedResponse:
       type: object
       required:
@@ -1471,6 +1777,15 @@ components:
       description: |
         JWT token for authentication. Include in Authorization header:
         Authorization: Bearer <token>
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Server-to-server API key for authentication. Include in X-API-Key header:
+        X-API-Key: flx_<key>
+        Do not send both Authorization: Bearer and X-API-Key on the same request
+        (stream write endpoints reject mixed credentials with 400 AMBIGUOUS_CREDENTIALS).
     AdminAuth:
       type: http
       scheme: bearer

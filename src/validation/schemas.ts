@@ -183,6 +183,20 @@ export const PrivacyConsentSchema = z.strictObject({
 export type PrivacyConsentInput = z.infer<typeof PrivacyConsentSchema>;
 
 /**
+ * Schema for POST /api/auth/revoke.
+ *
+ * exp and ttl are accepted as numeric strings at the HTTP boundary for
+ * compatibility with form and proxy encoders, then coerced to integers.
+ */
+export const RevokeRequestSchema = z.object({
+  jti: z.string({ error: 'jti must be a string' }).min(1, 'jti is required'),
+  exp: z.coerce.number().int().positive('exp is required'),
+  ttl: z.coerce.number().int().positive().optional(),
+});
+
+export type RevokeRequestInput = z.infer<typeof RevokeRequestSchema>;
+
+/**
  * Schema for GET /api/streams query parameters.
  */
 export const ListStreamsQuerySchema = z.object({
