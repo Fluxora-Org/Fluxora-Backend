@@ -48,6 +48,8 @@ import { logger } from './lib/logger.js';
 import { logActiveLogLevel, setLogLevel } from './config/logger.js';
 import { probeStartupDependencies, createBoundedHealthCheckManager } from './config/health.js';
 import { registerTracingShutdownHook } from './tracing/index.js';
+import { checkPendingMigrations } from './db/migrate.js';
+import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
 import {
   recordConfigReloadFailure,
@@ -206,6 +208,10 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       ],
       budgetMs: cfg.startupProbeBudgetMs,
     });
+
+    // Refuse a stale schema before binding the port. A pending migration
+    // throws here and lands in the startup:fatal handler below.
+    await checkPendingMigrations();
 
     // Mark startup dependency probes as complete.
     markDependenciesReady();
