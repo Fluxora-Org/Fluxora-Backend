@@ -1,16 +1,17 @@
 # Audit Log API
 
 Two read endpoints sit over the audit trail. They share one filter vocabulary
-but read from different places, and the difference matters when you are
-answering a compliance request.
+and read from the same place — the durable `audit_logs` table — so a listing
+and an export with the same filters always describe the same population. They
+differ only in shape.
 
 | | `GET /api/audit` | `GET /api/audit/export` |
 | :--- | :--- | :--- |
-| Source | Process-local in-memory ring (`src/lib/auditLog.ts`) | Durable `audit_logs` table in Postgres |
-| Scope | Recent activity **on this instance** | Every row every instance ever committed |
+| Source | Durable `audit_logs` table in Postgres | Durable `audit_logs` table in Postgres |
+| Scope | Every row every instance ever committed | Every row every instance ever committed |
 | Shape | Paginated JSON envelope | Streamed CSV or NDJSON |
 | Ceiling | `limit` ≤ 100 per page | Unbounded; memory-safe by construction |
-| Use it for | Live operational spot-checks | Offline review, evidence packs, retention exports |
+| Use it for | Operational spot-checks, admin UIs | Offline review, evidence packs, retention exports |
 
 Both require a JWT carrying `Permission.AUDIT_READ` (`audit:read`), held by the
 `admin` and `operator` roles.
@@ -19,32 +20,48 @@ Both require a JWT carrying `Permission.AUDIT_READ` (`audit:read`), held by the
 
 ## `GET /api/audit`
 
-Returns a page of in-memory audit entries.
+Returns a page of durable audit entries, filtered and paginated in Postgres
+(`auditRepository.listFiltered` + `countFiltered`), oldest first (`seq ASC`).
 
 ### Query parameters
 
 | Parameter | Type | Description |
 | :--- | :--- | :--- |
 | `limit` | integer | Page size, 1–100. Default 20. |
-| `offset` | integer | Zero-based offset. Default 0. |
-| `actor` | string | Matches `meta.actor` (or a top-level `actor`). |
+| `cursor` | string | Opaque keyset cursor from a previous page's `next_cursor`. Bound to the filter set that issued it; replaying it against different filters returns `400`. |
+| `offset` | integer | **Deprecated.** Zero-based offset. Still works, but responses carry `Deprecation`/`Sunset` headers (sunset 2027-06-30) and it cannot be combined with `cursor`. |
+| `actor` | string | Matches `meta->>'actor'` exactly. |
 | `actionType` | string | Exact action, e.g. `STREAM_CREATED`. |
 | `resourceType` | string | Exact resource type, e.g. `stream`. |
 | `resourceId` | string | Exact resource id. |
-| `dateFrom` | string | ISO-8601 lower bound (inclusive). |
-| `dateTo` | string | ISO-8601 upper bound (inclusive). |
+| `dateFrom` | string | ISO-8601 UTC instant lower bound (inclusive), e.g. `2026-01-31T12:00:00.000Z`. Strictly validated, same as the export. |
+| `dateTo` | string | ISO-8601 UTC instant upper bound (inclusive). Must not precede `dateFrom`. |
 
 ### Response
 
 ```json
 {
   "success": true,
-  "data": { "entries": [ /* AuditEntry */ ], "total": 137 },
+  "data": { "entries": [ /* AuditLogRow */ ], "total": 137, "next_cursor": "…" },
   "meta": { "timestamp": "2026-07-29T12:00:00.000Z", "requestId": "…" }
 }
 ```
 
-An empty log is a `200` with an empty array, never a `404`.
+An empty result is a `200` with an empty array, never a `404`. `total` is the
+full count matching the filters (not the page size). `next_cursor` is `null`
+on the last page.
+
+### Pagination
+
+Prefer cursor pagination: pass `limit`, then follow `next_cursor` until it is
+`null`, keeping the filters unchanged. Pages are keyed on `seq` (unique,
+index-backed), so rows inserted between requests cannot shift, skip, or repeat
+entries on later pages. `offset` remains available for legacy clients until
+its 2027-06-30 sunset, but its cost grows with depth and concurrent inserts
+can skip/repeat rows — migrate to `cursor`.
+
+Failure modes: malformed filters/dates, a tampered or cross-filter cursor, or
+`cursor` combined with `offset` → `400`; connection-pool exhaustion → `503`.
 
 ---
 
@@ -63,13 +80,13 @@ The same filters as the listing above, plus:
 | :--- | :--- | :--- |
 | `format` | `csv` \| `ndjson` | Output serialisation. Default `csv`. |
 
-`dateFrom` and `dateTo` are validated **strictly** here — they must be ISO-8601
-UTC instants such as `2026-01-31T12:00:00.000Z`. The listing endpoint accepts
-looser strings because it filters in memory; the export pushes its bounds into
-SQL against a `text` column whose ordering is only chronological for well-formed
-UTC strings, so a sloppy value would silently return the wrong range instead of
-an obviously empty page. `2026-02-31T00:00:00.000Z` is rejected rather than
-rolled over to March, and `dateFrom` must not be later than `dateTo`.
+`dateFrom` and `dateTo` are validated **strictly** on both endpoints — they
+must be ISO-8601 UTC instants such as `2026-01-31T12:00:00.000Z`. Both push
+their bounds into SQL against a `text` column whose ordering is only
+chronological for well-formed UTC strings, so a sloppy value would silently
+return the wrong range instead of an obviously empty page.
+`2026-02-31T00:00:00.000Z` is rejected rather than rolled over to March, and
+`dateFrom` must not be later than `dateTo`.
 
 Omitting both bounds exports the entire retained table.
 
