@@ -469,6 +469,26 @@ export const RETENTION_MANIFEST: readonly DataRetentionRule[] = [
       'schedule, so the retention period is the cursor’s: indefinite.',
   },
 
+  {
+    id: 'replay-checkpoints',
+    dataClass: 'Replay checkpoints',
+    table: 'replay_checkpoints',
+    storage: 'PostgreSQL — replay_checkpoints',
+    retentionDays: null,
+    ageColumn: 'updated_at',
+    purgeAction: 'none',
+    enforcement: 'operator',
+    enforcementRef: 'PostgresContractEventStore.saveCheckpoint — upserts the row for a cursor',
+    legalHoldExempt: false,
+    classification: DataClassification.INTERNAL,
+    migration: 'migrations/1797811200000_create_replay_checkpoints.ts',
+    rationale:
+      'Checkpoint rows are keyed by cursorId and advanced in place by saveCheckpoint. ' +
+      'They hold no personal data; retaining the last committed offset indefinitely is what ' +
+      'lets a crashed replay resume without reprocessing committed batches. Lifetime is ' +
+      'tied to the replay cursor rather than to a time-based cut-off, so no purge rule applies.',
+  },
+
   // ── Audit and compliance ───────────────────────────────────────────────────
   {
     id: 'audit-logs',

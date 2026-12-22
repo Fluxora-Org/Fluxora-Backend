@@ -1,3 +1,7 @@
+// NOTE: This import MUST stay first. It starts the OpenTelemetry SDK (and its
+// auto-instrumentation patches for express, pg and ioredis) before any other
+// application module is loaded, so those libraries are patched as they load.
+import './instrumentation.js';
 import { getRuntimeEnv } from './config/runtime-env.js';
 /**
  * Fluxora Backend — process entry point.
@@ -43,6 +47,8 @@ import { prepareReloadFlags } from './config/featureFlags.js';
 import { logger } from './lib/logger.js';
 import { logActiveLogLevel, setLogLevel } from './config/logger.js';
 import { probeStartupDependencies, createBoundedHealthCheckManager } from './config/health.js';
+import { registerTracingShutdownHook } from './tracing/index.js';
+import { checkPendingMigrations } from './db/migrate.js';
 import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
 import { getPool } from './db/pool.js';
@@ -125,11 +131,13 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
     });
 
     // ── OpenTelemetry SDK & Logs Bridge ───────────────────────────────────
-    // Must be called before the first request is served so that
-    // auto-instrumentation patches are active from the start.
-    // startTracing() is a no-op when OTEL_SDK_DISABLED=true or already running.
-    // initLogsBridge() is a no-op when tracingOtelEnabled=false.
-    startTracing();
+    // The SDK itself was already started by the `./instrumentation.js`
+    // preload (first import of this file), so auto-instrumentation patches
+    // are active before express/pg/ioredis were loaded. Here we only register
+    // the flush-on-shutdown hook (kept out of the preload so it does not pull
+    // in shutdown.ts → logger → config) and activate the logs bridge.
+    // Both are no-ops when tracing is disabled.
+    registerTracingShutdownHook();
     initLogsBridge({ enabled: cfg.tracingOtelEnabled });
 
     /**
@@ -209,13 +217,11 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       budgetMs: cfg.startupProbeBudgetMs,
     });
 
-    const probesByName = new Map(probeResults.map((result) => [result.name, result]));
-    const redisProbeResult = probesByName.get('redis');
-    const stellarRpcProbeResult = probesByName.get('stellar_rpc');
-    const redisProbeOk = !cfg.redisEnabled || redisProbeResult?.ok === true;
+    // Refuse a stale schema before binding the port. A pending migration
+    // throws here and lands in the startup:fatal handler below.
+    await checkPendingMigrations();
 
-    // Probe completion is the only condition for the dependency-probe phase;
-    // per-dependency probe outcomes drive the later phase transitions.
+    // Mark startup dependency probes as complete.
     markDependenciesReady();
 
     if (!redisProbeOk) {

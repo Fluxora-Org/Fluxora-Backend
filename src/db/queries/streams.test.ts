@@ -97,7 +97,7 @@ describe('streamSelectColumns', () => {
 
 describe('encryptAddressValue', () => {
   it('delegates to pgpEncryptAddressParam with correct param indices', () => {
-    expect(encryptAddressValue(2, 5)).toBe('pgp_sym_encrypt($2, $5, \'cipher-algo=aes256,compress-algo=0,armor\')');
+    expect(encryptAddressValue(2, 5)).toBe('armor(pgp_sym_encrypt($2, $5, \'cipher-algo=aes256,compress-algo=0\'))');
   });
 });
 

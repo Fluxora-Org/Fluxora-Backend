@@ -140,6 +140,13 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
     this.renewIntervalMs = opts.renewIntervalMs ?? Math.floor(this.leaseMs / 3);
     this.instanceId = opts.instanceId ?? `${process.pid}:${crypto.randomUUID()}`;
     this.clockNowMs = opts.clockNowMs ?? (() => Date.now());
+    if (typeof this.redis.delIfValue !== 'function') {
+      logger.warn(
+        'RedisClient does not implement delIfValue; falling back to non-atomic get+del on leader release',
+        undefined,
+        { instanceId: this.instanceId },
+      );
+    }
   }
 
   isLeader(): boolean {
@@ -147,7 +154,7 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
   }
 
   /**
-   * Attempt to acquire the lease via `SET XX PX`. Fails safe: any Redis
+   * Attempt to acquire the lease via `SET NX PX`. Fails safe: any Redis
    * error is treated as "not leader" rather than assuming leadership.
    *
    * Idempotent for the current holder: if the key is already held by this
@@ -219,9 +226,13 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
     this.stopHeartbeat();
     this._isLeader = false;
     try {
-      const current = await this.redis.get(LEADER_KEY);
-      if (current === this.instanceId) {
-        await this.redis.del(LEADER_KEY);
+      if (typeof this.redis.delIfValue === 'function') {
+        await this.redis.delIfValue(LEADER_KEY, this.instanceId);
+      } else {
+        const current = await this.redis.get(LEADER_KEY);
+        if (current === this.instanceId) {
+          await this.redis.del(LEADER_KEY);
+        }
       }
     } catch (err) {
       logger.warn("Indexer leader election release failed", undefined, {
