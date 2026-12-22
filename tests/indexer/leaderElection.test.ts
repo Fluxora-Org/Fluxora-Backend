@@ -158,12 +158,14 @@ describe('RedisIndexerLeaderElection', () => {
     expect(le.isLeader()).toBe(false);
   });
 
-  it('release() deletes the key when we still hold it, and stops the heartbeat', async () => {
+  it('release() deletes the key atomically via delIfValue when we still hold it, and stops the heartbeat', async () => {
+    const delIfValueSpy = vi.spyOn(redis, 'delIfValue');
     const le = new RedisIndexerLeaderElection(redis, { instanceId: 'a', leaseMs: 9000 });
     await le.tryAcquire();
 
     await le.release();
 
+    expect(delIfValueSpy).toHaveBeenCalledWith('indexer:leader-election:replay', 'a');
     expect(le.isLeader()).toBe(false);
     await expect(redis.exists('indexer:leader-election:replay')).resolves.toBe(false);
 
@@ -173,6 +175,9 @@ describe('RedisIndexerLeaderElection', () => {
   });
 
   it('release() does not delete a lease now held by a different instance', async () => {
+    const getSpy = vi.spyOn(redis, 'get');
+    const delSpy = vi.spyOn(redis, 'del');
+    const delIfValueSpy = vi.spyOn(redis, 'delIfValue');
     const le = new RedisIndexerLeaderElection(redis, { instanceId: 'a', leaseMs: 9000 });
     await le.tryAcquire();
 
@@ -180,16 +185,52 @@ describe('RedisIndexerLeaderElection', () => {
     // (our lease had already expired).
     await redis.del('indexer:leader-election:replay');
     await redis.setNx('indexer:leader-election:replay', 'other-instance', 9000);
+    getSpy.mockClear();
+    delSpy.mockClear();
 
     await le.release();
 
+    expect(delIfValueSpy).toHaveBeenCalledWith('indexer:leader-election:replay', 'a');
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(delSpy).not.toHaveBeenCalled();
     await expect(redis.get('indexer:leader-election:replay')).resolves.toBe('other-instance');
+  });
+
+  it('release() falls back to get+del when delIfValue is unavailable and logs once at construction', async () => {
+    const { logger } = await import('../../src/lib/logger.js');
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+    const redisWithoutDelIfValue = Object.assign(
+      Object.create(Object.getPrototypeOf(redis)),
+      redis,
+      { delIfValue: undefined },
+    );
+
+    const le = new RedisIndexerLeaderElection(redisWithoutDelIfValue, {
+      instanceId: 'a',
+      leaseMs: 9000,
+    });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    await le.tryAcquire();
+    await le.release();
+    expect(le.isLeader()).toBe(false);
+    await expect(redisWithoutDelIfValue.exists('indexer:leader-election:replay')).resolves.toBe(false);
+
+    // Does not delete if another instance took over.
+    await le.tryAcquire();
+    await redisWithoutDelIfValue.del('indexer:leader-election:replay');
+    await redisWithoutDelIfValue.setNx('indexer:leader-election:replay', 'other-instance', 9000);
+    await le.release();
+    await expect(redisWithoutDelIfValue.get('indexer:leader-election:replay')).resolves.toBe('other-instance');
+
+    warnSpy.mockRestore();
   });
 
   it('release() swallows errors', async () => {
     const le = new RedisIndexerLeaderElection(redis, { instanceId: 'a', leaseMs: 9000 });
     await le.tryAcquire();
-    redis.throwOnNext('get', 'simulated redis outage during release');
+    redis.throwOnNext('delIfValue', 'simulated redis outage during release');
     await expect(le.release()).resolves.toBeUndefined();
   });
 });

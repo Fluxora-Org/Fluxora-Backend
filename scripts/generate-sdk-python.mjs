@@ -150,7 +150,7 @@ function parseSimpleYaml(yamlString) {
       return val
         .slice(1, -1)
         .split(',')
-        .map((s) => s.trim().replace(/^['"]|['"]$/g, ''));
+        .map((s) => parseScalarValue(s.trim().replace(/^['"]|['"]$/g, '')));
     }
     return val;
   }
@@ -169,11 +169,216 @@ function loadSpec(specPath) {
   return parseSimpleYaml(raw);
 }
 
+function toPascalCase(value) {
+  return value
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+}
+
+function pythonLiteral(value) {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'boolean') return value ? 'True' : 'False';
+  if (value === null) return 'None';
+  return String(value);
+}
+
+function schemaNameFromRef(ref) {
+  const match = ref.match(/^#\/components\/schemas\/(.+)$/);
+  if (!match) {
+    throw new Error(`Unsupported schema reference: ${ref}`);
+  }
+  return match[1];
+}
+
+function generatePythonModels(spec) {
+  const schemas = spec.components?.schemas;
+  if (!schemas || typeof schemas !== 'object') {
+    throw new Error('openapi.yaml is missing components.schemas');
+  }
+
+  const definitions = new Map();
+
+  function collectSchema(name, schema, context = name) {
+    if (!schema || typeof schema !== 'object') {
+      throw new Error(`Schema ${name} must be an object`);
+    }
+
+    if (schema.$ref) {
+      definitions.set(name, { kind: 'alias', schema });
+      return;
+    }
+
+    const enumValues = Array.isArray(schema.enum) ? schema.enum : null;
+    if (enumValues) {
+      definitions.set(name, { kind: 'enum', schema });
+      return;
+    }
+
+    const properties = schema.properties && typeof schema.properties === 'object'
+      ? schema.properties
+      : null;
+    const isObject = schema.type === 'object' || properties;
+
+    if (isObject && properties) {
+      definitions.set(name, { kind: 'object', schema });
+      for (const propertyName of Object.keys(properties).sort()) {
+        const propertySchema = properties[propertyName];
+        const childName = `${context}${toPascalCase(propertyName)}`;
+        if (propertySchema?.type === 'object' && propertySchema.properties) {
+          collectSchema(childName, propertySchema, childName);
+        } else if (
+          propertySchema?.type === 'array'
+          && propertySchema.items?.type === 'object'
+          && propertySchema.items.properties
+        ) {
+          collectSchema(`${childName}Item`, propertySchema.items, `${childName}Item`);
+        }
+      }
+      return;
+    }
+
+    definitions.set(name, { kind: 'alias', schema });
+  }
+
+  for (const name of Object.keys(schemas).sort()) {
+    collectSchema(name, schemas[name]);
+  }
+
+  function schemaType(schema, context) {
+    if (schema?.$ref) {
+      return schemaNameFromRef(schema.$ref);
+    }
+
+    if (Array.isArray(schema?.enum)) {
+      return `Literal[${schema.enum.map(pythonLiteral).join(', ')}]`;
+    }
+
+    if (Array.isArray(schema?.oneOf)) {
+      return `Union[${schema.oneOf.map((item) => schemaType(item, context)).join(', ')}]`;
+    }
+
+    if (Array.isArray(schema?.anyOf)) {
+      return `Union[${schema.anyOf.map((item) => schemaType(item, context)).join(', ')}]`;
+    }
+
+    if (Array.isArray(schema?.allOf)) {
+      return `Union[${schema.allOf.map((item) => schemaType(item, context)).join(', ')}]`;
+    }
+
+    let result;
+    if (schema?.properties) {
+      result = context;
+    } else switch (schema?.type) {
+      case 'array': {
+        const itemContext = `${context}Item`;
+        result = `List[${schemaType(schema.items || {}, itemContext)}]`;
+        break;
+      }
+      case 'object': {
+        if (schema.properties && Object.keys(schema.properties).length > 0) {
+          result = context;
+        } else if (schema.additionalProperties && schema.additionalProperties !== true) {
+          result = `Dict[str, ${schemaType(schema.additionalProperties, context)}]`;
+        } else {
+          result = 'Dict[str, Any]';
+        }
+        break;
+      }
+      case 'integer':
+        result = 'int';
+        break;
+      case 'number':
+        result = 'float';
+        break;
+      case 'boolean':
+        result = 'bool';
+        break;
+      case 'string':
+        result = 'str';
+        break;
+      default:
+        result = 'Any';
+    }
+
+    return schema?.nullable ? `Optional[${result}]` : result;
+  }
+
+  function renderObject(name, schema) {
+    const properties = schema.properties || {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const requiredNames = Object.keys(properties).filter((key) => required.has(key)).sort();
+    const optionalNames = Object.keys(properties).filter((key) => !required.has(key)).sort();
+    const lines = [];
+
+    const renderField = (propertyName) => {
+      const propertySchema = properties[propertyName];
+      const childContext = `${name}${toPascalCase(propertyName)}`;
+      return `    ${propertyName}: ${schemaType(propertySchema, childContext)}`;
+    };
+
+    if (requiredNames.length > 0) {
+      lines.push(`class _${name}Required(TypedDict):`);
+      lines.push(...requiredNames.map(renderField));
+      lines.push('');
+    }
+
+    if (optionalNames.length > 0) {
+      if (requiredNames.length > 0) {
+        lines.push(`class ${name}(_${name}Required, total=False):`);
+      } else {
+        lines.push(`class ${name}(TypedDict, total=False):`);
+      }
+      lines.push(...optionalNames.map(renderField));
+    } else {
+      lines.push(`class ${name}(TypedDict):`);
+      lines.push(...requiredNames.map(renderField));
+    }
+
+    return lines.join('\n');
+  }
+
+  const rendered = [];
+  for (const name of [...definitions.keys()].sort()) {
+    const definition = definitions.get(name);
+    if (definition.kind === 'object') {
+      rendered.push(renderObject(name, definition.schema));
+    } else if (definition.kind === 'enum') {
+      const values = definition.schema.enum.map(pythonLiteral).join(', ');
+      rendered.push(`${name} = Literal[${values}]`);
+    } else {
+      const type = schemaType(definition.schema, name);
+      rendered.push(`${name} = ${type}`);
+    }
+  }
+
+  return `"""
+Generated typed models from openapi.yaml components.schemas.
+
+TypedDict keeps the wire-format dictionary shape and existing dict access
+backward compatible. Required keys are inherited from a private required
+TypedDict; optional keys are declared with total=False.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional, Union
+from typing import TypedDict
+
+
+${rendered.join('\n\n')}
+`;
+}
+
 /**
  * Generate Python SDK files.
  */
 function generatePythonSdk(spec) {
   const files = {};
+  const modelNames = Object.keys(spec.components?.schemas || {}).sort();
+  const modelImports = modelNames.map((name) => `    ${name},`).join('\n');
+  const modelExports = modelNames.map((name) => `    "${name}",`).join('\n');
 
   // 1. pyproject.toml
   files['pyproject.toml'] = `[build-system]
@@ -215,7 +420,8 @@ Repository = "https://github.com/Fluxora-Org/Fluxora-Backend"
 Typed Python client for the Fluxora HTTP API generated directly from \`openapi.yaml\`.
 
 ## Features
-- **Zero External Dependencies**: Built strictly using standard Python libraries (\`urllib.request\`, \`json\`, \`dataclasses\`, \`typing\`).
+- **Zero External Dependencies**: Built strictly using standard Python libraries (\`urllib.request\`, \`json\`, \`typing\`).
+- **Generated Wire Models**: Every \`components.schemas\` entry is emitted as a \`TypedDict\` or typed alias, preserving camelCase keys and dict access while providing strict static types.
 - **Cursor Pagination**: Native support for server-driven cursor pagination per \`src/validation/paginationSchema.ts\` semantics (\`cursor\`, \`limit\` 1..100, \`status\`, \`sender\`, \`recipient\`, \`include_total\`).
 - **Idempotency Header & Collision Handling**: Built-in support for \`Idempotency-Key\` headers and canonical SHA-256 body hashing per \`src/validation/idempotency.ts\`.
 - **Complete Endpoint Coverage**: Supports streams, webhooks, auth, health monitoring, and internal operational routes.
@@ -253,8 +459,9 @@ stream = client.create_stream(
     stream_data={
         "sender": "GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX",
         "recipient": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
-        "amount": "100.5000000",
-        "asset": "XLM"
+        "depositAmount": "100.5000000",
+        "ratePerSecond": "0.0000116",
+        "startTime": 1700000000
     }
 )
 print(f"Created stream ID: {stream.get('id')}")
@@ -286,6 +493,21 @@ except IdempotencyConflictError as err:
     print(f"Conflict detected! Stored hash: {err.stored_hash}, Incoming hash: {err.incoming_hash}")
 \`\`\`
 
+## Model Design and Type Checking
+
+The generated models are \`TypedDict\` definitions rather than dataclasses. This
+keeps the wire-format dictionary shape, preserves existing \`dict\` access, and
+avoids a runtime conversion layer. Keys are emitted with their exact OpenAPI
+camelCase names. Required keys are inherited from private required TypedDicts;
+optional keys use \`total=False\`.
+
+Run the SDK through mypy in strict mode:
+
+\`\`\`bash
+cd sdk/python
+python3 -m mypy --strict fluxora
+\`\`\`
+
 ## License
 MIT
 `;
@@ -308,6 +530,9 @@ from .exceptions import (
     ValidationError,
 )
 from .fixtures import OPENAPI_FIXTURES
+from .models import (
+${modelImports}
+)
 
 __version__ = "${spec.info?.version || '0.1.0'}"
 
@@ -322,6 +547,7 @@ __all__ = [
     "IdempotencyConflictError",
     "ValidationError",
     "OPENAPI_FIXTURES",
+${modelExports}
 ]
 `;
 
@@ -458,7 +684,7 @@ Cursor Pagination Helpers
 Iterator implementing cursor-based pagination semantics per src/validation/paginationSchema.ts.
 """
 
-from typing import TypeVar, Generic, List, Optional, Callable, Iterator, Any, Dict
+from typing import TypeVar, Generic, List, Optional, Callable, Iterator, Any, Mapping, cast
 
 T = TypeVar("T")
 
@@ -479,7 +705,7 @@ class StreamPaginator(Generic[T]):
     """
     def __init__(
         self,
-        fetch_page: Callable[..., Dict[str, Any]],
+        fetch_page: Callable[..., Mapping[str, Any]],
         limit: int = 20,
         status: Optional[str] = None,
         sender: Optional[str] = None,
@@ -515,14 +741,17 @@ class StreamPaginator(Generic[T]):
             include_total=self.include_total,
         )
 
-        data = res.get("data", []) if isinstance(res, dict) else getattr(res, "data", [])
-        meta = res.get("meta", {}) if isinstance(res, dict) else getattr(res, "meta", {})
+        page_data = res.get("data", [])
+        data = page_data
+        if isinstance(page_data, dict) and "streams" in page_data:
+            data = page_data["streams"]
+        meta = res.get("meta", {})
 
         next_cursor = None
-        if isinstance(meta, dict):
+        if isinstance(page_data, dict):
+            next_cursor = page_data.get("next_cursor")
+        elif isinstance(meta, dict):
             next_cursor = meta.get("next_cursor")
-        elif hasattr(meta, "next_cursor"):
-            next_cursor = getattr(meta, "next_cursor")
 
         self._page_count += 1
         if next_cursor:
@@ -530,7 +759,7 @@ class StreamPaginator(Generic[T]):
         else:
             self._has_more = False
 
-        return data
+        return cast(List[T], data)
 
     def auto_paginate(self) -> Iterator[T]:
         """
@@ -544,59 +773,7 @@ class StreamPaginator(Generic[T]):
 `;
 
   // 7. fluxora/models.py
-  files['fluxora/models.py'] = `"""
-Type definitions and data models matching openapi.yaml schemas.
-"""
-
-from typing import Optional, List, Dict, Any
-from dataclasses import dataclass, field
-
-
-@dataclass
-class ResponseMeta:
-    request_id: Optional[str] = None
-    timestamp: Optional[str] = None
-    next_cursor: Optional[str] = None
-    total: Optional[int] = None
-    idempotency_replayed: Optional[bool] = None
-
-
-@dataclass
-class Stream:
-    id: str
-    sender: str
-    recipient: str
-    amount: str
-    asset: str
-    status: str
-    created_at: str
-    updated_at: str
-    rate_per_second: Optional[str] = None
-    start_time: Optional[int] = None
-    stop_time: Optional[int] = None
-
-
-@dataclass
-class CreateStreamRequest:
-    sender: str
-    recipient: str
-    amount: str
-    asset: str
-    start_time: Optional[int] = None
-    stop_time: Optional[int] = None
-
-
-@dataclass
-class WebhookDelivery:
-    id: str
-    delivery_id: str
-    event_id: str
-    event_type: str
-    status: str
-    created_at: str
-    updated_at: str
-    attempts: List[Dict[str, Any]] = field(default_factory=list)
-`;
+  files['fluxora/models.py'] = generatePythonModels(spec);
 
   // 8. fluxora/client.py
   files['fluxora/client.py'] = `"""
@@ -610,10 +787,21 @@ import json
 import urllib.request
 import urllib.parse
 import urllib.error
-from typing import Optional, Dict, Any, Union, List
+from typing import Optional, Dict, Any, Union, List, cast
 
 from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
+from .models import (
+    CancelStreamResponse,
+    CreateStreamRequest,
+    HealthResponse,
+    LivenessResponse,
+    ReadinessResponse,
+    RootResponse,
+    SessionResponse,
+    Stream,
+    StreamListResponse,
+)
 from .pagination import StreamPaginator
 
 
@@ -639,7 +827,7 @@ class FluxoraClient:
         self.bearer_token = bearer_token
         self.timeout = timeout
         self.headers: Dict[str, str] = {
-            "User-Agent": "FluxoraPythonSDK/0.1.0",
+            "User-Agent": "FluxoraPythonSDK/${spec.info?.version || '0.1.0'}",
             "Accept": "application/json",
         }
 
@@ -694,7 +882,7 @@ class FluxoraClient:
                 resp_bytes = resp.read()
                 if not resp_bytes:
                     return {}
-                return json.loads(resp_bytes.decode("utf-8"))
+                return cast(Dict[str, Any], json.loads(resp_bytes.decode("utf-8")))
         except urllib.error.HTTPError as err:
             err_bytes = err.read()
             err_data = {}
@@ -705,7 +893,8 @@ class FluxoraClient:
                     err_data = {"message": err_bytes.decode("utf-8", errors="ignore")}
 
             req_id = err.headers.get("x-request-id") or err_data.get("meta", {}).get("requestId")
-            err_code = err_data.get("error") if isinstance(err_data.get("error"), str) else "HTTP_ERROR"
+            raw_error = err_data.get("error")
+            err_code = raw_error if isinstance(raw_error, str) else "HTTP_ERROR"
             err_msg = err_data.get("message") or err_data.get("error", {}).get("message") if isinstance(err_data.get("error"), dict) else str(err.reason)
 
             # Handle 409 Idempotency Conflict per src/validation/idempotency.ts
@@ -738,40 +927,41 @@ class FluxoraClient:
 
     # --- System Endpoints ---
 
-    def get_root(self) -> Dict[str, Any]:
+    def get_root(self) -> RootResponse:
         """GET / - Service metadata and version information."""
-        return self._request("GET", "/")
+        return cast(RootResponse, self._request("GET", "/"))
 
-    def get_health(self) -> Dict[str, Any]:
+    def get_health(self) -> HealthResponse:
         """GET /health - Service health status."""
-        return self._request("GET", "/health")
+        return cast(HealthResponse, self._request("GET", "/health"))
 
-    def get_health_ready(self) -> Dict[str, Any]:
+    def get_health_ready(self) -> ReadinessResponse:
         """GET /health/ready - Service readiness probe."""
-        return self._request("GET", "/health/ready")
+        return cast(ReadinessResponse, self._request("GET", "/health/ready"))
 
-    def get_health_live(self) -> Dict[str, Any]:
+    def get_health_live(self) -> LivenessResponse:
         """GET /health/live - Service liveness probe."""
-        return self._request("GET", "/health/live")
+        return cast(LivenessResponse, self._request("GET", "/health/live"))
 
     # --- Auth Endpoints ---
 
-    def create_session(self, address: str, role: str = "viewer") -> Dict[str, Any]:
+    def create_session(self, address: str, role: str = "viewer") -> SessionResponse:
         """
         POST /api/auth/session - Issue JWT session token for a Stellar address.
 
         :param address: Stellar G-address public key.
         :param role: Role string ('operator' or 'viewer').
         """
-        return self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        response = self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        return cast(SessionResponse, response)
 
     # --- Stream Endpoints ---
 
     def create_stream(
         self,
-        stream_data: Dict[str, Any],
+        stream_data: CreateStreamRequest,
         idempotency_key: Optional[str] = None,
-    ) -> Dict[str, Any]:
+    ) -> Stream:
         """
         POST /api/streams - Create a streaming payment with mandatory Idempotency-Key.
 
@@ -780,7 +970,8 @@ class FluxoraClient:
         """
         key = idempotency_key or generate_idempotency_key()
         headers = {"Idempotency-Key": key}
-        return self._request("POST", "/api/streams", json_data=stream_data, headers=headers)
+        response = self._request("POST", "/api/streams", json_data=stream_data, headers=headers)
+        return cast(Stream, response.get("data", response))
 
     def list_streams(
         self,
@@ -790,7 +981,7 @@ class FluxoraClient:
         sender: Optional[str] = None,
         recipient: Optional[str] = None,
         include_total: bool = False,
-    ) -> StreamPaginator[Dict[str, Any]]:
+    ) -> StreamPaginator[Stream]:
         """
         GET /api/streams - List streams using cursor pagination per paginationSchema.ts.
 
@@ -802,8 +993,8 @@ class FluxoraClient:
         :param include_total: Whether to compute total match count.
         :return: StreamPaginator instance.
         """
-        def fetch_page(**kw) -> Dict[str, Any]:
-            params = {
+        def fetch_page(**kw: Any) -> StreamListResponse:
+            params: Dict[str, Any] = {
                 "limit": kw.get("limit", limit),
                 "cursor": kw.get("cursor"),
                 "status": kw.get("status"),
@@ -812,7 +1003,7 @@ class FluxoraClient:
             }
             if kw.get("include_total"):
                 params["include_total"] = "true"
-            return self._request("GET", "/api/streams", params=params)
+            return cast(StreamListResponse, self._request("GET", "/api/streams", params=params))
 
         return StreamPaginator(
             fetch_page=fetch_page,
@@ -823,9 +1014,13 @@ class FluxoraClient:
             include_total=include_total,
         )
 
-    def get_stream(self, stream_id: str) -> Dict[str, Any]:
+    def get_stream(self, stream_id: str) -> Stream:
         """GET /api/streams/{streamId} - Get stream details by ID."""
-        return self._request("GET", f"/api/streams/{stream_id}")
+        response = self._request("GET", f"/api/streams/{stream_id}")
+        data = response.get("data", response)
+        if isinstance(data, dict) and "stream" in data:
+            return cast(Stream, data["stream"])
+        return cast(Stream, data)
 
     def poll_stream_events(
         self,
@@ -834,14 +1029,14 @@ class FluxoraClient:
         timeout: int = 30,
     ) -> Dict[str, Any]:
         """GET /api/streams/{streamId}/poll - Long-polling stream updates."""
-        params = {"timeout": timeout}
+        params: Dict[str, Any] = {"timeout": timeout}
         if since:
             params["since"] = since
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
-    def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
+    def cancel_stream(self, stream_id: str) -> CancelStreamResponse:
         """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
-        return self._request("DELETE", f"/api/streams/{stream_id}/poll")
+        return cast(CancelStreamResponse, self._request("DELETE", f"/api/streams/{stream_id}/poll"))
 
     # --- Webhook Endpoints ---
 
