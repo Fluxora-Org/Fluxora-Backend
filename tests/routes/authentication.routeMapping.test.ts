@@ -119,11 +119,6 @@ describe('Public routes — no credential required', () => {
     expectPublic(res);
   });
 
-  it('GET /health/deployment is public', async () => {
-    const res = await request(app).get('/health/deployment');
-    expectPublic(res);
-  });
-
   it('GET /docs is public', async () => {
     const res = await request(app).get('/docs');
     expectPublic(res);
@@ -169,6 +164,11 @@ describe('Public routes — no credential required', () => {
 // docs/authentication.md §4 — rows with "Admin Bearer (§1.3)"
 
 describe('Admin Bearer token required', () => {
+  it('GET /health/deployment requires admin Bearer token', async () => {
+    const res = await request(app).get('/health/deployment');
+    expectAdminRequired(res);
+  });
+
   it('GET /metrics requires admin Bearer token', async () => {
     const res = await request(app).get('/metrics');
     expectAdminRequired(res);
@@ -386,6 +386,13 @@ describe('Webhook inbound HMAC verification', () => {
 // that absent-token rejects; the guard must also pass through).
 
 describe('Admin Bearer token grants access to admin routes', () => {
+  it('GET /health/deployment returns 200 or 503 with valid admin token', async () => {
+    const res = await request(app)
+      .get('/health/deployment')
+      .set('Authorization', `Bearer ${ADMIN_KEY}`);
+    expect([200, 503]).toContain(res.status);
+  });
+
   it('GET /metrics returns 200 with valid admin token', async () => {
     const res = await request(app)
       .get('/metrics')

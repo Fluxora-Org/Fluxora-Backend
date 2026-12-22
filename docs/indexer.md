@@ -160,6 +160,8 @@ real scheduler and asserts the documented outcome:
 | `INDEXER_REPLAY_BUDGET_MS` | `0` (no budget) | Max wall-clock duration for a single replay run |
 | `INDEXER_REPLAY_BATCH_SIZE` | `100` | Rows per batch |
 | `INDEXER_MAX_REPLAY_RANGE_BLOCKS` | `0` (unlimited) | Max block range per replay request |
+| `GRPC_GATEWAY_ENABLED` | `false` | Start the optional internal indexer gRPC gateway |
+| `GRPC_GATEWAY_PORT` | `50052` | Port used by the indexer gRPC gateway |
 
 ## gRPC Gateway Resource Policy
 
@@ -172,8 +174,17 @@ cannot be inferred from a cancelled RPC. Oversized requests are rejected by
 gRPC with `RESOURCE_EXHAUSTED`; deadline expiry returns `DEADLINE_EXCEEDED`.
 
 These limits are implemented in `src/indexer/grpcGateway.ts` and covered by
-`tests/indexer/grpcGateway.test.ts`. The policy bounds gateway buffers and
-handler lifetime; it does not cancel an already-running database operation.
+`tests/indexer/grpcGateway.test.ts`. The gateway starts during process startup
+only when `GRPC_GATEWAY_ENABLED=true`; a bind failure is logged and does not
+prevent the HTTP API from starting. The gateway is stopped by the normal
+graceful-shutdown hooks.
+
+**Transport security:** the gateway currently binds with gRPC's
+`createInsecure()` credentials and does not provide TLS or mTLS. Keep the port
+on a trusted internal network and prevent public exposure with deployment
+network policies. TLS/mTLS support is a separate follow-up. The policy bounds
+gateway buffers and handler lifetime; it does not cancel an already-running
+database operation.
 
 ## Metrics
 

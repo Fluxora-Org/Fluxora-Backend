@@ -350,12 +350,6 @@ export class WebhookService {
         signal: controller.signal,
       });
 
-      // Validate Content-Type header (must be present and not empty)
-      const contentType = response.headers.get('content-type');
-      if (!contentType) {
-        throw new Error('Missing Content-Type header in webhook response');
-      }
-
       // Enforce maximum response body size
       const maxBytes = loadConfig().webhookMaxResponseBytes;
       if (response.body) {

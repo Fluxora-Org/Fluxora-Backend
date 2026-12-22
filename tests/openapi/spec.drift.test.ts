@@ -4,10 +4,12 @@
  * Structural checks that fail CI whenever the generated spec drifts from the
  * known-good contract:
  *
- *  1. Every route registered in src/app.ts has a corresponding entry in the
- *     generated spec (no undocumented routes).
- *  2. Every path in the spec matches an actual Express route prefix (no ghost
- *     paths that were removed from the router).
+ *  1. Every route registered in src/app.ts has a corresponding (method, path)
+ *     operation in the unfiltered buildOpenApiSpec() result, except for the
+ *     explicitly commented KNOWN_UNDOCUMENTED allowlist.
+ *  2. Every spec operation matches an actual Express route by method and
+ *     normalised path (no ghost operations removed from the router), and no
+ *     allowlist entry has become stale.
  *  3. Every documented operation has at least one response with a non-empty
  *     description.
  *  4. Operations that accept a request body document the body as required or
@@ -22,19 +24,20 @@
  * 10. No duplicate operationIds across the entire spec.
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
-import request from 'supertest';
+import { describe, it, expect } from 'vitest';
 import { app } from '../../src/app.js';
+import { MAX_CURSOR_LENGTH } from '../../src/validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../../src/validation/stellarAddress.js';
+import { buildOpenApiSpec } from '../../src/openapi/spec.js';
+import { getRouteTable } from './routeTable.js';
+import { streamsRouter } from '../../src/routes/streams.js';
 
 // ── Spec fixture ──────────────────────────────────────────────────────────────
 
-let spec: Record<string, unknown>;
-
-beforeAll(async () => {
-  const res = await request(app).get('/openapi.json');
-  expect(res.status).toBe(200);
-  spec = res.body as Record<string, unknown>;
-});
+// Use the unfiltered spec builder rather than GET /openapi.json: the served
+// route removes admin/internal paths (src/routes/docs.ts), which would hide
+// drift in those operations from the checks below.
+const spec: Record<string, unknown> = buildOpenApiSpec();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -108,69 +111,233 @@ function collectRefs(node: unknown, refs: Set<string> = new Set()): Set<string> 
   return refs;
 }
 
-// ── 1. Required routes from src/app.ts are documented in the spec ────────────
+// ── 1–2. Route table vs unfiltered spec (method + normalised path) ───────────
 
-describe('Route coverage — app routes appear in the spec', () => {
-  /**
-   * These are the path prefixes registered in src/app.ts.
-   * Each entry is [express mount path, spec path prefix].
-   * A spec path "covers" a mount if it starts with that prefix.
-   */
-  const REQUIRED_SPEC_PREFIXES = [
-    '/',
-    '/health',
-    '/api/streams',
-    '/api/auth',
-    '/api/admin',
-    '/internal/indexer',
-    '/internal/webhooks',
-    '/api/audit',
-    '/api/privacy',
-    '/admin/dlq',
-    '/api/rate-limits',
-    '/metrics',
-  ];
+const HTTP_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace'];
 
-  it.each(REQUIRED_SPEC_PREFIXES)(
-    'spec has at least one path entry covering mount prefix "%s"',
-    (prefix) => {
-      const specPaths = Object.keys(getPaths());
-      const covered = specPaths.some((p) => p === prefix || p.startsWith(prefix + '/') || p.startsWith(prefix + '{'));
-      expect(
-        covered,
-        `No spec path starts with "${prefix}". Spec paths: ${specPaths.join(', ')}`
-      ).toBe(true);
+/**
+ * Routes that currently exist on the Express app but are not yet documented in
+ * `buildOpenApiSpec()`. This allowlist must only contain pre-existing gaps;
+ * every entry includes the tracking issue that will document it.
+ *
+ * The drift test fails when:
+ *  - a route is not in the spec and not in this list (new undocumented route),
+ *  - an entry here is now documented (or no longer registered) (stale entry),
+ *  - an operation in the spec has no matching Express route (ghost operation).
+ */
+const KNOWN_UNDOCUMENTED: ReadonlyArray<{ route: string; reason: string }> = [
+  // #2084 — stream export, SSE, long-poll and JSON-LD operations.
+  {
+    route: 'GET /api/streams/export',
+    reason: 'NDJSON stream export operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/events',
+    reason: 'SSE stream events operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/poll',
+    reason: 'Long-poll stream events operation not yet registered in spec.ts (#2084)',
+  },
+  {
+    route: 'GET /api/streams/{id}/export.jsonld',
+    reason: 'JSON-LD stream export operation not yet registered in spec.ts (#2084)',
+  },
+
+  // #2085 — privacy consent/erasure, token revoke and audit export operations.
+  {
+    route: 'PUT /api/privacy/consent',
+    reason: 'Privacy consent write operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'GET /api/privacy/consent/{address}',
+    reason: 'Privacy consent read operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'DELETE /api/privacy/erasure/{recipientAddress}',
+    reason: 'Privacy erasure operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'POST /api/auth/revoke',
+    reason: 'Token revoke operation not yet registered in spec.ts (#2085)',
+  },
+  {
+    route: 'GET /api/audit/export',
+    reason: 'Audit CSV/NDJSON export operation not yet registered in spec.ts (#2085)',
+  },
+
+  // #1402 — remaining route coverage gaps in the hand-maintained spec.
+  {
+    route: 'GET /health/deployment',
+    reason: 'Deployment slot probe not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/graphql',
+    reason: 'Experimental GraphQL gateway GET not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/graphql',
+    reason: 'Experimental GraphQL gateway POST not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /openapi.json',
+    reason: 'OpenAPI document endpoint not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /ns/v1',
+    reason: 'JSON-LD context document endpoint not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'DELETE /admin/dlq',
+    reason: 'DLQ bulk delete operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /admin/dlq/consumers/{topic}/resume',
+    reason: 'DLQ consumer resume operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/rate-limits/overrides',
+    reason: 'Tenant rate-limit overrides list not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/rate-limits/overrides',
+    reason: 'Tenant rate-limit overrides create not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/rate-limits/overrides/{id}',
+    reason: 'Tenant rate-limit override read not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'DELETE /api/admin/rate-limits/overrides/{id}',
+    reason: 'Tenant rate-limit override delete not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/restore',
+    reason: 'Admin restore status/list operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/restore',
+    reason: 'Admin restore start operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/restore/{jobId}',
+    reason: 'Admin restore job status not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /api/admin/diagnostics',
+    reason: 'Admin diagnostics operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/indexer/stall/clear',
+    reason: 'Admin indexer stall clear operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /api/admin/streams/bulk-actions',
+    reason: 'Admin bulk stream actions operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/deliveries/{deliveryId}',
+    reason: 'Single webhook delivery operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/metrics',
+    reason: 'Webhook metrics operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'GET /internal/webhooks/outbox',
+    reason: 'Webhook outbox listing not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/circuit-breakers/{endpointUrl}/reset',
+    reason: 'Webhook circuit-breaker reset not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/cleanup',
+    reason: 'Webhook cleanup operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/dlq/{dlqId}/retry',
+    reason: 'Webhook DLQ retry operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/process-outbox',
+    reason: 'Webhook outbox processing operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/retry',
+    reason: 'Webhook retry operation not yet registered in spec.ts (tracked by #1402)',
+  },
+  {
+    route: 'POST /internal/webhooks/verify',
+    reason: 'Webhook signature verification operation not yet registered in spec.ts (tracked by #1402)',
+  },
+];
+
+function routeKey(route: { method: string; path: string }): string {
+  return `${route.method.toUpperCase()} ${route.path}`;
+}
+
+function specOperationKeys(apiSpec: Record<string, unknown>): Set<string> {
+  const paths = (apiSpec.paths ?? {}) as Record<string, Record<string, unknown>>;
+  const keys = new Set<string>();
+  for (const [path, pathItem] of Object.entries(paths)) {
+    if (!pathItem || typeof pathItem !== 'object') continue;
+    for (const method of HTTP_METHODS) {
+      const op = pathItem[method];
+      if (op && typeof op === 'object') {
+        keys.add(`${method.toUpperCase()} ${path}`);
+      }
     }
-  );
-});
+  }
+  return keys;
+}
 
-// ── 2. Spec paths correspond to real registered route trees ──────────────────
+describe('Route table matches the unfiltered OpenAPI spec (method + path)', () => {
+  const specOps = specOperationKeys(spec);
+  const routes = getRouteTable(app);
+  const routeOps = new Set(routes.map(routeKey));
+  const allowlisted = new Set(KNOWN_UNDOCUMENTED.map((entry) => entry.route));
 
-describe('Spec paths match registered Express route prefixes (no ghost paths)', () => {
-  /**
-   * All path prefixes that are legitimately registered in the app.
-   * A spec path is valid when its first segment matches one of these.
-   */
-  const VALID_PREFIXES = [
-    '/',
-    '/health',
-    '/api',
-    '/internal',
-    '/admin',
-    '/metrics',
-    '/openapi.json',
-    '/docs',
-  ];
-
-  it('every spec path starts with a known route prefix', () => {
-    const ghost: string[] = [];
-    for (const path of Object.keys(getPaths())) {
-      const matched = VALID_PREFIXES.some(
-        (prefix) => path === prefix || path.startsWith(prefix + '/') || path.startsWith(prefix + '{')
-      );
-      if (!matched) ghost.push(path);
+  it('walks the real Express app and returns normalised operations', () => {
+    expect(routes.length).toBeGreaterThan(0);
+    for (const route of routes) {
+      expect(route.method).toMatch(/^[A-Z]+$/);
+      expect(route.path.startsWith('/')).toBe(true);
+      expect(route.path).not.toContain(':');
     }
-    expect(ghost, `Spec paths not matching any known prefix: ${ghost.join(', ')}`).toHaveLength(0);
+  });
+
+  it('every undocumented route is listed in KNOWN_UNDOCUMENTED', () => {
+    const undocumented = [...routeOps]
+      .filter((op) => !specOps.has(op) && !allowlisted.has(op))
+      .sort();
+    expect(
+      undocumented,
+      `New route(s) missing from src/openapi/spec.ts and KNOWN_UNDOCUMENTED: ${undocumented.join(', ')}`
+    ).toEqual([]);
+  });
+
+  it('every KNOWN_UNDOCUMENTED entry still describes a pre-existing gap (no stale entries)', () => {
+    const stale: string[] = [];
+    for (const entry of KNOWN_UNDOCUMENTED) {
+      if (!routeOps.has(entry.route)) {
+        stale.push(`${entry.route} — route no longer registered (${entry.reason})`);
+      } else if (specOps.has(entry.route)) {
+        stale.push(`${entry.route} — now documented in spec.ts (${entry.reason})`);
+      }
+    }
+    expect(
+      stale,
+      `Stale KNOWN_UNDOCUMENTED entries must be removed: ${stale.join('; ')}`
+    ).toEqual([]);
+  });
+
+  it('every spec operation has a matching Express route (no ghost operations)', () => {
+    const ghosts = [...specOps].filter((op) => !routeOps.has(op)).sort();
+    expect(
+      ghosts,
+      `Spec operation(s) with no registered Express route: ${ghosts.join(', ')}`
+    ).toEqual([]);
   });
 });
 
@@ -527,6 +694,20 @@ describe('Route parameters are documented', () => {
     expect(names).toContain('cursor');
   });
 
+  it('GET /api/streams documents cursor and Stellar filter constraints', () => {
+    const pathItem = getPaths()['/api/streams'] as Record<string, unknown>;
+    const op = pathItem?.['get'] as Record<string, unknown>;
+    const params = (op?.['parameters'] ?? []) as Array<Record<string, unknown>>;
+    const byName = (name: string) => params.find((param) => param['name'] === name);
+    const cursorSchema = byName('cursor')?.['schema'] as Record<string, unknown>;
+    expect(cursorSchema?.['maxLength']).toBe(MAX_CURSOR_LENGTH);
+
+    for (const field of ['sender', 'recipient']) {
+      const schema = byName(field)?.['schema'] as Record<string, unknown>;
+      expect(schema?.['pattern']).toBe(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX.source);
+    }
+  });
+
   it('GET /admin/dlq documents limit and offset query parameters', () => {
     const pathItem = getPaths()['/admin/dlq'] as Record<string, unknown>;
     const op = pathItem?.['get'] as Record<string, unknown>;
@@ -567,3 +748,314 @@ describe('Spec path count regression', () => {
     expect(Object.keys(getPaths()).length).toBeGreaterThanOrEqual(31);
   });
 });
+
+// ── 15. Stream operations match the implemented router ───────────────────────
+
+describe('Stream operations match the implemented router', () => {
+  /**
+   * Convert an Express route path (`/:id/events`) into the OpenAPI path
+   * template (`/{id}/events`) and mount it under `/api/streams`.
+   */
+  function toSpecPath(routePath: string): string {
+    if (routePath === '/') return '/api/streams';
+    return `/api/streams${routePath.replace(/:([A-Za-z0-9_]+)/g, '{$1}')}`;
+  }
+
+  /** Every (method, spec path) pair registered on the streams router. */
+  function implementedStreamOperations(): Array<{ method: string; path: string }> {
+    type RouteLayer = {
+      route?: { path: string; methods: Record<string, boolean> };
+    };
+    const stack = (streamsRouter as unknown as { stack: RouteLayer[] }).stack ?? [];
+    const operations: Array<{ method: string; path: string }> = [];
+
+    for (const layer of stack) {
+      if (!layer.route) continue;
+      const path = toSpecPath(layer.route.path);
+      for (const [method, enabled] of Object.entries(layer.route.methods)) {
+        if (enabled) operations.push({ method: method.toLowerCase(), path });
+      }
+    }
+    return operations;
+  }
+
+  function documentedStreamOperations(): Array<{ method: string; path: string }> {
+    return allOperations()
+      .filter(({ path }) => path === '/api/streams' || path.startsWith('/api/streams/'))
+      .map(({ path, method }) => ({ path, method }));
+  }
+
+  function getStreamOp(path: string, method: string): Record<string, unknown> {
+    const pathItem = getPaths()[path] as Record<string, unknown> | undefined;
+    return (pathItem?.[method] ?? {}) as Record<string, unknown>;
+  }
+
+  function responseOf(op: Record<string, unknown>, status: string): Record<string, unknown> {
+    return ((op['responses'] ?? {}) as Record<string, unknown>)[status] as Record<string, unknown>;
+  }
+
+  function contentOf(response: Record<string, unknown>): Record<string, unknown> {
+    return (response?.['content'] ?? {}) as Record<string, unknown>;
+  }
+
+  function headersOf(response: Record<string, unknown>): Record<string, unknown> {
+    return (response?.['headers'] ?? {}) as Record<string, unknown>;
+  }
+
+  function paramsOf(op: Record<string, unknown>): Array<Record<string, unknown>> {
+    return (op['parameters'] ?? []) as Array<Record<string, unknown>>;
+  }
+
+  function findParam(
+    op: Record<string, unknown>,
+    name: string,
+    location: string
+  ): Record<string, unknown> | undefined {
+    return paramsOf(op).find((p) => p['name'] === name && p['in'] === location);
+  }
+
+  function requiresApiKey(op: Record<string, unknown>): boolean {
+    const security = (op['security'] ?? []) as Array<Record<string, unknown>>;
+    return security.some((requirement) => 'apiKeyAuth' in requirement);
+  }
+
+  it('every implemented stream route is documented in the served spec', () => {
+    const missing = implementedStreamOperations().filter(
+      ({ method, path }) => !getPaths()[path] || !(getPaths()[path] as Record<string, unknown>)[method]
+    );
+    expect(
+      missing.map(({ method, path }) => `${method.toUpperCase()} ${path}`),
+      `Implemented stream routes missing from /openapi.json: ${missing
+        .map(({ method, path }) => `${method.toUpperCase()} ${path}`)
+        .join(', ')}`
+    ).toHaveLength(0);
+  });
+
+  it('every documented stream operation is implemented', () => {
+    const implemented = new Set(
+      implementedStreamOperations().map(({ method, path }) => `${method} ${path}`)
+    );
+    const ghosts = documentedStreamOperations().filter(
+      ({ method, path }) => !implemented.has(`${method} ${path}`)
+    );
+    expect(
+      ghosts.map(({ method, path }) => `${method.toUpperCase()} ${path}`),
+      `Documented stream operations with no route: ${ghosts
+        .map(({ method, path }) => `${method.toUpperCase()} ${path}`)
+        .join(', ')}`
+    ).toHaveLength(0);
+  });
+
+  it('apiKeyAuth is an API key in the X-API-Key header', () => {
+    const scheme = getSecuritySchemes()['apiKeyAuth'] as Record<string, unknown> | undefined;
+    expect(scheme).toBeDefined();
+    expect(scheme?.['type']).toBe('apiKey');
+    expect(scheme?.['in']).toBe('header');
+    expect(scheme?.['name']).toBe('X-API-Key');
+    expect((scheme?.['description'] as string) ?? '').toContain('streams:read');
+  });
+
+  const STREAM_READ_OPERATIONS: Array<[string, string]> = [
+    ['/api/streams', 'get'],
+    ['/api/streams/{id}', 'get'],
+    ['/api/streams/export', 'get'],
+    ['/api/streams/{id}/events', 'get'],
+    ['/api/streams/{id}/poll', 'get'],
+    ['/api/streams/{id}/export.jsonld', 'get'],
+  ];
+
+  it.each(STREAM_READ_OPERATIONS)('%s %s requires apiKeyAuth', (path, method) => {
+    const op = getStreamOp(path, method);
+    expect(op, `${method.toUpperCase()} ${path} is not documented`).toBeDefined();
+    expect(requiresApiKey(op), `${method.toUpperCase()} ${path} does not require apiKeyAuth`).toBe(
+      true
+    );
+  });
+
+  it('stream-read security is not applied to unauthenticated or write operations', () => {
+    const head = getStreamOp('/api/streams/{id}', 'head');
+    expect(head['security']).toBeUndefined();
+
+    const patchStatus = getStreamOp('/api/streams/{id}/status', 'patch');
+    expect(requiresApiKey(patchStatus)).toBe(false);
+
+    const create = getStreamOp('/api/streams', 'post');
+    expect(requiresApiKey(create)).toBe(false);
+    expect(
+      ((create['security'] ?? []) as Array<Record<string, unknown>>).some((s) => 'bearerAuth' in s)
+    ).toBe(true);
+
+    const cancel = getStreamOp('/api/streams/{id}', 'delete');
+    expect(requiresApiKey(cancel)).toBe(false);
+  });
+
+  describe('GET /api/streams/export', () => {
+    const op = () => getStreamOp('/api/streams/export', 'get');
+
+    it('documents application/x-ndjson with an example', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('application/x-ndjson');
+      const media = content['application/x-ndjson'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the resume_from query parameter', () => {
+      const param = findParam(op(), 'resume_from', 'query');
+      expect(param).toBeDefined();
+      expect(param?.['schema']).toBeDefined();
+    });
+
+    it('documents the Cache-Control: no-store response header', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      const cacheControl = headers['Cache-Control'] as Record<string, unknown> | undefined;
+      expect(cacheControl).toBeDefined();
+      expect(JSON.stringify(cacheControl)).toContain('no-store');
+    });
+
+    it('documents 403 for callers without export access', () => {
+      const r403 = responseOf(op(), '403');
+      expect(r403).toBeDefined();
+      expect(JSON.stringify(r403)).toContain('streams:read');
+    });
+
+    it('documents 400 for an invalid resume_from cursor', () => {
+      const r400 = responseOf(op(), '400');
+      expect(r400).toBeDefined();
+      expect(JSON.stringify(r400)).toContain('VALIDATION_ERROR');
+    });
+  });
+
+  describe('GET /api/streams/{id}/events', () => {
+    const op = () => getStreamOp('/api/streams/{id}/events', 'get');
+
+    it('documents text/event-stream with examples', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('text/event-stream');
+      const media = content['text/event-stream'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the Last-Event-ID header with its printable-ASCII and length limits', () => {
+      const param = findParam(op(), 'Last-Event-ID', 'header');
+      expect(param).toBeDefined();
+      const description = JSON.stringify(param);
+      expect(description).toContain('0x21');
+      expect(description).toContain('0x7E');
+      expect(description).toContain('200');
+    });
+
+    it('documents SSE response headers that the route sets', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      for (const header of [
+        'Content-Type',
+        'Cache-Control',
+        'Connection',
+        'X-Accel-Buffering',
+      ]) {
+        expect(headers[header], `missing ${header} response header`).toBeDefined();
+      }
+      expect(JSON.stringify(headers['Content-Type'])).toContain('text/event-stream');
+    });
+
+    it('documents the actual close and error event names', () => {
+      const body = JSON.stringify(responseOf(op(), '200'));
+      expect(body).toContain('stream_update');
+      expect(body).toContain('event: close');
+      expect(body).toContain('event: error');
+      expect(body).toContain('STALE_CURSOR');
+      expect(body).toContain('max_duration');
+    });
+
+    it('documents 429 with a Retry-After header', () => {
+      const r429 = responseOf(op(), '429');
+      expect(r429).toBeDefined();
+      expect(headersOf(r429)['Retry-After']).toBeDefined();
+    });
+
+    it('documents 400 for an invalid Last-Event-ID header', () => {
+      expect(responseOf(op(), '400')).toBeDefined();
+    });
+  });
+
+  describe('GET /api/streams/{id}/poll', () => {
+    const op = () => getStreamOp('/api/streams/{id}/poll', 'get');
+
+    it('documents the since query parameter', () => {
+      expect(findParam(op(), 'since', 'query')).toBeDefined();
+    });
+
+    it('documents timeout seconds/milliseconds semantics and the 30-second cap', () => {
+      const param = findParam(op(), 'timeout', 'query');
+      expect(param).toBeDefined();
+      const description = String(param?.['description'] ?? '');
+      expect(description).toContain('1000');
+      expect(description.toLowerCase()).toContain('milliseconds');
+      expect(description).toContain('30 seconds');
+    });
+
+    it('documents timeout responses as 200 with data: null', () => {
+      const schema = contentOf(responseOf(op(), '200'))['application/json'] as Record<
+        string,
+        unknown
+      >;
+      const dataSchema = ((schema?.['schema'] as Record<string, unknown>)?.['properties'] as Record<
+        string,
+        unknown
+      >)?.['data'] as Record<string, unknown>;
+      const variants = (dataSchema?.['anyOf'] ?? []) as Array<Record<string, unknown>>;
+      expect(variants.some((variant) => variant['type'] === 'null')).toBe(true);
+
+      const media = contentOf(responseOf(op(), '200'))['application/json'] as Record<
+        string,
+        unknown
+      >;
+      const examples = (media?.['examples'] ?? {}) as Record<string, Record<string, unknown>>;
+      const timeoutExample = examples['timeout']?.['value'] as Record<string, unknown> | undefined;
+      expect(timeoutExample?.['data']).toBeNull();
+    });
+
+    it('documents 400 for stale cursors', () => {
+      const r400 = responseOf(op(), '400');
+      expect(r400).toBeDefined();
+      expect(JSON.stringify(r400)).toContain('STALE_CURSOR');
+    });
+
+    it('documents 429 with a Retry-After header', () => {
+      const headers = headersOf(responseOf(op(), '429'));
+      expect(headers['Retry-After']).toBeDefined();
+    });
+  });
+
+  describe('GET /api/streams/{id}/export.jsonld', () => {
+    const op = () => getStreamOp('/api/streams/{id}/export.jsonld', 'get');
+
+    it('documents application/ld+json with an example', () => {
+      const content = contentOf(responseOf(op(), '200'));
+      expect(Object.keys(content)).toContain('application/ld+json');
+      const media = content['application/ld+json'] as Record<string, unknown>;
+      expect(media['examples']).toBeDefined();
+    });
+
+    it('documents the Link context header', () => {
+      const headers = headersOf(responseOf(op(), '200'));
+      const link = headers['Link'] as Record<string, unknown> | undefined;
+      expect(link).toBeDefined();
+      expect(JSON.stringify(link)).toContain('http://www.w3.org/ns/json-ld#context');
+    });
+
+    it('documents ETag and 304 Not Modified behavior', () => {
+      const r200Headers = headersOf(responseOf(op(), '200'));
+      expect(r200Headers['ETag']).toBeDefined();
+
+      const r304 = responseOf(op(), '304');
+      expect(r304).toBeDefined();
+      expect(headersOf(r304)['ETag']).toBeDefined();
+      expect(r304['content']).toBeUndefined();
+    });
+
+    it('documents the If-None-Match request header', () => {
+      expect(findParam(op(), 'If-None-Match', 'header')).toBeDefined();
+    });
+  });
+});
+
