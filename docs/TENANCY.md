@@ -44,8 +44,8 @@ authenticate()            (src/middleware/auth.ts)
 requireAuth / requireScope
   → rejects if no valid credential
   ↓
-enforceStreamScope()      (src/routes/streams.ts)
-  → req.callerAddress = req.user.address
+enforceStreamScope()      (src/routes/streams/guards.ts, via streamReadAuth)
+  → req.callerAddress = req.user.address (bypassed for operators / API keys)
   ↓
 Route handler
   → passes callerAddress / tenantId to repository
@@ -68,7 +68,9 @@ PostgreSQL
 |---------------------|----------------------------|--------------------|------------------------|
 | Streams             | `streams`                  | `sender_address`   | `streamRepository.getForTenant`, `findForTenant` |
 | Dead-letter queue   | `dead_letter_queue`        | `tenant_id`        | `dlqRepository.findAll({ tenantId })` |
-| Idempotency keys    | Redis keys                 | key prefix         | `idempotencyStore` prefixed by tenant address |
+| Idempotency keys    | Redis keys                 | key prefix         | `idempotencyStore` prefixed by principal-typed tenant ID (`jwt:<address>` or `key:<keyId>`) |
+
+> **Migration note (principal-typed idempotency namespaces)**: `POST /api/streams` derives the idempotency tenant ID strictly from `req.principal` — `jwt:<address>` for JWT principals and `key:<keyId>` for API-key principals — so the two credential types never collide or mix. Any in-flight or cached idempotency keys stored under the previous untyped tenant ID format (`<address>` or `<keyId>`) will miss once after deployment until their TTL expires.
 
 > **Note on the `streams` table**: The `streams` table does not have a
 > dedicated `tenant_id` column. The `sender_address` column serves as the
@@ -130,19 +132,43 @@ export async function findForTenant(tenantId, filter, pagination) {
 The `sender_address` predicate is injected unconditionally so no list query
 can omit the tenant filter.
 
-### 4.4 `enforceStreamScope` (route-level guard, defense-in-depth)
+### 4.4 `streamReadAuth`, `enforceStreamScope`, and `assertCallerMayRead` (route-level guards)
 
-`src/routes/streams.ts` also validates that the caller's `sender` / `recipient`
-query parameters match `req.callerAddress`:
+All stream read routes (`GET /api/streams`, `GET /api/streams/export`,
+`GET /api/streams/:id`, `GET /api/streams/:id/export.jsonld`,
+`GET /api/streams/:id/events`, and `GET /api/streams/:id/poll`) share the
+`streamReadAuth` middleware chain in `src/routes/streams/guards.ts`:
 
 ```typescript
-if (senderFilter && senderFilter !== req.callerAddress) {
-  throw forbidden('You are not authorized to query streams for this sender');
-}
+export const streamReadAuth = [
+  authenticate,
+  authenticateApiKey,
+  requireScope('streams:read'),
+  enforceStreamScope,
+];
 ```
 
-This is an additional guard; the primary structural isolation lives in the
-repository layer above.
+- **List (`GET /api/streams`)**: `assertCallerMayList` validates that scoped
+  JWT callers filter by `sender` or `recipient` matching `req.callerAddress`
+  (otherwise `403 FORBIDDEN`).
+- **Full export (`GET /api/streams/export`)**: rejected with `403 FORBIDDEN`
+  for scoped JWT callers.
+- **Single-stream reads (`/:id`, `/:id/export.jsonld`, `/:id/events`,
+  `/:id/poll`)**: `assertCallerMayRead` verifies that `req.callerAddress` is
+  either `sender_address` or `recipient_address` on the fetched stream record.
+  Non-participants receive `404 NOT_FOUND` before any conditional `304`
+  response is evaluated (so ETags do not leak existence) and before any SSE or
+  long-poll connection slot is held.
+- **Operators and API-key principals**: bypass `req.callerAddress` scoping.
+
+#### API-key principals on stream cancellation (`DELETE /api/streams/:id`)
+
+API keys are server-to-server credentials and are not bound to a Stellar
+`sender_address` in the database. In `enforceStreamScope`, API-key principals
+(`req.principal.kind === 'api_key'`) therefore act as **operators** and bypass
+the per-address `req.callerAddress` ownership check, provided the key carries
+the `streams:write` scope. JWT principals without the `operator` role remain
+restricted to cancelling only streams where `sender_address === req.callerAddress`.
 
 ---
 
@@ -304,5 +330,5 @@ The isolation behavior is verified by:
 - `src/middleware/auth.ts` — JWT authentication and tenant identity extraction
 - `src/middleware/adminAuth.ts` — admin authorization
 - `src/lib/auditLog.ts` — audit event types and writers
-- `src/routes/streams.ts` — `enforceStreamScope` middleware
+- `src/routes/streams/guards.ts` — `streamReadAuth`, `enforceStreamScope`, `assertCallerMayList`, `assertCallerMayRead`
 - GitHub issue #1557

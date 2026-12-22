@@ -21,7 +21,9 @@ import {
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
   MIN_PAGE_LIMIT,
+  MAX_CURSOR_LENGTH,
 } from '../validation/paginationSchema.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from '../validation/stellarAddress.js';
 
 extendZodWithOpenApi(z);
 
@@ -97,7 +99,7 @@ const StellarAddress = registry.register(
   z
     .string()
     .openapi({
-      example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+      example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       description: 'Stellar public key (G…)',
     })
 );
@@ -615,6 +617,7 @@ registry.registerPath({
       }),
       cursor: z
         .string()
+        .max(MAX_CURSOR_LENGTH)
         .optional()
         .openapi({
           description:
@@ -624,13 +627,13 @@ registry.registerPath({
           example: 'eyJ2IjoxLCJsYXN0SWQiOiJzdHJlYW0tYWJjMTIzIn0',
         }),
       status: z.string().optional().openapi({ example: 'active' }),
-      sender: z.string().optional().openapi({
+      sender: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by sender Stellar address.',
-        example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
-      recipient: z.string().optional().openapi({
+      recipient: z.string().regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX).optional().openapi({
         description: 'Filter by recipient Stellar address.',
-        example: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
+        example: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       }),
       include_total: z.enum(['true', 'false']).optional().openapi({
         description: 'When "true", include total count of matching rows in the response.',

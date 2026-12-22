@@ -173,7 +173,7 @@ describe('OIDC Provider Service & Routes', () => {
           aud: audience,
           sub: 'user123',
           email: 'user@example.com',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -186,18 +186,18 @@ describe('OIDC Provider Service & Routes', () => {
       } as Response);
 
       const result = await verifyIdToken(token);
-      expect(result.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(result.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(result.role).toBe('operator');
       expect(result.sub).toBe('user123');
       expect(result.email).toBe('user@example.com');
     });
 
-    it('should fall back to sub claim when address/stellar_address are missing', async () => {
+    it('should reject a non-Stellar subject when no Stellar address claim is present', async () => {
       const token = jwt.sign(
         {
           iss: issuer,
           aud: audience,
-          sub: 'GB345...',
+          sub: 'user@example.com',
           role: 'viewer',
         },
         privateKey,
@@ -209,9 +209,7 @@ describe('OIDC Provider Service & Routes', () => {
         json: async () => ({ keys: [jwk1] }),
       } as Response);
 
-      const result = await verifyIdToken(token);
-      expect(result.address).toBe('GB345...');
-      expect(result.role).toBe('viewer');
+      await expect(verifyIdToken(token)).rejects.toThrow(/valid Stellar account address/i);
     });
 
     it('should throw if issuer does not match config', async () => {
@@ -278,6 +276,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
         },
         privateKey,
         { algorithm: 'RS256', keyid: kid2, expiresIn: '1h' }
@@ -543,7 +542,7 @@ describe('OIDC Provider Service & Routes', () => {
 
   describe('POST /api/auth/session', () => {
     it('should fall back to shared-secret path if idToken is absent', async () => {
-      const address = 'GCSX22222222222222222222222222222222222222222222222222UV';
+      const address = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
       const res = await request(app)
         .post('/api/auth/session')
         .send({ address, role: 'operator' });
@@ -582,7 +581,7 @@ describe('OIDC Provider Service & Routes', () => {
           iss: issuer,
           aud: audience,
           sub: 'user123',
-          stellar_address: 'GCSX22222222222222222222222222222222222222222222222222UV',
+          stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
           role: 'operator',
         },
         privateKey,
@@ -600,7 +599,7 @@ describe('OIDC Provider Service & Routes', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.token).toBeDefined();
-      expect(res.body.user.address).toBe('GCSX22222222222222222222222222222222222222222222222222UV');
+      expect(res.body.user.address).toBe('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
       expect(res.body.user.role).toBe('operator');
     });
 

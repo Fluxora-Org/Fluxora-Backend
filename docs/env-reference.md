@@ -24,14 +24,18 @@ issue #1519). 163 variables across 11 subsystems.
 | Variable | Purpose | Default |
 |---|---|---|
 | `DATABASE_REPLICA_URL` | Optional read-replica connection string. When set, SELECT queries on streams are routed through a dedicated replica pool. @default unset (all queries use the primary pool) | — |
+| `DATABASE_SSL` | TLS mode for PostgreSQL connections: true/1 verifies certificates, no-verify encrypts without certificate checks, false/0 disables TLS. Applied to primary and replica pools. @default false | `false` |
 | `DATABASE_URL` | Primary PostgreSQL connection string. Required — no default. | — |
 | `DB_CONNECTION_TIMEOUT` | New connection acquisition timeout in ms. @default 5000 | `5000` |
 | `DB_IDLE_TIMEOUT` | Idle client release timeout in ms. @default 30000 | `30000` |
 | `DB_POOL_MAX` | Maximum primary-pool connections. @default 10 | `10` |
 | `DB_POOL_MIN` | Minimum primary-pool connections. @default 2 | `2` |
+| `POOL_MODE` | PgBouncer/PgCat pool mode. `session` preserves session-level settings; `transaction` disables session-scoped statement_timeout handling. @default 'session' | `session` |
 | `POOL_QUEUE_LIMIT` | Max requests allowed to queue on the primary pool before fast-failing with 503. @default 50 | `50` |
+| `REPLICA_MAX_LAG_SECONDS` | Max replica replication lag in seconds before reads fall back to primary. 0 disables lag-based fallback. Invalid values fall back to 30. @default 30 | `30` |
 | `REPLICA_QUEUE_LIMIT` | Max requests allowed to queue on the replica pool before fast-failing. @default 25 | `25` |
 | `REPLICA_STATEMENT_TIMEOUT_MS` | Replica statement timeout in ms. Defaults to STATEMENT_TIMEOUT_MS when absent. 0 = disabled. | — |
+| `RYW_PIN_TTL_SECONDS` | Write-fence pin TTL in seconds. 0 disables pin enforcement. Invalid values fall back to 30. @default 30 | `30` |
 | `SLOW_QUERY_THRESHOLD_MS` | Queries slower than this are logged as slow. @default 1000 | `1000` |
 | `STATEMENT_TIMEOUT_MS` | statement_timeout for primary connections in ms; 0 disables. @default 5000 | `5000` |
 

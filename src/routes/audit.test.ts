@@ -33,6 +33,43 @@ describe('src/routes/audit.ts', () => {
     vi.restoreAllMocks();
     app = makeApp();
 
+    // GET /api/audit reads the durable table via auditRepository (issue
+    // #2098). Back the repository with the in-memory entries these tests
+    // seed via recordAuditEvent, mirroring the SQL filter/order semantics.
+    const fakeRows = (): AuditLogRow[] =>
+      auditLogModule.getAuditEntries().map((e) => ({
+        id: String(e.seq),
+        seq: String(e.seq),
+        timestamp: e.timestamp,
+        action: e.action,
+        resourceType: e.resourceType,
+        resourceId: e.resourceId,
+        correlationId: e.correlationId ?? null,
+        meta: e.meta ?? null,
+      }));
+    const applyFilter = (
+      filter: Parameters<typeof auditRepository.listFiltered>[0],
+    ): AuditLogRow[] =>
+      fakeRows()
+        .filter((r) => filter?.actor === undefined || r.meta?.['actor'] === filter.actor)
+        .filter((r) => filter?.action === undefined || r.action === filter.action)
+        .filter((r) => filter?.resourceType === undefined || r.resourceType === filter.resourceType)
+        .filter((r) => filter?.resourceId === undefined || r.resourceId === filter.resourceId)
+        .filter((r) => filter?.dateFrom === undefined || r.timestamp >= filter.dateFrom)
+        .filter((r) => filter?.dateTo === undefined || r.timestamp <= filter.dateTo)
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+    vi.spyOn(auditRepository, 'listFiltered').mockImplementation(async (filter, opts) => {
+      let result = applyFilter(filter);
+      if (opts.afterSeq !== undefined) {
+        result = result.filter((r) => Number(r.seq) > Number(opts.afterSeq));
+      }
+      if (opts.offset !== undefined) result = result.slice(opts.offset);
+      return result.slice(0, opts.limit);
+    });
+    vi.spyOn(auditRepository, 'countFiltered').mockImplementation(
+      async (filter) => applyFilter(filter).length,
+    );
+
     adminToken = generateToken({
       address: 'GADMIN12345678901234567890123456789012345678901234567890',
       role: 'admin',
@@ -188,7 +225,7 @@ describe('src/routes/audit.ts', () => {
   });
 
   // ────────────────────────────────────────────────────────────────────────────
-  // GET /api/audit (In-Memory Listing Route)
+  // GET /api/audit (Durable Listing Route)
   // ────────────────────────────────────────────────────────────────────────────
 
   describe('GET /api/audit', () => {
