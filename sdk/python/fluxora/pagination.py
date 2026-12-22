@@ -5,7 +5,7 @@ Cursor Pagination Helpers
 Iterator implementing cursor-based pagination semantics per src/validation/paginationSchema.ts.
 """
 
-from typing import TypeVar, Generic, List, Optional, Callable, Iterator, Any, Dict
+from typing import TypeVar, Generic, List, Optional, Callable, Iterator, Any, Mapping, cast
 
 T = TypeVar("T")
 
@@ -37,7 +37,7 @@ class StreamPaginator(Generic[T]):
 
     def __init__(
         self,
-        fetch_page: Callable[..., Dict[str, Any]],
+        fetch_page: Callable[..., Mapping[str, Any]],
         limit: int = 20,
         status: Optional[str] = None,
         sender: Optional[str] = None,
@@ -104,6 +104,17 @@ class StreamPaginator(Generic[T]):
             include_total=self.include_total,
         )
 
+        page_data = res.get("data", [])
+        data = page_data
+        if isinstance(page_data, dict) and "streams" in page_data:
+            data = page_data["streams"]
+        meta = res.get("meta", {})
+
+        next_cursor = None
+        if isinstance(page_data, dict):
+            next_cursor = page_data.get("next_cursor")
+        elif isinstance(meta, dict):
+            next_cursor = meta.get("next_cursor")
         # Read the page from ``res["data"]`` (server envelope) with backward
         # compatibility for callers that pass the page directly.
         if isinstance(res, dict) and "data" in res:
@@ -153,6 +164,7 @@ class StreamPaginator(Generic[T]):
         else:
             self._has_more = False
 
+        return cast(List[T], data)
         return streams
 
     def auto_paginate(self) -> Iterator[T]:
