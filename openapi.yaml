@@ -604,6 +604,15 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: Principal does not have streams:read scope
+      responses:
+        '200':
+          description: Stream cancelled successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelStreamResponse'
+        '401':
+          description: Missing or invalid authentication token
           content:
             application/json:
               schema:
@@ -633,6 +642,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '504':
           description: Database query timed out before the SSE response started
+        '409':
+          description: Stream already cancelled or completed
           content:
             application/json:
               schema:

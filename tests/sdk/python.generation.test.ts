@@ -784,6 +784,13 @@ describe('fluxora/client.py', () => {
       // Both put and get consent share the same unwrap pattern
       const consentUnwraps = (content.match(/\.get\("consent",/g) || []).length;
       expect(consentUnwraps).toBeGreaterThanOrEqual(2);
+    it('cancel_stream() targets DELETE /api/streams/{stream_id} (not /poll)', () => {
+      expect(content).toContain(
+        'return self._request("DELETE", f"/api/streams/{stream_id}")',
+      );
+      expect(content).not.toContain(
+        'return self._request("DELETE", f"/api/streams/{stream_id}/poll")',
+      );
     });
   });
 

@@ -662,6 +662,9 @@ class FluxoraClient:
             raise ValidationError("address is required")
         res = self._request("GET", f"/api/privacy/consent/{address}")
         return res.get("data", {}).get("consent", res)
+    def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
+        """DELETE /api/streams/{streamId} - Cancel a stream."""
+        return self._request("DELETE", f"/api/streams/{stream_id}")
 
     # --- Webhook Endpoints ---
 
