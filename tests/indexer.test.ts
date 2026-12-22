@@ -15,7 +15,7 @@
  *  - DecimalString precision preservation through the full stack
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import { app } from '../src/app.js';
 import {
@@ -29,6 +29,7 @@ import {
   setIndexerIngestAuthToken,
 } from '../src/routes/indexer.js';
 import { toDecimalString } from '../src/indexer/types.js';
+import { IndexerIngestionService } from '../src/indexer/ingestion.js';
 import type { Pool } from 'pg';
 import {
   IndexerService,
@@ -143,6 +144,73 @@ describe('Indexer worker contract event ingestion', () => {
   });
 });
 
+describe('IndexerIngestionService — ledgerHash consistency', () => {
+  function ingestEvent(eventId: string, ledger: number, ledgerHash: string) {
+    return {
+      eventId,
+      ledger,
+      contractId: 'CCONTRACT123',
+      topic: 'stream.created',
+      txHash: `tx-${eventId}`,
+      txIndex: 0,
+      operationIndex: 0,
+      eventIndex: 0,
+      payload: { streamId: `stream-${eventId}` },
+      happenedAt: '2026-03-26T12:00:00.000Z',
+      ledgerHash,
+    };
+  }
+
+  it('rejects conflicting hashes for one ledger with 409 and never calls insertMany', async () => {
+    const store = new InMemoryContractEventStore();
+    const insertSpy = vi.spyOn(store, 'insertMany');
+    const service = new IndexerIngestionService(store);
+
+    await expect(
+      service.ingest(
+        { events: [ingestEvent('e1', 100, 'hash-a'), ingestEvent('e2', 100, 'hash-b')] },
+        { actor: 'test' },
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' });
+
+    expect(insertSpy).not.toHaveBeenCalled();
+    expect(store.all()).toHaveLength(0);
+  });
+
+  it('accepts multiple events for the same ledger sharing one hash', async () => {
+    const store = new InMemoryContractEventStore();
+    const insertSpy = vi.spyOn(store, 'insertMany');
+    const service = new IndexerIngestionService(store);
+
+    const result = await service.ingest(
+      { events: [ingestEvent('e1', 100, 'hash-a'), ingestEvent('e2', 100, 'hash-a')] },
+      { actor: 'test' },
+    );
+
+    expect(result.insertedCount).toBe(2);
+    expect(insertSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a multi-ledger batch with distinct hashes per ledger', async () => {
+    const store = new InMemoryContractEventStore();
+    const service = new IndexerIngestionService(store);
+
+    const result = await service.ingest(
+      {
+        events: [
+          ingestEvent('e1', 100, 'hash-100'),
+          ingestEvent('e2', 100, 'hash-100'),
+          ingestEvent('e3', 200, 'hash-200'),
+        ],
+      },
+      { actor: 'test' },
+    );
+
+    expect(result.insertedCount).toBe(3);
+    expect(store.all()).toHaveLength(3);
+  });
+});
+
 describe('Indexer HTTP — auth & validation', () => {
   beforeEach(() => {
     resetIndexerState();
@@ -187,6 +255,27 @@ describe('Indexer HTTP — auth & validation', () => {
     const e = buildEvent('e1');
     const res = await post([e, e]).expect(409);
     expect(res.body.error.code).toBe('CONFLICT');
+  });
+
+  it('rejects a batch with conflicting ledgerHash values for the same ledger', async () => {
+    const store = new InMemoryContractEventStore();
+    setIndexerEventStore(store);
+    const res = await post([
+      buildEvent('e1', 100, 'hash-a'),
+      buildEvent('e2', 100, 'hash-b'),
+    ]).expect(409);
+    expect(res.body.error.code).toBe('CONFLICT');
+    expect(res.body.error.message).toContain('conflicting ledgerHash');
+    expect(store.all()).toHaveLength(0);
+  });
+
+  it('accepts a multi-ledger batch with one hash per ledger', async () => {
+    const res = await post([
+      buildEvent('e1', 100, 'hash-a'),
+      buildEvent('e2', 100, 'hash-a'),
+      buildEvent('e3', 200, 'hash-b'),
+    ]).expect(200);
+    expect(res.body.data.insertedCount).toBe(3);
   });
 
   it('rejects an empty events array', async () => {
