@@ -109,14 +109,9 @@ authRouter.post(
         throw validationError('OIDC authentication is not configured on this server');
       }
 
+      let verified: Awaited<ReturnType<typeof verifyIdToken>>;
       try {
-        const verified = await verifyIdToken(idToken);
-        if (!targetAddress) {
-          targetAddress = verified.address;
-        }
-        if (!req.body.role) {
-          targetRole = verified.role;
-        }
+        verified = await verifyIdToken(idToken);
       } catch {
         const store = req.authAttemptStore;
         const ip = getClientIp(req);
@@ -128,6 +123,25 @@ authRouter.post(
         }
         throw unauthorized('Invalid credentials');
       }
+
+      const addressMismatch = address !== undefined && address !== verified.address;
+      const roleWasSupplied = req.body.role !== undefined;
+      const roleMismatch = roleWasSupplied && role !== verified.role;
+
+      if (addressMismatch || roleMismatch) {
+        const store = req.authAttemptStore;
+        if (store) {
+          await store.recordFailure(getClientIp(req));
+          if (address) {
+            await store.recordFailure(address);
+          }
+        }
+        throw validationError('Invalid session request');
+      }
+
+      // OIDC identity and permissions must come exclusively from verified claims.
+      targetAddress = verified.address;
+      targetRole = verified.role;
     }
 
     if (!targetAddress) {
