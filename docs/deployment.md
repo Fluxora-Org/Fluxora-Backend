@@ -6,6 +6,10 @@ Fluxora checks dependencies before accepting traffic. Postgres is a hard depende
 
 `STARTUP_PROBE_BUDGET_MS` defaults to `30000` and is capped at `60000` ms. This is a shared soft-tier wall-clock budget; retry sleeps and the final in-flight attempt are capped to the remaining window. Set it below the container readiness timeout. `STARTUP_PROBE_POSTGRES_TIMEOUT_MS` (default `5000`), `STARTUP_PROBE_REDIS_TIMEOUT_MS` (default `3000`), and `STARTUP_PROBE_STELLAR_TIMEOUT_MS` (default `5000`) control individual attempts. Logs include the dependency tier and final action; errors are sanitised so credentials and URLs are not emitted.
 
+## Deployment parity report (`GET /health/deployment`)
+
+`GET /health/deployment` returns the staging-to-production deployment checklist report (configured auth, Redis, workers, indexer freshness, and live dependency health). Because this report exposes operational configuration and triggers a full dependency check, it is gated by `requireAdminAuth` and requires an `Authorization: Bearer <ADMIN_API_KEY>` header. Anonymous requests receive `401 Unauthorized` without running dependency probes. The liveness and readiness probe endpoints (`/health`, `/health/ready`, and `/health/live`) remain public.
+
 # Canary Routing Deployment
 
 ## Overview
