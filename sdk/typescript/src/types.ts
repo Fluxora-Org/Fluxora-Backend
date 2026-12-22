@@ -257,3 +257,32 @@ export interface ListStreamsParams {
   /** Maximum pages to auto-paginate (default 10 000). */
   maxPages?: number;
 }
+
+// ── Long-poll / Export ────────────────────────────────────────────────────────
+
+/** Envelope returned by GET /api/streams/:id/poll when an update is available. */
+export interface StreamUpdateEnvelope {
+  type: 'stream_update';
+  streamId: string;
+  eventId: string;
+  payload: unknown;
+  correlationId?: string;
+}
+
+export interface PollStreamEventsOptions {
+  /** Event ID cursor for historical resumption replay. */
+  since?: string;
+  /** Maximum hold duration in seconds (1-30). */
+  timeoutSeconds?: number;
+}
+
+export interface ExportStreamsOptions {
+  /** Opaque resumption cursor from a previous export line. */
+  resumeFrom?: string;
+}
+
+/** Async iterable of exported streams that also exposes the latest resumption cursor. */
+export interface StreamExportIterator extends AsyncIterable<Stream> {
+  /** Latest resumption cursor seen during iteration, or null if none. */
+  resumeCursor: string | null;
+}

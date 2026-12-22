@@ -78,6 +78,7 @@ when the header is omitted; every accepted response echoes the resolved version 
   `recipient`, and `include_total` query parameters.
 - `POST /api/streams` — Creates a streaming payment; requires a unique `Idempotency-Key` request
   header.
+- `GET /api/streams/export` — Resumable NDJSON stream export; emits a `resumption_cursor` line per page for `resume_from`.
 - `GET /api/streams/{streamId}` — Returns a single stream record; supports conditional GET through
   `If-None-Match` (matching `ETag` yields `304 Not Modified`).
 - `GET /api/streams/{streamId}/poll` — Long-poll fallback for stream updates; accepts a `since`

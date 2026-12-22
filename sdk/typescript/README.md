@@ -16,10 +16,12 @@ Zero external runtime dependencies; uses the standard Web `fetch` API.
 | **Full type safety** | Every request/response is typed from `openapi.yaml` |
 | **Cursor pagination** | `StreamPaginator` wraps keyset cursors behind an ergonomic async generator |
 | **Idempotency** | UUID v4 key generation + canonical SHA-256 body hashing matching the server |
-| **Typed error hierarchy** | `FluxoraApiError`, `IdempotencyConflictError`, `ValidationError` |
+| **Typed error hierarchy** | `FluxoraApiError`, `IdempotencyConflictError`, `TimeoutError`, `ValidationError` |
 | **Client-side validation** | Input guards throw `ValidationError` before any network round-trip |
 | **Auth support** | Bearer JWT + static API key |
 | **Deterministic dispatch** | Opt-in bounded retries (`maxAttempts: 1` by default); query params and JSON bodies are sent in caller insertion order |
+| **Timeouts & abort** | Optional `timeoutMs` and per-call `AbortSignal` support |
+| **Deterministic dispatch** | No hidden retries; query params and JSON bodies are sent in caller insertion order |
 
 ---
 
@@ -47,6 +49,7 @@ import {
 const client = new FluxoraClient({
   baseUrl: 'http://localhost:3000',
   bearerToken: process.env.FLUXORA_TOKEN,
+  timeoutMs: 30_000, // default 30s (matches Python SDK)
 });
 
 // Health probe
@@ -75,7 +78,7 @@ for await (const s of paginator.autoPaginate()) {
 ## Error handling
 
 ```typescript
-import { FluxoraApiError, IdempotencyConflictError, ValidationError } from '@fluxora/sdk';
+import { FluxoraApiError, IdempotencyConflictError, TimeoutError, ValidationError } from '@fluxora/sdk';
 
 try {
   await client.createStream(payload, 'my-idempotency-key');
@@ -83,6 +86,8 @@ try {
   if (err instanceof IdempotencyConflictError) {
     // Same key, different payload — generate a new key
     console.error('Conflict:', err.storedHash, err.incomingHash);
+  } else if (err instanceof TimeoutError) {
+    console.error('Request timed out:', err.message);
   } else if (err instanceof FluxoraApiError) {
     console.error(`HTTP ${err.statusCode} [${err.code}]: ${err.message}`);
     // err.requestId — correlate with server logs
@@ -90,6 +95,21 @@ try {
     console.error('Bad input:', err.message);
   }
 }
+```
+
+## Timeouts and cancellation
+
+Pass `timeoutMs` to set a default client timeout (30s matches the Python SDK). Each public method also accepts an optional final `{ signal }` argument for per-call cancellation.
+
+```typescript
+const client = new FluxoraClient({ timeoutMs: 30_000 });
+
+const stream = await client.getStream('stream-123', { signal: AbortSignal.timeout(5_000) });
+
+// Caller-initiated aborts rethrow the original AbortError.
+const controller = new AbortController();
+const pending = client.listStreams().nextPage(); // inherits client timeout
+controller.abort();
 ```
 
 ---
@@ -171,6 +191,7 @@ surface is intentionally small:
 | `apiKey` | `string` | — | Static API key (`X-API-Key` header) |
 | `headers` | `Record<string, string>` | — | Extra headers merged into every request |
 | `retry` | `RetryConfig` | `{ maxAttempts: 1 }` | Opt-in bounded retry policy with `Retry-After` support |
+| `timeoutMs` | `number` | — | Default request timeout in ms; omit to disable (30_000 matches the Python SDK) |
 
 ### Stream methods
 
@@ -179,6 +200,8 @@ surface is intentionally small:
 | `createStream(input, key?)` | POST /api/streams — auto-generates key if omitted |
 | `getStream(id)` | GET /api/streams/:id |
 | `listStreams(params?)` | Returns a `StreamPaginator` |
+| `pollStreamEvents(id, { since?, timeoutSeconds?, signal? })` | GET /api/streams/:id/poll — returns update envelope or `null` on timeout |
+| `exportStreams({ resumeFrom?, signal? })` | GET /api/streams/export — async iterator of streams with `resumeCursor` |
 | `cancelStream(id)` | DELETE /api/streams/:id |
 | `updateStreamStatus(id, status)` | PATCH /api/streams/:id/status |
 
@@ -221,6 +244,22 @@ while (page) {
 
 Cursors are **opaque base64url tokens** — never construct or decode them.
 See [`docs/openapi/README.md`](../../docs/openapi/README.md) for full cursor semantics.
+
+---
+
+## Long-poll and NDJSON export
+
+```typescript
+// Long-poll for the next stream update (null when the hold window elapses)
+const update = await client.pollStreamEvents('stream-123', { since: 'evt-1', timeoutSeconds: 10 });
+
+// Iterate an NDJSON export, resuming from the last cursor if interrupted
+const exportIter = client.exportStreams({ resumeFrom: lastCursor });
+for await (const stream of exportIter) {
+  process(stream);
+}
+const nextCursor = exportIter.resumeCursor;
+```
 
 ---
 
