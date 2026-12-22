@@ -1033,6 +1033,29 @@ registry.registerPath({
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
 registry.registerPath({
+  method: 'get',
+  path: '/api/auth/csrf',
+  summary: 'Issue double-submit CSRF token',
+  description:
+    'Rotates and returns a new CSRF token, sets the `fluxora_csrf` cookie (`SameSite=Lax`, `Secure` in production), and responds with `Cache-Control: no-store`.',
+  tags: ['auth'],
+  responses: {
+    '200': {
+      description: 'CSRF token issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            token: z.string(),
+          }),
+          example: { token: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' },
+        },
+      },
+    },
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
   method: 'post',
   path: '/api/auth/session',
   summary: 'Create session (get JWT)',

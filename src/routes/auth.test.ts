@@ -217,3 +217,70 @@ describe('POST /api/auth/revoke — authorization and payload validation', () =>
     expect(zeroTtl.body.error.code).toBe('VALIDATION_ERROR');
   });
 });
+
+describe('GET /api/auth/csrf', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    process.env = { ...originalEnv, NODE_ENV: 'development' };
+    resetConfig();
+    initializeConfig();
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('sets the fluxora_csrf cookie, Cache-Control: no-store, and returns the token envelope', async () => {
+    const res = await request(makeApp()).get('/api/auth/csrf');
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.headers['cache-control']).toBe('no-store');
+
+    const setCookie = res.headers['set-cookie'];
+    expect(Array.isArray(setCookie)).toBe(true);
+    const csrfCookie = setCookie.find((c: string) => c.startsWith('fluxora_csrf='));
+    expect(csrfCookie).toBeDefined();
+    expect(csrfCookie).toContain(`fluxora_csrf=${res.body.data.token}`);
+    expect(csrfCookie).toContain('Path=/');
+    expect(csrfCookie).toContain('SameSite=lax');
+    expect(csrfCookie).not.toContain('HttpOnly');
+    expect(csrfCookie).not.toContain('Secure');
+  });
+
+  it('rotates the CSRF token on every call', async () => {
+    const app = makeApp();
+    const res1 = await request(app).get('/api/auth/csrf');
+    const res2 = await request(app).get('/api/auth/csrf');
+
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res1.body.data.token).not.toBe(res2.body.data.token);
+  });
+
+  it('sets the Secure cookie attribute in production', async () => {
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'production',
+      JWT_SECRET: 'prod-secret-value-at-least-32-chars-long',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/fluxora',
+      ADMIN_API_KEY: 'prod-admin-key-at-least-32-chars-long',
+      WEBHOOK_SECRET: 'prod-webhook-secret-32-chars-long',
+      PGCRYPTO_KEY: 'prod-pgcrypto-key-at-least-32-chars',
+      CORS_ALLOWED_ORIGINS: 'https://app.fluxora.io',
+    };
+    resetConfig();
+    initializeConfig();
+
+    const res = await request(makeApp()).get('/api/auth/csrf');
+
+    expect(res.status).toBe(200);
+    const setCookie = res.headers['set-cookie'];
+    const csrfCookie = setCookie.find((c: string) => c.startsWith('fluxora_csrf='));
+    expect(csrfCookie).toContain('Secure');
+    expect(csrfCookie).toContain('SameSite=lax');
+  });
+});

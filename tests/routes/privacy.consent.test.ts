@@ -352,4 +352,51 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
       expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
     });
   });
+
+  // ── CSRF Protection ────────────────────────────────────────────────────────
+
+  describe('CSRF protection on PUT /api/privacy/consent', () => {
+    const validPayload = {
+      address: VALID_ADDRESS,
+      analytics_optout: true,
+      marketing_optout: false,
+      biometric_processing_consent: true,
+    };
+
+    it('returns 403 when a cookie is sent without an X-CSRF-Token header', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Cookie', 'session=abc123')
+        .send(validPayload);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(res.body.error.message).toMatch(/CSRF/i);
+    });
+
+    it('passes when the fluxora_csrf cookie matches the X-CSRF-Token header from GET /api/auth/csrf', async () => {
+      const csrfRes = await request(app).get('/api/auth/csrf');
+      expect(csrfRes.status).toBe(200);
+      const token: string = csrfRes.body.data.token;
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Cookie', `session=abc123; fluxora_csrf=${token}`)
+        .set('X-CSRF-Token', token)
+        .send(validPayload);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('allows bearer-only requests without cookies to bypass CSRF checks', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', 'Bearer some-bearer-token')
+        .send(validPayload);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+  });
 });

@@ -9,9 +9,41 @@ import { verifyIdToken } from '../services/oidcProvider.js';
 import { revoke } from '../redis/jwtRevocationStore.js';
 import { Permission, authenticate, requirePermission } from '../middleware/auth.js';
 import { authLockoutMiddleware } from '../middleware/authLockout.js';
+import { generateCsrfToken, setCsrfCookie } from '../middleware/csrf.js';
 import { getClientIp } from '../ws/connectionLimiter.js';
 
 export const authRouter = Router();
+
+/**
+ * @openapi
+ * /api/auth/csrf:
+ *   get:
+ *     summary: Issue a double-submit CSRF token
+ *     description: |
+ *       Generates a fresh CSRF token on every call, sets the `fluxora_csrf`
+ *       cookie (`SameSite=Lax`, `Secure` in production, readable by browser JS),
+ *       and returns the token in the response envelope.
+ *     tags:
+ *       - auth
+ *     responses:
+ *       200:
+ *         description: CSRF token issued
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 token:
+ *                   type: string
+ */
+authRouter.get('/csrf', (req: Request, res: Response) => {
+  const token = generateCsrfToken();
+  const secure = getConfig().nodeEnv === 'production';
+
+  setCsrfCookie(res, token, { sameSite: 'lax', secure });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(successResponse({ token }, req.correlationId));
+});
 
 // Schema for session creation supporting OIDC token exchange and shared-secret fallback
 const SessionRequestSchema = z.object({

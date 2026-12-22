@@ -581,13 +581,13 @@ export function createApp(options: AppOptions = {}): Express {
 
   // Protected routers: wrap with `protectRouter` so `authenticate` runs
   // structurally before any handler in the group.
-  app.use('/api/admin', protectRouter(adminRouter));
+  app.use('/api/admin', csrfMiddleware, protectRouter(adminRouter));
   app.use('/internal/indexer', protectRouter(indexerRouter));
   app.use('/internal/webhooks', protectRouter(webhooksRouter));
   app.use('/api/audit', protectRouter(auditRouter));
-  app.use('/api/privacy', protectRouter(privacyRouter));
+  app.use('/api/privacy', csrfMiddleware, protectRouter(privacyRouter));
   app.use('/admin/dlq', protectRouter(dlqRouter));
-  app.use('/api/rate-limits', protectRouter(createRateLimitsRouter(rateLimiter, { defaults: getRateLimitConfig(env) })));
+  app.use('/api/rate-limits', csrfMiddleware, protectRouter(createRateLimitsRouter(rateLimiter, { defaults: getRateLimitConfig(env) })));
 
   // Experimental GraphQL federation gateway — feature-flagged off by default.
   app.use('/api/graphql', graphqlGatewayRouter);
