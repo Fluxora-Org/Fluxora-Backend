@@ -37,9 +37,10 @@ Related reading:
 **Middleware**
 
 - `authenticate()` (`src/middleware/auth.ts`) — optional; attaches `req.user` when a valid token is present; returns `401` for a malformed or revoked token.
-- `requireAuth()` — must follow `authenticate()`; returns `401` when `req.user` is absent.
+- `requireAuth()` — must follow `authenticate()`; returns `401` when `req.user` is absent (JWT-only routes).
+- `requirePrincipal()` — must follow `authenticate()` and `authenticateApiKey()`; resolves exactly one principal (`req.principal` as `{ kind: 'jwt', address, role, permissions }` or `{ kind: 'api_key', keyId, scopes }`), returning `401 UNAUTHORIZED` if neither credential is present and `400 AMBIGUOUS_CREDENTIALS` if both are presented on the same request.
 - `requirePermission(permission)` — returns `403` when the caller lacks the named permission.
-- `requireScope(...scopes)` — accepts either JWT permissions or API-key scopes.
+- `requireScope(...scopes)` — checks `req.principal` (API-key `scopes` or JWT `permissions`, falling back to `req.keyScopes` / `req.user.permissions` on routes without `requirePrincipal`).
 
 **Expiry and revocation**
 
@@ -242,9 +243,9 @@ The table below lists every route group, the credential(s) required, and any add
 | `/api/auth/session` | POST | None | Rate-limited by `authLockoutMiddleware`; accepts optional OIDC ID token (§1.6) |
 | `/api/auth/revoke` | POST | JWT Bearer (§1.1) | `requirePermission(admin:pause)` |
 | `/api/streams` | GET | JWT Bearer (§1.1) or API Key (§1.2) | `authenticateApiKey`, `requireScope(streams:read)` |
-| `/api/streams` | POST | JWT Bearer (§1.1) or API Key (§1.2) | `requireAuth`, `requireScope(streams:write)` |
+| `/api/streams` | POST | JWT Bearer (§1.1) or API Key (§1.2) | `requirePrincipal`, `requireScope(streams:write)` (rejects both headers with `400 AMBIGUOUS_CREDENTIALS`) |
 | `/api/streams/:id` | GET | JWT Bearer (§1.1) or API Key (§1.2) | `requireScope(streams:read)` |
-| `/api/streams/:id` | PATCH / DELETE | JWT Bearer (§1.1) or API Key (§1.2) | `requireAuth`, `requireScope(streams:write)` |
+| `/api/streams/:id` | DELETE | JWT Bearer (§1.1) or API Key (§1.2) | `requirePrincipal`, `requireScope(streams:write)`, `enforceStreamScope` (rejects both headers with `400 AMBIGUOUS_CREDENTIALS`) |
 | `/api/streams/:id/events` (SSE) | GET | Optional JWT Bearer (§1.1) or WS JWT (§1.4) | Auth optional; connection limits apply |
 | `/api/admin/status/read-only` | GET | None | Public read of pause-flags only |
 | `/api/admin/*` (all other) | ANY | Admin Bearer (§1.3) | `requireAdminAuth` applied at router level |
@@ -276,9 +277,12 @@ The table below lists every route group, the credential(s) required, and any add
 
 Some routes accept multiple credential types. The precedence rules are:
 
-1. **JWT `authenticate()`** runs first when chained with `authenticateApiKey()`. If a valid `Authorization: Bearer` header is present, `req.user` is set and API-key handling is skipped.
-2. **API key** (`X-API-Key` header) runs via `authenticateApiKey()`. On success, `req.keyScopes` and `req.keyId` are set; `req.user` remains unset.
-3. **`requireScope()`** accepts either `req.user.permissions` (from JWT) or `req.keyScopes` (from API key), so write operations on `/api/streams` may be authenticated by either mechanism.
+1. **JWT `authenticate()`** and **API key `authenticateApiKey()`** both run before `requirePrincipal()`. Each validates its respective header (`Authorization: Bearer` or `X-API-Key`) if present, returning `401` on invalid/revoked credentials.
+2. **`requirePrincipal()`** enforces that **exactly one** principal type is authenticated on stream write routes (`POST /api/streams`, `DELETE /api/streams/:id`):
+   - Neither credential present → `401 UNAUTHORIZED`.
+   - Both credentials present → `400 AMBIGUOUS_CREDENTIALS` (clients must send either `Authorization: Bearer` or `X-API-Key`, never both).
+   - Exactly one credential present → sets `req.principal` to `{ kind: 'jwt', address, role, permissions }` or `{ kind: 'api_key', keyId, scopes }`.
+3. **`requireScope()`** reads scopes from `req.principal` (matching whichever principal authenticated), so write operations on `/api/streams` may be authenticated by either a JWT with `streams:write` or an API key with `streams:write` without requiring both.
 4. **Admin Bearer** (`requireAdminAuth`) accepts either the static `ADMIN_API_KEY` token or a JWT whose `role` is `admin` or `data-protection-officer`. It does **not** accept ordinary API keys.
 
 ---
@@ -302,7 +306,7 @@ Some routes accept multiple credential types. The precedence rules are:
 
 | File | Responsibility |
 |---|---|
-| `src/middleware/auth.ts` | `authenticate`, `authenticateApiKey`, `requireAuth`, `requirePermission`, `requireScope`, `Permission` enum, `ROLE_PERMISSIONS` |
+| `src/middleware/auth.ts` | `authenticate`, `authenticateApiKey`, `requireAuth`, `requirePrincipal`, `requirePermission`, `requireScope`, `Permission` enum, `ROLE_PERMISSIONS` |
 | `src/middleware/adminAuth.ts` | `requireAdminAuth` |
 | `src/middleware/tokenAuth.ts` | `verifyWsToken` |
 | `src/middleware/authLockout.ts` | `authLockoutMiddleware`, `setAuthAttemptStore` |

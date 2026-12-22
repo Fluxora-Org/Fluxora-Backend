@@ -120,8 +120,10 @@ export class IndexerService {
   private replayBudgetMs: number;
   private cursorRepo: ReplayCursorRepository;
   private progressRepo: ReplayProgressCheckpointRepository;
-  private batchRunner: ReplayBatchRunner;
-  private pool: pg.Pool;
+  private readonly poolOverride: pg.Pool | undefined;
+  private readonly batchSize: number;
+  private readonly replayStopForcedTimeoutMs: number;
+  private _batchRunner: ReplayBatchRunner | undefined;
   private readonly leaderElectionOverride: IndexerLeaderElection | undefined;
 
   constructor(
@@ -133,27 +135,43 @@ export class IndexerService {
     leaderElection?: IndexerLeaderElection,
     replayStopForcedTimeoutMs?: number,
   ) {
-    // Use the injected pool or fall back to the shared db pool.
-    // Accessing db.pool directly is avoided to keep the service testable.
-    this.pool = pool ?? (db as unknown as { pool: pg.Pool }).pool;
+    // Store only an explicitly injected pool. When absent, `this.pool` resolves
+    // lazily via `db.pool` so constructing the module-level `indexerService`
+    // does not open a Postgres pool at import time.
+    this.poolOverride = pool;
     const cfg = resolveConfig();
     this.maxRangeBlocks = maxRangeBlocks ?? cfg.indexerMaxReplayRangeBlocks;
     this.replayBudgetMs = replayBudgetMs ?? cfg.indexerReplayBudgetMs;
     this.cursorRepo = cursorRepo ?? new ReplayCursorRepository();
     this.progressRepo = new ReplayProgressCheckpointRepository();
-    this.batchRunner = new ReplayBatchRunner(
-      this.pool,
-      this.cursorRepo,
-      this.progressRepo,
-      batchSize ?? cfg.indexerReplayBatchSize,
-      replayStopForcedTimeoutMs ?? cfg.indexerReplayStopForcedTimeoutMs,
-    );
+    this.batchSize = batchSize ?? cfg.indexerReplayBatchSize;
+    this.replayStopForcedTimeoutMs =
+      replayStopForcedTimeoutMs ?? cfg.indexerReplayStopForcedTimeoutMs;
     // Only stored when explicitly injected (tests). Otherwise every call
     // resolves the *current* default via getLeaderElection() below —
     // this singleton is constructed at module load, before app.ts finishes
     // wiring Redis, so caching a resolved instance here would freeze it to
     // the NoOp default forever.
     this.leaderElectionOverride = leaderElection;
+  }
+
+  /** Lazily resolves the injected pool or the shared `db.pool` singleton. */
+  private get pool(): pg.Pool {
+    return this.poolOverride ?? db.pool;
+  }
+
+  /** Lazily constructs the batch runner so module load touches no pool. */
+  private get batchRunner(): ReplayBatchRunner {
+    if (!this._batchRunner) {
+      this._batchRunner = new ReplayBatchRunner(
+        this.pool,
+        this.cursorRepo,
+        this.progressRepo,
+        this.batchSize,
+        this.replayStopForcedTimeoutMs,
+      );
+    }
+    return this._batchRunner;
   }
 
   /** Resolves the current leader-election instance — never cached, see constructor note. */

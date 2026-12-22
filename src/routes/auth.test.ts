@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import { resetConfig, initializeConfig } from '../config/env.js';
 import { isErrorEnvelope } from '../utils/response.js';
 
@@ -8,7 +9,14 @@ vi.mock('../services/oidcProvider.js', () => ({
   verifyIdToken: vi.fn(),
 }));
 
+// Mock the revocation store so tests run without a live Redis instance.
+vi.mock('../redis/jwtRevocationStore.js', () => ({
+  revoke: vi.fn(),
+  isRevoked: vi.fn(),
+}));
+
 import { verifyIdToken } from '../services/oidcProvider.js';
+import { revoke as mockRevoke, isRevoked as mockIsRevoked } from '../redis/jwtRevocationStore.js';
 import { authRouter } from './auth.js';
 import { errorHandler } from '../middleware/errorHandler.js';
 import { setAuthAttemptStore } from '../middleware/authLockout.js';
@@ -58,6 +66,59 @@ describe('POST /api/auth/session — OIDC path', () => {
     expect(res.body.data.token).toBeDefined();
     expect(res.body.data.user.address).toBe('GABC...XYZ');
     expect(res.body.data.user.role).toBe('operator');
+  });
+
+  it('rejects an OIDC address override and records the failed attempt', async () => {
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+    (verifyIdToken as any).mockResolvedValue({
+      address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      role: 'viewer',
+      sub: 'user-123',
+      claims: {},
+    });
+
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.11')
+      .send({ idToken: 'verified-token', address: 'GATTACKER' });
+
+    expect(res.status).toBe(400);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(store.recordFailure).toHaveBeenCalledWith('203.0.113.11');
+    expect(store.recordFailure).toHaveBeenCalledWith('GATTACKER');
+    expect(store.resetAttempts).not.toHaveBeenCalled();
+  });
+
+  it('rejects an OIDC role override even when the token verifies', async () => {
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+    (verifyIdToken as any).mockResolvedValue({
+      address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+      role: 'viewer',
+      sub: 'user-123',
+      claims: {},
+    });
+
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.12')
+      .send({ idToken: 'verified-token', role: 'operator' });
+
+    expect(res.status).toBe(400);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(store.recordFailure).toHaveBeenCalledWith('203.0.113.12');
+    expect(store.resetAttempts).not.toHaveBeenCalled();
   });
 
   it('rejects with 401 when OIDC verification fails — error matches canonical shape', async () => {
@@ -215,5 +276,139 @@ describe('POST /api/auth/revoke — authorization and payload validation', () =>
     expect(zeroTtl.status).toBe(400);
     expect(isErrorEnvelope(zeroTtl.body)).toBe(true);
     expect(zeroTtl.body.error.code).toBe('VALIDATION_ERROR');
+  });
+});
+
+// ── jti claim tests (#2069) ────────────────────────────────────────────────
+
+describe('POST /api/auth/session — jti claim', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    setAuthAttemptStore(null as any);
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'development',
+      JWT_SECRET: 'test-secret-value-32-plus-characters',
+    };
+    resetConfig();
+    initializeConfig();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    setAuthAttemptStore(null as any);
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('issues a token that decodes with a UUID jti', async () => {
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .send({ address: 'GABC...XYZ', role: 'operator' });
+
+    expect(res.status).toBe(200);
+    const { token, jti } = res.body.data;
+    expect(token).toBeDefined();
+    // jti is returned in the response body
+    expect(typeof jti).toBe('string');
+    expect(jti).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+
+    // The same jti must be embedded in the token itself
+    const decoded = jwt.decode(token) as { jti?: string };
+    expect(decoded?.jti).toBe(jti);
+  });
+
+  it('issues different jtis for two consecutive sessions', async () => {
+    const app = makeApp();
+
+    const res1 = await request(app)
+      .post('/api/auth/session')
+      .send({ address: 'GABC...XYZ', role: 'operator' });
+    const res2 = await request(app)
+      .post('/api/auth/session')
+      .send({ address: 'GABC...XYZ', role: 'operator' });
+
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res1.body.data.jti).toBeDefined();
+    expect(res2.body.data.jti).toBeDefined();
+    expect(res1.body.data.jti).not.toBe(res2.body.data.jti);
+  });
+
+  it('session response includes exp alongside jti', async () => {
+    const before = Math.floor(Date.now() / 1000);
+
+    const res = await request(makeApp())
+      .post('/api/auth/session')
+      .send({ address: 'GABC...XYZ', role: 'viewer' });
+
+    expect(res.status).toBe(200);
+    const { exp } = res.body.data;
+    expect(typeof exp).toBe('number');
+    // exp must be in the future
+    expect(exp).toBeGreaterThan(before);
+  });
+});
+
+describe('jti revocation — authenticate rejects a revoked session token (#2069)', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    setAuthAttemptStore(null as any);
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'development',
+      JWT_SECRET: 'test-secret-value-32-plus-characters',
+    };
+    resetConfig();
+    initializeConfig();
+    vi.clearAllMocks();
+    // Default: not revoked
+    (mockIsRevoked as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+    (mockRevoke as ReturnType<typeof vi.fn>).mockResolvedValue({ revoked: true, ttlSeconds: 3600 });
+  });
+
+  afterEach(() => {
+    setAuthAttemptStore(null as any);
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('rejects a token with token_revoked after its jti is revoked', async () => {
+    // 1. Issue a session and extract jti + exp.
+    const sessionRes = await request(makeApp())
+      .post('/api/auth/session')
+      .send({ address: 'GABC...XYZ', role: 'operator' });
+
+    expect(sessionRes.status).toBe(200);
+    const { token, jti, exp } = sessionRes.body.data;
+    expect(jti).toBeDefined();
+
+    // 2. Simulate revocation: the next isRevoked call for this jti returns true.
+    (mockIsRevoked as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => id === jti);
+
+    // Build a minimal app that exposes a protected route so we can confirm rejection.
+    const app = express();
+    app.use(express.json());
+    app.use('/api/auth', authRouter);
+    // A simple protected route that requires authentication
+    const { authenticate: mwAuthenticate, requireAuth: mwRequireAuth } = await import('../middleware/auth.js');
+    app.get('/protected', mwAuthenticate, mwRequireAuth, (_req, res) => res.json({ ok: true }));
+    app.use(errorHandler);
+
+    // 3. The revoked token must be rejected with token_revoked.
+    const protectedRes = await request(app)
+      .get('/protected')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(protectedRes.status).toBe(401);
+    expect(isErrorEnvelope(protectedRes.body)).toBe(true);
+    expect(protectedRes.body.error.message).toBe('token_revoked');
+
+    // Confirm isRevoked was called with the correct jti
+    expect(mockIsRevoked).toHaveBeenCalledWith(jti);
+
+    void exp; // used above in assertions
   });
 });
