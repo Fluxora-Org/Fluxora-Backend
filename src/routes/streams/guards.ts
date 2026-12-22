@@ -195,11 +195,18 @@ export function getFeatureFlagRequesterId(req: Request): string {
 }
 
 /**
- * Middleware to enforce stream visibility based on JWT roles and addresses.
- * Operators bypass scoping; everyone else has their address attached as
- * `req.callerAddress` for downstream authorization checks.
+ * Middleware to enforce stream visibility based on principal type, JWT roles,
+ * and addresses.
+ *
+ * API-key principals have no Stellar address and act as server-to-server
+ * operators (bypassing per-address scoping). JWT operators also bypass
+ * scoping; all other JWT callers have their address attached as
+ * `req.callerAddress` for downstream ownership checks.
  */
 export function enforceStreamScope(req: Request, res: Response, next: NextFunction): void {
+  if (req.principal?.kind === 'api_key') {
+    return next();
+  }
   if (!req.user || req.user.role === 'operator') {
     return next();
   }

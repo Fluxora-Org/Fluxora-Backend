@@ -29,8 +29,10 @@ import { getRuntimeEnv } from './config/runtime-env.js';
  */
 
 import { app } from './app.js';
-import { gracefulShutdown } from './shutdown.js';
+import { addShutdownHook, gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
+import { webhookDispatcher } from './webhooks/service.js';
+import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
 import { checkAdminStatePersistence } from './state/adminState.js';
 import {
   captureStartupEnvSnapshot,
@@ -260,11 +262,28 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
     });
 
     server = app.listen(cfg.port, () => {
+      // Start the transactional webhook outbox only after the HTTP server is
+      // listening and the startup dependency probes (including Postgres) pass.
+      // WebhookDispatcher.start() is idempotent and logs a clear warning when
+      // WEBHOOK_URL or WEBHOOK_SECRET is not configured.
+      webhookDispatcher.start();
       logger.info('server:listening', undefined, {
         port: cfg.port,
         env: cfg.nodeEnv,
       });
 
+      // Start the optional indexer gRPC gateway after the HTTP listener is up.
+      // Register teardown before binding so graceful shutdown also covers the
+      // small window in which the asynchronous bind is still in progress.
+      void startGrpcGatewayIfEnabled((gatewayServer) => {
+        addShutdownHook(() => stopGrpcGatewayServer(gatewayServer));
+      });
+
+      // Indexer startup runs asynchronously after server is listening.
+      // Mark each stage ready as it completes, then mark the service fully ready.
+      indexerService.resumeIncompleteReplay()
+        .then(() => {
+          // Mark pool ready after the app initializes (which happens during require).
       void (async () => {
         // Verify the actual application pool before marking the pool phase ready.
         try {
