@@ -196,7 +196,7 @@ surface is intentionally small:
 | `putPrivacyConsent(consent)` | PUT /api/privacy/consent — **requires Bearer token; caller must own the address or be admin/DPO** |
 | `getPrivacyConsent(address)` | GET /api/privacy/consent/:address — **requires Bearer token; caller must own the address or be admin/DPO** |
 | `queueWebhook(payload)` | POST /internal/webhooks/queue |
-| `getWebhookDelivery(id)` | GET /internal/webhooks/:id |
+| `getWebhookDelivery(id)` | GET /internal/webhooks/deliveries/:id |
 
 ---
 
