@@ -113,6 +113,10 @@ export const serverEnvSchema = {
   WS_RECONNECT_LIMIT: integerEnv('WS_RECONNECT_LIMIT', 1, 100_000).default(20),
   /** Sliding window for WS reconnect limiting, in ms. @default 60000 */
   WS_RECONNECT_WINDOW_MS: integerEnv('WS_RECONNECT_WINDOW_MS', 1, 86_400_000).default(60_000),
+  /** Rejected WebSocket attempts within the abuse window before an IP is banned. @default 5 */
+  WS_ABUSE_THRESHOLD: integerEnv('WS_ABUSE_THRESHOLD', 1).default(5),
+  /** Duration of a WebSocket abuse ban, in seconds (max 30 days). @default 3600 */
+  WS_BAN_TTL_S: integerEnv('WS_BAN_TTL_S', 1, 86400 * 30).default(3600),
 
   /** SSE connections allowed per client IP. @default 10 */
   SSE_MAX_CONNECTIONS_PER_IP: integerEnv('SSE_MAX_CONNECTIONS_PER_IP', 1, 100_000).default(10),
@@ -140,6 +144,14 @@ export const serverEnvSchema = {
   ),
   /** Milliseconds to wait for each SSE connection to drain during shutdown before force-closing. @default 30000 */
   SSE_DRAIN_TIMEOUT_MS: integerEnv('SSE_DRAIN_TIMEOUT_MS', 1_000, 60_000).default(30_000),
+  /**
+   * Milliseconds `gracefulShutdown` waits for in-flight HTTP requests to drain
+   * before force-closing the listener. Align it with the orchestrator's grace
+   * period (e.g. Kubernetes `terminationGracePeriodSeconds`) and leave headroom
+   * for the teardown hooks that run after the drain.
+   * @default 30000
+   */
+  SHUTDOWN_TIMEOUT_MS: integerEnv('SHUTDOWN_TIMEOUT_MS', 1_000, 300_000).default(30_000),
 
   /** Run the chain-indexing loop inside this process. @default false */
   INDEXER_ENABLED: booleanEnv().default(false),
