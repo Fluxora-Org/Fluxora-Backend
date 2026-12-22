@@ -181,8 +181,28 @@ describe.skipIf(!isLiveDb)('Postgres Logical Replication (Live DB Integration Te
       [CONTRACT_EVENTS_PUBLICATION_NAME],
     );
 
-    expect(res.rows).toHaveLength(1);
-    expect(res.rows[0]?.tablename).toBe('contract_events');
+    // PostgreSQL 15 expands a publication on a partitioned table into its
+    // partitions inside pg_publication_tables, so the publication lists the
+    // parent plus every contract_events child partition. Assert the parent is
+    // present and every other published relation is a contract_events
+    // partition, not a sensitive table.
+    const names = res.rows.map((row) => row.tablename);
+    expect(names.length).toBeGreaterThan(0);
+
+    const partitions = await client.query<{ relname: string }>(
+      `SELECT c.relname
+       FROM pg_inherits i
+       JOIN pg_class c ON c.oid = i.inhrelid
+       WHERE i.inhparent = 'contract_events'::regclass`,
+    );
+    const allowed = new Set(['contract_events', ...partitions.rows.map((row) => row.relname)]);
+    for (const name of names) {
+      expect(allowed.has(name), `unexpected relation published: ${name}`).toBe(true);
+    }
+    expect(names.some((name) => name.startsWith('contract_events'))).toBe(true);
+    expect(names).not.toContain('streams');
+    expect(names).not.toContain('api_keys');
+    expect(names).not.toContain('webhook_outbox');
   });
 
   it('verifies rollback and re-apply of the logical replication migration', async () => {

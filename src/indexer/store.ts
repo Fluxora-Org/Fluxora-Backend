@@ -32,9 +32,9 @@ export function rowToStreamEventRecord(
   const toIsoString = (column: string): string => r.requireDate(column).toISOString();
 
   return {
-    eventId: r.requireString('vent_id'),
+    eventId: r.requireString('event_id'),
     ledger: r.requireInt('ledger', { min: 0 }),
-    ledgerHash: r.optionalString('vent_id'),
+    ledgerHash: r.optionalString('ledger_hash'),
     contractId: r.requireString('contract_id'),
     topic: r.requireString('topic'),
     txHash: r.requireString('tx_hash'),
@@ -302,39 +302,100 @@ export class PostgresContractEventStore implements ContractEventStore {
    * @returns List of successfully inserted and duplicate event IDs.
    */
   async insertMany(events: ContractEventRecord[]): Promise<InsertContractEventsResult> {
-    const insertedEventIds: string[] = [];
-    const duplicateEventIds: string[] = [];
-    for (const event of events) {
-      const result = await this.client.query(
-        `INSERT INTO ${this.tableName} (event_id, ledger, ledger_hash, contract_id, topic, tx_hash, tx_index, operation_index, event_index, payload, happened_at, ingested_at)
-         VALUES ($1, $2, $3, $4, $5, $4, $6, $7, $8, $9, $10, COALESCE($11, now()))
-         ON CONFLICT (event_id) DO NOTHING
-         RETURNING event_id`,
-        [
-          event.eventId,
-          event.ledger,
-          event.ledgerHash,
-          event.contractId,
-          event.topic,
-          event.txIndex,
-          event.operationIndex,
-          event.eventIndex,
-          JSON.stringify(event.payload),
-          event.happenedAt,
-          event.ingestedAt ?? null,
-        ],
-      );
-      if (result.rows.length > 0) {
-        insertedEventIds.push(event.eventId);
-      } else {
-        duplicateEventIds.push(event.eventId);
-      }
+    if (events.length === 0) {
+      return { insertedEventIds: [], duplicateEventIds: [] };
     }
+
+    const values: unknown[] = [];
+    let placeholderOffset = 1;
+    const placeholders = events.map((event) => {
+      values.push(
+        event.eventId,
+        event.ledger,
+        event.contractId,
+        event.topic,
+        event.txHash,
+        event.txIndex,
+        event.operationIndex,
+        event.eventIndex,
+        JSON.stringify(event.payload),
+        event.happenedAt,
+        event.ledgerHash,
+        event.ingestedAt ?? null,
+      );
+
+      const basePlaceholders = [
+        `$${placeholderOffset}::text`,
+        `$${placeholderOffset + 1}::integer`,
+        `$${placeholderOffset + 2}::text`,
+        `$${placeholderOffset + 3}::text`,
+        `$${placeholderOffset + 4}::text`,
+        `$${placeholderOffset + 5}::integer`,
+        `$${placeholderOffset + 6}::integer`,
+        `$${placeholderOffset + 7}::integer`,
+        `$${placeholderOffset + 8}::jsonb`,
+        `$${placeholderOffset + 9}::timestamptz`,
+        `$${placeholderOffset + 10}::text`,
+        `$${placeholderOffset + 11}::timestamptz`,
+      ];
+
+      placeholderOffset += 12;
+
+      return `(${basePlaceholders.join(', ')})`;
+    });
+
+    // contract_events is range-partitioned by happened_at, so its primary key
+    // cannot provide a globally unique event_id constraint. Claim the event ID
+    // in the non-partitioned table first. The claim and canonical row insert
+    // are one statement, so concurrent workers have exactly one winner and a
+    // rolled-back transaction releases the claim automatically.
+    const sql = `
+      WITH input (
+        event_id, ledger, contract_id, topic, tx_hash,
+        tx_index, operation_index, event_index, payload,
+        happened_at, ledger_hash, ingested_at
+      ) AS (
+        VALUES ${placeholders.join(', ')}
+      ), claimed AS (
+        INSERT INTO contract_event_dedup (event_id, happened_at)
+        SELECT event_id, happened_at FROM input
+        ON CONFLICT (event_id) DO NOTHING
+        RETURNING event_id
+      )
+      INSERT INTO ${this.tableName} (
+        event_id, ledger, contract_id, topic, tx_hash,
+        tx_index, operation_index, event_index, payload, happened_at, ledger_hash, ingested_at
+      )
+      SELECT i.event_id, i.ledger, i.contract_id, i.topic, i.tx_hash,
+             i.tx_index, i.operation_index, i.event_index, i.payload,
+             i.happened_at, i.ledger_hash, COALESCE(i.ingested_at, now())
+        FROM input i
+        INNER JOIN claimed c ON c.event_id = i.event_id
+      ON CONFLICT (happened_at, event_id) DO NOTHING
+      RETURNING event_id
+    `;
+
+    const result = await this.client.query<{ event_id: string }>(sql, values);
+    const insertedEventIds = result.rows.map((r) => r.event_id);
+    const inserted = new Set(insertedEventIds);
+    const duplicateEventIds = events
+      .map((e) => e.eventId)
+      .filter((id) => !inserted.has(id));
+
     return { insertedEventIds, duplicateEventIds };
   }
 
   async rollbackBeforeLedger(ledger: number): Promise<void> {
-    await this.client.query(`DELETE FROM ${this.tableName} WHERE ledger >= $1`, [ledger]);
+    await this.client.query(`
+      WITH removed AS (
+        DELETE FROM ${this.tableName}
+         WHERE ledger >= $1
+         RETURNING event_id
+      )
+      DELETE FROM contract_event_dedup d
+       USING removed r
+       WHERE d.event_id = r.event_id
+    `, [ledger]);
   }
 
   async getLedgerHash(ledger: number): Promise<string | null> {

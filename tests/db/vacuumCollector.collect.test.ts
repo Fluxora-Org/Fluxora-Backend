@@ -34,6 +34,7 @@ import {
   pgVacuumRowsRejectedTotal,
 } from '../../src/metrics/vacuumCollector.js';
 import { registry } from '../../src/metrics.js';
+import { ensurePartitionCoverage } from '../../src/jobs/partitionMaintenance.js';
 
 const DATABASE_URL = process.env['DATABASE_URL'];
 const isLiveDb = Boolean(DATABASE_URL);
@@ -69,7 +70,7 @@ export function buildRollupSql(): string {
       t.root_table AS table_name,
       SUM(s.n_dead_tup) AS n_dead_tup,
       SUM(s.n_live_tup) AS n_live_tup,
-      MAX(s.last_autovacuum) AS last_autovacuum
+      MAX(GREATEST(s.last_autovacuum, s.last_vacuum)) AS last_autovacuum
     FROM tables t
     JOIN pg_stat_user_tables s ON s.relid = t.oid
     GROUP BY t.root_table
@@ -93,11 +94,11 @@ describe('collectVacuumMetrics — recursive CTE contract structure', () => {
     expect(sql).toContain('root_table AS table_name');
   });
 
-  it('sums n_dead_tup and n_live_tup, and takes MAX of last_autovacuum across children', () => {
+  it('sums n_dead_tup and n_live_tup, and takes MAX of last_autovacuum/last_vacuum across children', () => {
     const sql = buildRollupSql();
     expect(sql).toContain('SUM(s.n_dead_tup)');
     expect(sql).toContain('SUM(s.n_live_tup)');
-    expect(sql).toContain('MAX(s.last_autovacuum)');
+    expect(sql).toContain('MAX(GREATEST(s.last_autovacuum, s.last_vacuum))');
   });
 
   it('joins pg_stat_user_tables with s.relid = t.oid so each child contributes to the parent aggregate', () => {
@@ -157,7 +158,12 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
 
   beforeAll(async () => {
     try {
-      pool = new pg.Pool({ connectionString: DATABASE_URL, max: 2 });
+      // Use one dedicated connection for all writes and reads in this suite so
+      // the backend-local statistics flushed by pg_stat_force_next_flush()
+      // include every statement executed by the test.
+      const dedicated = new pg.Client({ connectionString: DATABASE_URL });
+      await dedicated.connect();
+      pool = dedicated as unknown as pg.Pool;
 
       const probe = await pool.query<{ ok: number }>('SELECT 1 AS ok');
       if (probe.rows[0]?.ok !== 1) throw new Error('probe failed');
@@ -179,12 +185,10 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
       // Ensure two extra monthly test partitions exist.  These month IDs are
       // distinct from y2026m06/07/08 created by tests/db/contractEvents.partitionPruning.test.ts
       // so the rollups stay independent.
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS contract_events_y2026m01 PARTITION OF contract_events
-          FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2026-02-01 00:00:00+00');
-        CREATE TABLE IF NOT EXISTS contract_events_y2026m02 PARTITION OF contract_events
-          FOR VALUES FROM ('2026-02-01 00:00:00+00') TO ('2026-03-01 00:00:00+00');
-      `);
+      await ensurePartitionCoverage(pool, 'contract_events', [
+        '2026-01-15T12:00:00.000Z',
+        '2026-02-15T12:00:00.000Z',
+      ]);
 
       dbAvailable = true;
     } catch {
@@ -280,6 +284,7 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
     if (!dbAvailable || !pool) return;
 
     await cleanupPreviousTestRows();
+    await pool.query('SELECT pg_stat_force_next_flush()');
 
     // Snapshot baseline BEFORE our seed inserts/deletes so we can prove the
     // rollup correctly reflects the per-partition deltas regardless of any
@@ -350,11 +355,12 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
       [p2Dead],
     );
 
-    // ANALYZE so pg_stat_user_tables picks up the post-delete n_dead_tup.
-    // (ANALYZE updates n_dead_tup / n_live_tup without resetting either;
-    // VACUUM clears n_dead_tup to 0.)
+    // Flush the pending tuple counters BEFORE ANALYZE so ANALYZE's manual
+    // estimate does not double-count them, then flush ANALYZE's update.
+    await pool.query('SELECT pg_stat_force_next_flush()');
     await pool.query(`ANALYZE ${TEST_PARTITIONS.jan}`);
     await pool.query(`ANALYZE ${TEST_PARTITIONS.feb}`);
+    await pool.query('SELECT pg_stat_force_next_flush()');
 
     // Sanity check the deltas against Postgres' own rollup BEFORE invoking
     // collectVacuumMetrics.  Proves the CTE+summation actually works.
@@ -394,6 +400,7 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
     if (!dbAvailable || !pool) return;
 
     await cleanupPreviousTestRows();
+    await pool.query('SELECT pg_stat_force_next_flush()');
 
     // Vacuum partition 1 first; sleep briefly so partition 2's VACUUM is
     // deterministically MORE recent than partition 1's. This sets up the
@@ -411,14 +418,15 @@ describe.skipIf(!isLiveDb)('collectVacuumMetrics — partition rollup (live DB)'
     await pool.query(`ANALYZE ${TEST_PARTITIONS.feb}`);
 
     await pool.query(`SELECT pg_sleep(0.2)`);
+    await pool.query('SELECT pg_stat_force_next_flush()');
 
     // Read both partition timestamps directly to establish p1 < p2.
     const p1Res = await pool.query<{ last_autovacuum: Date | null }>(
-      `SELECT last_autovacuum FROM pg_stat_user_tables
+      `SELECT GREATEST(last_autovacuum, last_vacuum) AS last_autovacuum FROM pg_stat_user_tables
        WHERE relid = '${TEST_PARTITIONS.jan}'::regclass`,
     );
     const p2Res = await pool.query<{ last_autovacuum: Date | null }>(
-      `SELECT last_autovacuum FROM pg_stat_user_tables
+      `SELECT GREATEST(last_autovacuum, last_vacuum) AS last_autovacuum FROM pg_stat_user_tables
        WHERE relid = '${TEST_PARTITIONS.feb}'::regclass`,
     );
 

@@ -32,18 +32,18 @@ const hasExplicitDatabaseUrl = Boolean(DATABASE_URL && DATABASE_URL !== OFFLINE_
 /** Definition of hot-path queries and their expected indexes. */
 export const HOT_PATH_QUERIES = [
   {
-    label: 'contract-scoped event query (idx_streams_contract_event)',
+    label: 'stream lookup by event identity (idx_streams_unique_event)',
     table: 'streams',
-    sql: `SELECT * FROM streams WHERE contract_id = $1 ORDER BY event_index ASC LIMIT $2`,
-    params: ['contract-seed', 50],
-    expectedIndex: 'idx_streams_contract_event',
+    sql: `SELECT * FROM streams WHERE transaction_hash = $1 AND event_index = $2`,
+    params: ['0'.repeat(63) + '1', 1],
+    expectedIndex: 'idx_streams_unique_event',
   },
   {
-    label: 'webhook outbox dispatcher batch fetch (webhook_outbox_dispatch_idx)',
-    table: 'webhook_outbox',
-    sql: `SELECT * FROM webhook_outbox WHERE status = 'pending' AND scheduled_at <= NOW() ORDER BY scheduled_at ASC LIMIT $1`,
+    label: 'webhook outbox ready batch fetch (idx_webhook_outbox_items_ready)',
+    table: 'webhook_outbox_items',
+    sql: `SELECT * FROM webhook_outbox_items WHERE status = 'pending' AND scheduled_for <= NOW() ORDER BY scheduled_for ASC, priority ASC LIMIT $1`,
     params: [50],
-    expectedIndex: 'webhook_outbox_dispatch_idx',
+    expectedIndex: 'idx_webhook_outbox_items_ready',
   },
   {
     label: 'status cursor pagination (idx_streams_status_id)',
@@ -67,11 +67,11 @@ export const HOT_PATH_QUERIES = [
     expectedIndex: 'idx_streams_contract_id',
   },
   {
-    label: 'status offset pagination (idx_streams_created_at_desc)',
+    label: 'status offset pagination (idx_streams_status_created_at_desc)',
     table: 'streams',
     sql: `SELECT * FROM streams WHERE status = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`,
     params: ['paused', 20, 10],
-    expectedIndex: 'idx_streams_created_at_desc',
+    expectedIndex: 'idx_streams_status_created_at_desc',
   },
 ] as const;
 
@@ -213,14 +213,16 @@ describe.skipIf(!hasExplicitDatabaseUrl)('Hot-Path Query Indexes — Live DB Int
 
     // Verify tables exist
     const tablesCheck = await client.query<{ tablename: string }>(
-      `SELECT tablename FROM pg_tables WHERE tablename IN ('streams', 'webhook_outbox')`,
+      `SELECT tablename FROM pg_tables WHERE tablename IN ('streams', 'webhook_outbox_items')`,
     );
     const foundTables = new Set(tablesCheck.rows.map((r) => r.tablename));
-    if (!foundTables.has('streams') || !foundTables.has('webhook_outbox')) {
-      throw new Error('Required tables (streams, webhook_outbox) not found — run migrations first');
+    if (!foundTables.has('streams') || !foundTables.has('webhook_outbox_items')) {
+      throw new Error('Required tables (streams, webhook_outbox_items) not found — run migrations first');
     }
 
-    // Seed representative data volume for streams (300 rows)
+    // Seed representative data volume for streams (300 rows). Transaction hash
+    // and event index are unique per row so the (transaction_hash, event_index)
+    // idempotency constraint is satisfied.
     await client.query(`
       INSERT INTO streams (
         id, sender_address, recipient_address, amount, remaining_amount,
@@ -232,29 +234,42 @@ describe.skipIf(!hasExplicitDatabaseUrl)('Hot-Path Query Indexes — Live DB Int
         'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZCP2J7F1NRQKQOHP3OGN',
         '100', '100', '1', 1700000000,
         CASE WHEN g <= 50 THEN 'paused' ELSE 'active' END,
-        'contract-seed',
-        repeat('a', 64),
-        g % 10
-      FROM generate_series(1, 300) g
+        CASE WHEN g <= 100 THEN 'contract-seed' ELSE 'contract-other' END,
+        lpad(g::text, 64, '0'),
+        g
+      FROM generate_series(1, 5000) g
       ON CONFLICT (id) DO NOTHING
     `);
 
-    // Seed representative data volume for webhook_outbox (300 rows)
+    // Seed representative data volume for the real webhook outbox queue table
+    // (webhook_outbox_items). Mix statuses so the partial pending index is
+    // selective, and schedule the pending rows in the past.
     await client.query(`
-      INSERT INTO webhook_outbox (id, status, scheduled_at, payload, created_at)
+      INSERT INTO webhook_outbox_items (
+        id, delivery_id, event_id, event_type, endpoint_url, payload, secret,
+        priority, created_at, scheduled_for, attempts, max_attempts, status
+      )
       SELECT
-        gen_random_uuid(),
-        'pending',
-        NOW() - (g || ' seconds')::interval,
+        'hot-wh-' || g::text,
+        'hot-delivery-' || g::text,
+        'hot-event-' || g::text,
+        'stream.created',
+        'https://example.com/webhook',
         '{}',
-        NOW()
-      FROM generate_series(1, 300) g
-      ON CONFLICT DO NOTHING
+        'test-secret',
+        'normal',
+        NOW(),
+        NOW() - (g || ' seconds')::interval,
+        0,
+        5,
+        CASE WHEN g <= 500 THEN 'pending' ELSE 'delivered' END
+      FROM generate_series(1, 2000) g
+      ON CONFLICT (id) DO NOTHING
     `);
 
     // Run ANALYZE to update statistics so the query planner makes realistic choices
     await client.query('ANALYZE streams');
-    await client.query('ANALYZE webhook_outbox');
+    await client.query('ANALYZE webhook_outbox_items');
   });
 
   afterAll(async () => {
@@ -283,7 +298,7 @@ describe.skipIf(!hasExplicitDatabaseUrl)('Hot-Path Query Indexes — Live DB Int
 
   it('identifies and verifies all hot-path indexes are installed and tracked in pg_stat_user_indexes', async () => {
     const result = await client.query<{ indexname: string; idx_scan: string }>(
-      `SELECT indexname, idx_scan FROM pg_stat_user_indexes WHERE tablename IN ('streams', 'webhook_outbox')`,
+      `SELECT indexrelname AS indexname, idx_scan FROM pg_stat_user_indexes WHERE relname IN ('streams', 'webhook_outbox_items')`,
     );
 
     const statsMap = new Map<string, number>();
@@ -293,12 +308,12 @@ describe.skipIf(!hasExplicitDatabaseUrl)('Hot-Path Query Indexes — Live DB Int
 
     // Verify key indexes exist and have recorded scans after our test queries
     const expectedIndexes = [
-      'idx_streams_contract_event',
-      'webhook_outbox_dispatch_idx',
+      'idx_streams_unique_event',
+      'idx_webhook_outbox_items_ready',
       'idx_streams_status_id',
       'idx_streams_sender_id',
       'idx_streams_contract_id',
-      'idx_streams_created_at_desc',
+      'idx_streams_status_created_at_desc',
     ];
 
     for (const idxName of expectedIndexes) {
