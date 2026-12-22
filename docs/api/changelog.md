@@ -101,6 +101,12 @@ when the header is omitted; every accepted response echoes the resolved version 
   resolve to `v1`; header is case-insensitive) is unchanged. `GET /health/deployment` now requires
   an admin Bearer token (`ADMIN_API_KEY` via `requireAdminAuth`) and returns `401` for anonymous
   requests; `/health`, `/health/ready`, and `/health/live` remain public.
+  resolve to `v1`; header is case-insensitive) is unchanged. All application error responses now use
+  `{ success: false, error: { code, message, details?, requestId? } }`, including webhook-management
+  validation, retired routes, startup readiness, stream-scope failures, and privacy-erasure validation.
+  The `ENDPOINT_RETIRED` code is now registered; retired-route migration links are exposed as
+  `error.details.link`, and startup `phase` and timestamp are retained in `error.details`. `/health*`
+  endpoints retain their probe-specific bodies and are the documented exception.
 
 ### Deprecated
 

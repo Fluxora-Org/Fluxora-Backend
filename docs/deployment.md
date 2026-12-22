@@ -23,6 +23,9 @@ After the probes pass, startup runs `checkPendingMigrations()` before binding th
 ## Deployment parity report (`GET /health/deployment`)
 
 `GET /health/deployment` returns the staging-to-production deployment checklist report (configured auth, Redis, workers, indexer freshness, and live dependency health). Because this report exposes operational configuration and triggers a full dependency check, it is gated by `requireAdminAuth` and requires an `Authorization: Bearer <ADMIN_API_KEY>` header. Anonymous requests receive `401 Unauthorized` without running dependency probes. The liveness and readiness probe endpoints (`/health`, `/health/ready`, and `/health/live`) remain public.
+## Health probe response shapes
+
+The `/health*` endpoints are an intentional exception to the app-wide HTTP `ErrorEnvelope` contract. Their health, liveness, and readiness bodies retain their probe-specific fields so Kubernetes, load balancers, and monitoring clients can consume operational status directly; this exception does not apply to the application-wide startup readiness guard on other routes.
 
 # Canary Routing Deployment
 

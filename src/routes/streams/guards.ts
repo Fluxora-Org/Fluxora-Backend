@@ -27,6 +27,7 @@ import { StatusConflictError } from '../../db/repositories/streamRepository.js';
 import type { ApiCreateStreamInput } from '../../db/repositories/streamApiQueries.js';
 import { CreateStreamSchema, parseBody, formatZodIssues } from '../../validation/schemas.js';
 import type { ApiStreamStatus } from '../../streams/status.js';
+import { errorResponse } from '../../utils/response.js';
 
 const AMOUNT_FIELDS = ['depositAmount', 'ratePerSecond'] as const;
 
@@ -214,7 +215,7 @@ export function enforceStreamScope(req: Request, res: Response, next: NextFuncti
   const callerAddress = req.user.address as string | undefined;
   if (!callerAddress) {
     // Should not happen if authenticate middleware is working, but safe fail.
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Caller address missing' } });
+    res.status(500).json(errorResponse('INTERNAL_ERROR', 'Caller address missing', undefined, req.correlationId));
     return;
   }
 

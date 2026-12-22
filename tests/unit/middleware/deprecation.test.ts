@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { createDeprecationMiddleware, deprecate, retiredRoute } from '../../../src/middleware/deprecation.js';
 import { logger } from '../../../src/lib/logger.js';
 import { deprecatedRouteHitsTotal } from '../../../src/metrics.js';
+import { isErrorEnvelope, type ErrorEnvelope } from '../../../src/utils/response.js';
 
 function mockRequest(path: string, method = 'GET'): Request {
   return {
@@ -193,7 +194,10 @@ describe('retiredRoute', () => {
 
     handler(req, res, mockNext());
 
-    expect((res.jsonBody as { error: string }).error).toBe('ENDPOINT_RETIRED');
+    const body = res.jsonBody as ErrorEnvelope;
+    expect(isErrorEnvelope(body)).toBe(true);
+    expect(body.error.code).toBe('ENDPOINT_RETIRED');
+    expect(body.error.requestId).toBe('test-correlation-id');
   });
 
   it('sets a Link header when a migration URL is provided', () => {
@@ -209,7 +213,9 @@ describe('retiredRoute', () => {
     expect(res.headers.get('Link')).toBe(
       '</docs/api/deprecation-policy.md#current-deprecations>; rel="deprecation"',
     );
-    expect((res.jsonBody as { link: string }).link).toBe(
+    const body = res.jsonBody as ErrorEnvelope;
+    expect(isErrorEnvelope(body)).toBe(true);
+    expect((body.error.details as { link: string }).link).toBe(
       '/docs/api/deprecation-policy.md#current-deprecations',
     );
   });

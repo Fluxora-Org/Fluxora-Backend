@@ -580,6 +580,15 @@ export function createApp(options: AppOptions = {}): FluxoraApp {
   app.use('/internal/webhooks', protectRouter(webhooksRouter));
   app.use('/api/audit', protectRouter(auditRouter));
   app.use('/api/privacy', csrfMiddleware, protectRouter(privacyRouter));
+  app.use(
+    '/api/privacy',
+    protectRouter(privacyRouter, {
+      // The erasure route performs its own API-key/JWT admin check and the
+      // router returns 405 for unsupported methods. Let those checks run
+      // before the generic optional-JWT middleware can reject an API key.
+      skipAuthentication: (req) => /^\/erasure\/[^/]+\/?$/.test(req.path),
+    }),
+  );
   app.use('/admin/dlq', protectRouter(dlqRouter));
   app.use('/api/rate-limits', csrfMiddleware, protectRouter(createRateLimitsRouter(rateLimiter, { defaults: getRateLimitConfig(env) })));
 
