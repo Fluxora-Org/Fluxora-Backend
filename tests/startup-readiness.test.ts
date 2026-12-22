@@ -41,19 +41,26 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createApp } from '../src/app.js';
+import { probeStartupDependencies, HealthCheckManager } from '../src/config/health.js';
 import {
   _resetReadinessState,
   _setPhase,
   isReady,
   getPhase,
+  getDegradedReason,
+  getReadinessSnapshot,
   markDependenciesReady,
   markPoolReady,
+  markPoolDegraded,
   markRedisReady,
+  markRedisDegraded,
   markIndexerReady,
+  markIndexerDegraded,
   markReady,
   markShuttingDown,
   onReadyChanged,
   offReadyChanged,
+  createDegradedDependencyChecker,
 } from '../src/startup/readiness.js';
 
 describe('Startup Readiness', () => {
@@ -385,6 +392,120 @@ describe('Startup Readiness', () => {
       const res = await request(app).get('/');
       expect(res.status).toBe(200);
       expect(res.body.data.name).toBe('Fluxora API');
+    });
+  });
+
+  describe('Dependency-driven readiness', () => {
+    it('returns per-probe ok flags from probeStartupDependencies', async () => {
+      const results = await probeStartupDependencies({
+        probes: [
+          { name: 'postgres', tier: 'hard', probe: async () => undefined },
+          {
+            name: 'redis',
+            tier: 'soft',
+            probe: async () => {
+              throw new Error('ECONNREFUSED');
+            },
+          },
+        ],
+        budgetMs: 20,
+        baseRetryMs: 1,
+        maxRetryMs: 2,
+      });
+
+      expect(results.find((r) => r.name === 'postgres')).toMatchObject({
+        ok: true,
+        outcome: 'success',
+      });
+      expect(results.find((r) => r.name === 'redis')).toMatchObject({
+        ok: false,
+        outcome: 'degraded',
+      });
+    });
+
+    it('does not mark Redis ready when its probe failed, while keeping soft degradation non-blocking', () => {
+      markDependenciesReady();
+      markPoolReady();
+      markRedisDegraded('ECONNREFUSED');
+
+      expect(getPhase()).not.toBe('REDIS_READY');
+      expect(getReadinessSnapshot()).toMatchObject({
+        degraded: true,
+        degradedReasons: { redis: 'ECONNREFUSED' },
+      });
+
+      markIndexerReady();
+      markReady();
+
+      expect(isReady()).toBe(true);
+      expect(getDegradedReason('redis')).toBe('ECONNREFUSED');
+    });
+
+    it('keeps the service not ready when the database pool check fails', () => {
+      markDependenciesReady();
+      markPoolDegraded('pool SELECT 1 failed');
+
+      expect(isReady()).toBe(false);
+      expect(getDegradedReason('pool')).toBe('pool SELECT 1 failed');
+    });
+
+    it('reports indexer degraded through /health/ready when replay resume fails', async () => {
+      markDependenciesReady();
+      markPoolReady();
+      markRedisReady();
+      markIndexerDegraded('replay resume failed: connection lost');
+
+      expect(getPhase()).not.toBe('INDEXER_READY');
+      expect(getDegradedReason('indexer')).toBe(
+        'replay resume failed: connection lost',
+      );
+
+      markReady();
+      const manager = new HealthCheckManager();
+      manager.registerChecker({
+        name: 'postgres',
+        async check() {
+          return { latency: 0 };
+        },
+      });
+      manager.registerChecker(createDegradedDependencyChecker('indexer'));
+      app.locals.healthManager = manager;
+
+      const res = await request(app).get('/health/ready');
+      expect(res.status).toBe(503);
+      expect(res.body.status).toBe('degraded');
+      expect(res.body.dependencies).toMatchObject({
+        postgres: 'healthy',
+        indexer: 'degraded',
+      });
+    });
+
+    it('reports soft Redis degradation without blocking readiness', async () => {
+      markDependenciesReady();
+      markPoolReady();
+      markRedisDegraded('ECONNREFUSED');
+      markIndexerReady();
+      markReady();
+
+      const manager = new HealthCheckManager();
+      manager.registerChecker({
+        name: 'postgres',
+        async check() {
+          return { latency: 0 };
+        },
+      });
+      manager.registerChecker(
+        createDegradedDependencyChecker('redis', { blocking: false }),
+      );
+      app.locals.healthManager = manager;
+
+      const res = await request(app).get('/health/ready');
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('degraded');
+      expect(res.body.dependencies).toMatchObject({
+        postgres: 'healthy',
+        redis: 'degraded',
+      });
     });
   });
 });

@@ -7,6 +7,9 @@ import { isRevoked } from '../redis/jwtRevocationStore.js';
 import { authJwtVerifyDurationSeconds } from '../metrics/businessMetrics.js';
 import { getApiKeyFromRequest, findRecordByRawKey } from '../lib/apiKey.js';
 import { errorResponse } from '../utils/response.js';
+import { Permission } from './permissions.js';
+
+export { Permission };
 
 
 /**
@@ -57,21 +60,6 @@ export async function authenticateApiKey(req: Request, res: Response, next: Next
     );
     return;
   }
-}
-
-export enum Permission {
-  STREAMS_READ = 'streams:read',
-  STREAMS_WRITE = 'streams:write',
-  ADMIN_PAUSE = 'admin:pause',
-  ADMIN_REINDEX = 'admin:reindex',
-  INDEXER_REPLAY = 'indexer:replay',
-  DLQ_LIST = 'dlq:list',
-  DLQ_READ = 'dlq:read',
-  DLQ_REPLAY = 'dlq:replay',
-  DLQ_DELETE = 'dlq:delete',
-  DLQ_CONSUMER_RESUME = 'dlq:consumer:resume',
-  AUDIT_READ = 'audit:read',
-  AUDIT_WRITE = 'audit:write',
 }
 
 export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
@@ -162,6 +150,19 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
   }
 }
 
+export type Principal =
+  | {
+      kind: 'jwt';
+      address: string;
+      role: string;
+      permissions: Permission[];
+    }
+  | {
+      kind: 'api_key';
+      keyId: string;
+      scopes: string[];
+    };
+
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const requestId = req.id ?? req.correlationId;
   if (!req.user) {
@@ -203,23 +204,71 @@ export function requirePermission(permission: Permission) {
   };
 }
 
+export function requirePrincipal(req: Request, res: Response, next: NextFunction): void {
+  const requestId = req.id ?? req.correlationId;
+  const hasJwt = req.user !== undefined;
+  const hasApiKey = req.keyId !== undefined;
+
+  if (hasJwt && hasApiKey) {
+    warn('Ambiguous credentials: both JWT and API key presented', { path: req.path, requestId });
+    res.status(400).json({
+      success: false,
+      error: {
+        code: ApiErrorCode.AMBIGUOUS_CREDENTIALS,
+        message: 'Provide either a Bearer JWT or an X-API-Key header, not both',
+        requestId,
+      },
+    });
+    return;
+  }
+
+  if (!hasJwt && !hasApiKey) {
+    warn('Anonymous access denied to protected route', { path: req.path, requestId });
+    res.status(401).json({
+      success: false,
+      error: {
+        code: ApiErrorCode.UNAUTHORIZED,
+        message: 'Authentication required to access this resource',
+        requestId,
+      },
+    });
+    return;
+  }
+
+  if (hasJwt) {
+    req.principal = {
+      kind: 'jwt',
+      address: req.user!.address,
+      role: req.user!.role,
+      permissions: ((req.user as any).permissions ?? []) as Permission[],
+    };
+  } else {
+    req.principal = {
+      kind: 'api_key',
+      keyId: req.keyId!,
+      scopes: req.keyScopes ?? [],
+    };
+  }
+
+  next();
+}
+
 export function requireScope(...requiredScopes: string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const requestId = req.id ?? req.correlationId;
-    const isApiKeyAuth = req.keyId !== undefined;
-    const isJwtAuth = req.user !== undefined;
-    if (!isApiKeyAuth && !isJwtAuth) {
+    let scopes: string[];
+    if (req.principal) {
+      scopes = req.principal.kind === 'api_key' ? req.principal.scopes : req.principal.permissions;
+    } else if (req.keyId !== undefined) {
+      scopes = req.keyScopes ?? [];
+    } else if (req.user !== undefined) {
+      scopes = (req.user as any).permissions ?? [];
+    } else {
       warn('Scope check failed: no authenticated principal', { path: req.path, requestId });
       res.status(401).json(
         errorResponse(ApiErrorCode.UNAUTHORIZED, 'Authentication required to access this resource', undefined, requestId)
       );
       return;
-    }
-    let scopes: string[] = [];
-    if (isApiKeyAuth) {
-      scopes = req.keyScopes ?? [];
-    } else if (isJwtAuth) {
-      scopes = (req.user as any).permissions ?? [];
     }
     if (!Array.isArray(scopes) || scopes.length === 0) {
       warn('Scope check failed: no scopes found on principal', { path: req.path, requestId });

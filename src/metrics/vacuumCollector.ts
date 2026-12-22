@@ -69,7 +69,7 @@ const VACUUM_STATS_SQL = `
     t.root_table AS table_name,
     SUM(s.n_dead_tup) AS n_dead_tup,
     SUM(s.n_live_tup) AS n_live_tup,
-    MAX(s.last_autovacuum) AS last_autovacuum
+    MAX(GREATEST(s.last_autovacuum, s.last_vacuum)) AS last_autovacuum
   FROM tables t
   JOIN pg_stat_user_tables s ON s.relid = t.oid
   GROUP BY t.root_table

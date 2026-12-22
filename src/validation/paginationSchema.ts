@@ -25,10 +25,12 @@
 
 import { z } from 'zod';
 import { API_STREAM_STATUSES } from '../streams/status.js';
+import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from './stellarAddress.js';
 
 export const DEFAULT_PAGE_LIMIT = 20;
 export const MAX_PAGE_LIMIT     = 100;
 export const MIN_PAGE_LIMIT     = 1;
+export const MAX_CURSOR_LENGTH = 512;
 
 /**
  * The set of valid stream status values accepted by the pagination API.
@@ -47,6 +49,7 @@ export const PaginationSchema = z.object({
   cursor: z
     .string()
     .min(1, 'cursor must be a non-empty string')
+    .max(MAX_CURSOR_LENGTH, `cursor must be at most ${MAX_CURSOR_LENGTH} characters`)
     .optional(),
 
   /**
@@ -70,20 +73,17 @@ export const PaginationSchema = z.object({
   /** Filter by one of the database-backed stream status values. */
   status: z.enum(STREAM_STATUS_VALUES).optional(),
 
-  /**
-   * Filter by sender Stellar address.
-   * Pass-through string — validated by the DB query layer via parameterised
-   * arguments.  No Zod-level format check (G… public key pattern) to keep
-   * the query-param validation fast; malformed addresses simply match zero
-   * rows.
-   */
-  sender: z.string().optional(),
+  /** Filter by sender Stellar account public key. */
+  sender: z
+    .string()
+    .regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX, 'sender must be a valid Stellar public key (G...)')
+    .optional(),
 
-  /**
-   * Filter by recipient Stellar address.
-   * Same pass-through behaviour as `sender`.
-   */
-  recipient: z.string().optional(),
+  /** Filter by recipient Stellar account public key. */
+  recipient: z
+    .string()
+    .regex(STELLAR_ACCOUNT_PUBLIC_KEY_REGEX, 'recipient must be a valid Stellar public key (G...)')
+    .optional(),
 
   /** When 'true', include total count of matching rows in the response. */
   include_total: z.enum(['true', 'false']).optional(),

@@ -54,6 +54,13 @@ export function sanitizeResponses(req: Request, res: Response, next: NextFunctio
       return send(body);
     }
 
+    // Public documentation contains deliberately published Stellar examples.
+    // Masking those examples would make the OpenAPI contract invalid.
+    if (
+      req.method === 'GET' &&
+      (req.path === '/api/privacy/policy' || req.path === '/openapi.json') &&
+      res.statusCode < 400
+    ) {
     // The public policy document describes field rules rather than returning
     // personal data. Keep its published shape intact for clients and auditors.
     if (isPublicPrivacyPolicyRead(req) && res.statusCode < 400) {
@@ -151,6 +158,10 @@ export function safeErrorHandler(
 export function responseSanitizer(req: Request, res: Response, next: NextFunction): void {
   const originalJson = res.json;
   res.json = function(body: Record<string, unknown>) {
+    // OpenAPI examples are public contract data, not user response data.
+    if (req.method === 'GET' && req.path === '/openapi.json' && res.statusCode < 400) {
+      return originalJson.call(this, body);
+    }
     // This public document publishes the field classifications themselves;
     // redacting keys such as `sender`, `ipAddress`, or `authToken` would make
     // the policy unusable. It contains policy metadata, not subject data.

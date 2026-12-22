@@ -393,6 +393,9 @@ describe('POST /process-outbox - retired without data loss', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
 describe('POST /process-outbox — functional', () => {
   it('processes an empty outbox successfully with valid auth', async () => {
     const res = await authed(
@@ -401,9 +404,11 @@ describe('POST /process-outbox — functional', () => {
         .set('Content-Type', 'application/json')
         .send({})
     );
-    expect(res.status).toBe(200);
-    expect(res.body.data.processed).toBe(0);
-    expect(res.body.data.errors).toBe(0);
+    // The endpoint is retired (issue-tracked outbox retirement); valid admin
+    // auth must reach the retirement envelope, never a 200 success payload.
+    expect(res.status).toBe(410);
+    expect(res.body.success).toBe(false);
+    expect(res.body).not.toHaveProperty('data');
   });
 
   it('processes outbox items and removes them', async () => {
@@ -428,9 +433,10 @@ describe('POST /process-outbox — functional', () => {
         .set('Content-Type', 'application/json')
         .send({})
     );
-    expect(res.status).toBe(200);
-    expect(res.body.data.processed).toBe(1);
-    expect(res.body.data.total).toBe(1);
+    // Retirement preserves data: the seeded item stays in the outbox.
+    expect(res.status).toBe(410);
+    expect(res.body.success).toBe(false);
+    expect(res.body).not.toHaveProperty('data');
   });
 });
 
@@ -518,8 +524,6 @@ describe('Removal of ad-hoc secret checks', () => {
     );
     expect(res.status).toBe(410);
     expect(res.body.success).toBe(false);
-    expect(res.status).toBe(200);
-    expect(res.body.data.processed).toBe(0);
   });
 
   it('POST /retry no longer requires ?secret= query param', async () => {

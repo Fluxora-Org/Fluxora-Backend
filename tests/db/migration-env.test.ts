@@ -4,14 +4,21 @@
  */
 import { spawnSync } from 'child_process';
 import { createRequire } from 'module';
+import fs from 'fs';
 import path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import pg from 'pg';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   loadMigrationEnv,
   MigrationEnvError,
   migrationLogger,
 } from '../../src/db/migration-env.js';
-import { checkPendingMigrations, migrate } from '../../src/db/migrate.js';
+import {
+  checkPendingMigrations,
+  getLatestAppliedMigration,
+  migrate,
+  PendingMigrationsError,
+} from '../../src/db/migrate.js';
 
 const DATABASE_URL = 'postgresql://u:p@localhost:5432/x';
 
@@ -134,6 +141,138 @@ describe('migrate() / checkPendingMigrations() without DATABASE_URL', () => {
   it('checkPendingMigrations() fails with a clear MigrationEnvError', async () => {
     delete process.env.DATABASE_URL;
     await expect(checkPendingMigrations()).rejects.toThrowError(MigrationEnvError);
+  });
+});
+
+describe('migration queries', () => {
+  const migrationName = '20261222000000_example';
+  const client = {
+    connect: vi.fn(),
+    query: vi.fn(),
+    end: vi.fn(),
+  };
+
+  beforeEach(() => {
+    client.connect.mockReset().mockResolvedValue(undefined);
+    client.query.mockReset();
+    client.end.mockReset().mockResolvedValue(undefined);
+    vi.spyOn(pg, 'Client').mockImplementation(function () {
+      return client as unknown as pg.Client;
+    });
+    vi.stubEnv('DATABASE_URL', DATABASE_URL);
+    vi.stubEnv('DATABASE_SSL', 'true');
+    vi.stubEnv('DB_CONNECTION_TIMEOUT', '7000');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it.each(['true', 'no-verify', 'false'])(
+    'passes explicit SSL=%s and timeout settings to the latest-migration client',
+    async (ssl) => {
+      const env = loadMigrationEnv({
+        DATABASE_URL,
+        DATABASE_SSL: ssl,
+        DB_CONNECTION_TIMEOUT: '5000',
+      });
+      client.query
+        .mockResolvedValueOnce({ rows: [{ exists: true }] })
+        .mockResolvedValueOnce({ rows: [{ name: migrationName }] });
+
+      await expect(getLatestAppliedMigration(env)).resolves.toBe(migrationName);
+
+      expect(pg.Client).toHaveBeenCalledWith({
+        connectionString: DATABASE_URL,
+        ssl: env.ssl,
+        connectionTimeoutMillis: 5000,
+      });
+      expect(client.query).toHaveBeenNthCalledWith(
+        1,
+        expect.stringMatching(/table_name = \$1\s+AND table_schema = current_schema\(\)/),
+        ['pgmigrations'],
+      );
+      expect(client.query).toHaveBeenNthCalledWith(
+        2,
+        'SELECT name FROM pgmigrations ORDER BY name DESC LIMIT 1',
+      );
+      expect(client.end).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('loads the validated process environment by default and handles a fresh database', async () => {
+    client.query.mockResolvedValueOnce({ rows: [{ exists: false }] });
+
+    await expect(getLatestAppliedMigration()).resolves.toBeNull();
+
+    expect(pg.Client).toHaveBeenCalledWith({
+      connectionString: DATABASE_URL,
+      ssl: { rejectUnauthorized: true },
+      connectionTimeoutMillis: 7000,
+    });
+    expect(client.query).toHaveBeenCalledTimes(1);
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it('returns null for an empty migrations table and omits an unset timeout', async () => {
+    client.query
+      .mockResolvedValueOnce({ rows: [{ exists: true }] })
+      .mockResolvedValueOnce({ rows: [] });
+
+    await expect(getLatestAppliedMigration(loadMigrationEnv({ DATABASE_URL }))).resolves.toBeNull();
+
+    expect(pg.Client).toHaveBeenCalledWith({ connectionString: DATABASE_URL, ssl: false });
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalid default settings before opening a connection', async () => {
+    vi.stubEnv('DATABASE_SSL', 'invalid');
+
+    await expect(getLatestAppliedMigration()).rejects.toThrow(MigrationEnvError);
+
+    expect(pg.Client).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'uses the same client settings and schema check in the startup guard (table exists: %s)',
+    async (exists) => {
+      vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      vi.spyOn(fs, 'readdirSync').mockReturnValue([`${migrationName}.ts`] as never);
+      client.query
+        .mockResolvedValueOnce({ rows: [{ exists }] })
+        .mockResolvedValueOnce({ rows: [{ name: migrationName }] });
+
+      if (exists) {
+        await expect(checkPendingMigrations()).resolves.toBeUndefined();
+      } else {
+        await expect(checkPendingMigrations()).rejects.toMatchObject({
+          name: PendingMigrationsError.name,
+          pending: [migrationName],
+        });
+      }
+
+      expect(pg.Client).toHaveBeenCalledWith({
+        connectionString: DATABASE_URL,
+        ssl: { rejectUnauthorized: true },
+        connectionTimeoutMillis: 7000,
+      });
+      expect(client.query).toHaveBeenNthCalledWith(
+        1,
+        expect.stringMatching(/table_name = \$1\s+AND table_schema = current_schema\(\)/),
+        ['pgmigrations'],
+      );
+      expect(client.query).toHaveBeenCalledTimes(exists ? 2 : 1);
+      expect(client.end).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('closes the latest-migration client when the query fails', async () => {
+    client.query.mockRejectedValueOnce(new Error('query failed'));
+
+    await expect(getLatestAppliedMigration()).rejects.toThrow('query failed');
+
+    expect(client.end).toHaveBeenCalledOnce();
   });
 });
 

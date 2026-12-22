@@ -11,7 +11,6 @@ import {
   serviceUnavailable,
   validationError,
 } from '../../middleware/errorHandler.js';
-import { authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { recordServerTimingPhase } from '../../middleware/serverTiming.js';
 import { isEnabled as isFlagEnabled } from '../../config/featureFlags.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
@@ -28,15 +27,17 @@ import {
   toStreamListPage,
 } from '../../serialization/stream.js';
 import { successResponse } from '../../utils/response.js';
+import { writeChunk } from '../../utils/streamWrite.js';
 import { sendEarlyHints } from '../../utils/earlyHints.js';
 import { parseCursorParam } from '../../utils/opaqueCursor.js';
 import { respondNotModified, setValidatorHeaders } from '../../utils/conditionalGet.js';
 import { debug, info, warn } from '../../lib/logger.js';
 import {
   assertCallerMayList,
-  enforceStreamScope,
+  assertCallerMayRead,
   getFeatureFlagRequesterId,
   rethrowDbError,
+  streamReadAuth,
   withDbErrors,
 } from './guards.js';
 import { isStreamListingHealthy } from './state.js';
@@ -144,33 +145,56 @@ async function exportStreamsHandler(req: Request, res: Response): Promise<void> 
 
   let afterId = resumeFrom ? parseCursorParam(resumeFrom, requestId)?.lastId : undefined;
 
-  res.setHeader('Content-Type', 'application/x-ndjson');
+  // Reject scoped callers before committing the response to the NDJSON format.
+  if (req.callerAddress) {
+    throw forbidden('Scoped users are not authorized to use the full export endpoint');
+  }
+
   res.setHeader('Cache-Control', 'no-store');
 
-  try {
-    if (req.callerAddress) {
-      throw forbidden('Scoped users are not authorized to use the full export endpoint');
-    }
+  let headersConfigured = false;
+  const configureStreamHeaders = (): void => {
+    if (headersConfigured) return;
+    res.setHeader('Content-Type', 'application/x-ndjson');
+    headersConfigured = true;
+  };
 
+  try {
     let pagesFetched = 0;
-    while (pagesFetched < MAX_EXPORT_PAGES) {
-      if (req.closed || req.destroyed) {
+    let clientWritable = true;
+
+    while (pagesFetched < MAX_EXPORT_PAGES && clientWritable) {
+      if (req.closed || req.destroyed || res.destroyed) {
         info('Stream export cancelled by client', { requestId });
         break;
       }
       const page = await fetchExportPage(afterId);
       pagesFetched++;
 
-      for (const line of toExportNdjsonLines(page.streams)) res.write(line);
+      for (const line of toExportNdjsonLines(page.streams)) {
+        configureStreamHeaders();
+        if (!(await writeChunk(res, line))) {
+          clientWritable = false;
+          break;
+        }
+      }
       afterId = page.streams[page.streams.length - 1]?.id ?? afterId;
 
-      if (!page.hasMore) break;
+      if (!clientWritable || !page.hasMore) break;
     }
 
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      // Preserve the NDJSON content type for an empty successful export too.
+      configureStreamHeaders();
+      res.end();
+    }
     info('Stream export completed or bounded', { requestId, pagesFetched });
   } catch (err) {
     warn('Stream export failed', { requestId, error: err instanceof Error ? err.message : String(err) });
+    if (res.headersSent) {
+      res.destroy(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
     rethrowDbError(err);
   }
 }
@@ -219,6 +243,7 @@ async function getStreamHandler(req: Request, res: Response): Promise<void> {
 
   const record = await withDbErrors(() => streamRepository.getById(id));
   if (!record) throw notFound('Stream', id);
+  assertCallerMayRead(req.callerAddress, record);
 
   if (respondNotModified(req, res, record)) return;
 
@@ -245,6 +270,7 @@ async function exportStreamJsonLdHandler(req: Request, res: Response): Promise<v
 
   const record = await withDbErrors(() => streamRepository.getById(id));
   if (!record) throw notFound('Stream', id);
+  assertCallerMayRead(req.callerAddress, record);
 
   if (respondNotModified(req, res, record)) return;
 
@@ -258,9 +284,9 @@ async function exportStreamJsonLdHandler(req: Request, res: Response): Promise<v
 
 export function registerReadRoutes(router: Router): void {
   // Registration order matters: '/export' must precede '/:id'.
-  router.get('/', authenticateApiKey, requireScope('streams:read'), enforceStreamScope, asyncHandler(listStreamsHandler));
-  router.get('/export', authenticateApiKey, requireScope('streams:read'), enforceStreamScope, asyncHandler(exportStreamsHandler));
+  router.get('/', ...streamReadAuth, asyncHandler(listStreamsHandler));
+  router.get('/export', ...streamReadAuth, asyncHandler(exportStreamsHandler));
   router.head('/:id', asyncHandler(headStreamHandler));
-  router.get('/:id', authenticateApiKey, requireScope('streams:read'), asyncHandler(getStreamHandler));
-  router.get('/:id/export.jsonld', authenticateApiKey, requireScope('streams:read'), asyncHandler(exportStreamJsonLdHandler));
+  router.get('/:id', ...streamReadAuth, asyncHandler(getStreamHandler));
+  router.get('/:id/export.jsonld', ...streamReadAuth, asyncHandler(exportStreamJsonLdHandler));
 }
