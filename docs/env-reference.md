@@ -3,7 +3,7 @@
 # Environment Variable Reference
 
 Generated from the composed environment schema (`src/config/env-schema/schema.ts`,
-issue #1519). 167 variables across 11 subsystems.
+issue #1519). 168 variables across 11 subsystems.
 issue #1519). 161 variables across 11 subsystems.
 issue #1519). 161 variables across 11 subsystems.
 issue #1519). 163 variables across 11 subsystems.
@@ -150,6 +150,7 @@ issue #1519). 163 variables across 11 subsystems.
 | `PARTNER_API_TOKEN` | Bearer token partner clients must present when REQUIRE_PARTNER_AUTH is on. | — |
 | `REQUIRE_ADMIN_AUTH` | Require the admin API token on admin endpoints. @default false | `false` |
 | `REQUIRE_PARTNER_AUTH` | Require the partner API token on partner endpoints. @default false | `false` |
+| `SHUTDOWN_TIMEOUT_MS` | Milliseconds `gracefulShutdown` waits for in-flight HTTP requests to drain before force-closing the listener. Align it with the orchestrator's grace period (e.g. Kubernetes `terminationGracePeriodSeconds`) and leave headroom for the teardown hooks that run after the drain. @default 30000 | `30000` |
 | `SSE_DRAIN_TIMEOUT_MS` | Milliseconds to wait for each SSE connection to drain during shutdown before force-closing. @default 30000 | `30000` |
 | `SSE_HEARTBEAT_INTERVAL_MS` | Interval in milliseconds between SSE heartbeat comments per connection. @default 30000 | `30000` |
 | `SSE_MAX_CONNECTION_DURATION_MS` | Max lifetime of one SSE connection in ms. @default 1800000 (30 min) | `1800000` |
