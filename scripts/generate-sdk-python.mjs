@@ -218,8 +218,29 @@ Typed Python client for the Fluxora HTTP API generated directly from \`openapi.y
 - **Zero External Dependencies**: Built strictly using standard Python libraries (\`urllib.request\`, \`json\`, \`dataclasses\`, \`typing\`).
 - **Cursor Pagination**: Native support for server-driven cursor pagination per \`src/validation/paginationSchema.ts\` semantics (\`cursor\`, \`limit\` 1..100, \`status\`, \`sender\`, \`recipient\`, \`include_total\`).
 - **Idempotency Header & Collision Handling**: Built-in support for \`Idempotency-Key\` headers and canonical SHA-256 body hashing per \`src/validation/idempotency.ts\`.
-- **Complete Endpoint Coverage**: Supports streams, webhooks, auth, health monitoring, and internal operational routes.
+- **Stream Status Management**: \`update_stream_status\` transitions streams through the \`active → paused → completed / cancelled\` lifecycle.
+- **Privacy Consent API**: \`get_privacy_policy\`, \`get_privacy_retention\`, \`put_privacy_consent\`, and \`get_privacy_consent\` match the TypeScript SDK's privacy surface exactly.
+- **Complete Endpoint Coverage**: Supports streams, privacy, webhooks, auth, health monitoring, and internal operational routes.
+- **Consistent Return Shapes**: \`get_stream\` and consent calls unwrap envelope data to match the TypeScript SDK, so both SDKs return the same object shapes.
 - **NatSpec / Docstrings**: Full type annotations and Sphinx/Google style docstrings on all methods and models.
+
+## Migration from v0.1.x
+
+### \`get_stream\` return shape changed
+
+v0.1.x returned the full response envelope:
+\`\`\`python
+# v0.1.x
+result = client.get_stream("stream-abc-0")
+stream = result["data"]["stream"]  # manual unwrap needed
+\`\`\`
+
+v0.2.0 unwraps the envelope automatically to match the TypeScript SDK:
+\`\`\`python
+# v0.2.0
+stream = client.get_stream("stream-abc-0")  # returns stream object directly
+print(stream["id"], stream["status"])
+\`\`\`
 
 ## Installation
 
@@ -259,7 +280,11 @@ stream = client.create_stream(
 )
 print(f"Created stream ID: {stream.get('id')}")
 
-# 4. List streams using StreamPaginator for cursor pagination
+# 4. Update stream status
+updated = client.update_stream_status(stream["id"], "paused")
+print(f"Stream status: {updated['status']}")
+
+# 5. List streams using StreamPaginator for cursor pagination
 paginator: StreamPaginator = client.list_streams(limit=20, status="active")
 for page in paginator:
     for stream in page:
@@ -268,6 +293,33 @@ for page in paginator:
 # Alternatively, auto-paginate through individual items
 for stream in client.list_streams(limit=10).auto_paginate():
     print(f"Stream item: {stream.get('id')}")
+\`\`\`
+
+## Privacy Consent API
+
+\`\`\`python
+# Fetch the PII policy document
+policy = client.get_privacy_policy()
+print(policy["piiPolicy"]["summary"])
+
+# Fetch the data retention schedule
+retention = client.get_privacy_retention()
+print(retention["retentionSchedule"])
+
+# Record or update a user's consent preferences
+consent = client.put_privacy_consent(
+    address="GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX",
+    analytics_optout=True,
+    marketing_optout=False,
+    biometric_processing_consent=True,
+)
+print(consent["analytics_optout"])
+
+# Retrieve a user's stored consent record
+consent = client.get_privacy_consent(
+    "GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX"
+)
+print(consent["updated_at"])
 \`\`\`
 
 ## Handling Idempotency Conflicts
@@ -639,7 +691,7 @@ class FluxoraClient:
         self.bearer_token = bearer_token
         self.timeout = timeout
         self.headers: Dict[str, str] = {
-            "User-Agent": "FluxoraPythonSDK/0.1.0",
+            "User-Agent": "FluxoraPythonSDK/0.2.0",
             "Accept": "application/json",
         }
 
@@ -824,8 +876,54 @@ class FluxoraClient:
         )
 
     def get_stream(self, stream_id: str) -> Dict[str, Any]:
-        """GET /api/streams/{streamId} - Get stream details by ID."""
-        return self._request("GET", f"/api/streams/{stream_id}")
+        """
+        GET /api/streams/{streamId} - Get stream details by ID.
+
+        Returns the stream object directly (unwrapped from the response envelope),
+        matching the shape returned by the TypeScript SDK's getStream method.
+
+        .. note::
+            **Breaking change from v0.1.x**: previous versions returned the full
+            ``{ success, data: { stream }, meta }`` envelope. v0.2.0 onwards returns
+            ``data["stream"]`` directly, matching the TypeScript SDK behaviour.
+
+        :param stream_id: The stream identifier.
+        :raises ValidationError: When ``stream_id`` is empty.
+        :raises ApiError: On 404 (not found) or 503.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        res = self._request("GET", f"/api/streams/{stream_id}")
+        return res.get("data", {}).get("stream", res)
+
+    def update_stream_status(
+        self,
+        stream_id: str,
+        new_status: str,
+    ) -> Dict[str, Any]:
+        """
+        PATCH /api/streams/{streamId}/status - Transition a stream to a new lifecycle status.
+
+        :param stream_id: The stream identifier.
+        :param new_status: Target status. Must be one of ``active``, ``paused``,
+            ``completed``, or ``cancelled``.
+        :raises ValidationError: When ``stream_id`` is empty or ``new_status`` is not
+            one of the permitted values.
+        :raises ApiError: On 409 (invalid state transition) or 404.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        allowed = {"active", "paused", "completed", "cancelled"}
+        if new_status not in allowed:
+            raise ValidationError(
+                f"new_status must be one of: {', '.join(sorted(allowed))}"
+            )
+        res = self._request(
+            "PATCH",
+            f"/api/streams/{stream_id}/status",
+            json_data={"status": new_status},
+        )
+        return res.get("data", res)
 
     def poll_stream_events(
         self,
@@ -840,8 +938,82 @@ class FluxoraClient:
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
     def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
-        """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
-        return self._request("DELETE", f"/api/streams/{stream_id}/poll")
+        """DELETE /api/streams/{streamId} - Cancel a stream."""
+        return self._request("DELETE", f"/api/streams/{stream_id}")
+
+    # --- Privacy Endpoints ---
+
+    def get_privacy_policy(self) -> Dict[str, Any]:
+        """
+        GET /api/privacy/policy - Retrieve the PII policy document.
+
+        Returns the full policy document including field classifications, retention
+        schedule, and trust boundaries. The response is returned as-is (no envelope
+        unwrapping) matching the TypeScript SDK behaviour.
+
+        :return: Policy document dict with ``piiPolicy``, ``service``, ``version``,
+            and ``_links`` keys.
+        """
+        return self._request("GET", "/api/privacy/policy")
+
+    def get_privacy_retention(self) -> Dict[str, Any]:
+        """
+        GET /api/privacy/retention - Retrieve the data retention schedule.
+
+        Returns the complete data-retention schedule for every class of persisted data.
+        The response is returned as-is (no envelope unwrapping) matching the TypeScript
+        SDK behaviour.
+
+        :return: Dict with ``retentionSchedule``, ``legalHold``, and ``_links`` keys.
+        """
+        return self._request("GET", "/api/privacy/retention")
+
+    def put_privacy_consent(
+        self,
+        address: str,
+        analytics_optout: bool,
+        marketing_optout: bool,
+        biometric_processing_consent: bool,
+    ) -> Dict[str, Any]:
+        """
+        PUT /api/privacy/consent - Record or update a user's privacy consent.
+
+        The plaintext Stellar address is accepted only at the HTTP boundary; the server
+        converts it to a keyed HMAC and never stores it in plaintext.
+
+        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
+        matching the shape returned by the TypeScript SDK's ``putPrivacyConsent``.
+
+        :param address: Stellar public key identifying the user (G + 55 base32 chars).
+        :param analytics_optout: Whether the user opts out of analytics.
+        :param marketing_optout: Whether the user opts out of marketing.
+        :param biometric_processing_consent: Whether the user consents to biometric processing.
+        :raises ApiError: On 400 (invalid address / body) or 503 (pool exhausted).
+        """
+        body = {
+            "address": address,
+            "analytics_optout": analytics_optout,
+            "marketing_optout": marketing_optout,
+            "biometric_processing_consent": biometric_processing_consent,
+        }
+        res = self._request("PUT", "/api/privacy/consent", json_data=body)
+        return res.get("data", {}).get("consent", res)
+
+    def get_privacy_consent(self, address: str) -> Dict[str, Any]:
+        """
+        GET /api/privacy/consent/{address} - Fetch a user's current consent record.
+
+        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
+        matching the shape returned by the TypeScript SDK's ``getPrivacyConsent``.
+
+        :param address: Stellar public key of the user whose consent record to retrieve.
+        :raises ValidationError: When ``address`` is empty.
+        :raises ApiError: On 400 (invalid address), 404 (not found), or 503 (pool exhausted).
+        """
+        if not address:
+            raise ValidationError("address is required")
+        res = self._request("GET", f"/api/privacy/consent/{address}")
+        return res.get("data", {}).get("consent", res)
 
     # --- Webhook Endpoints ---
 

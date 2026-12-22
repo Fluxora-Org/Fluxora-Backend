@@ -620,6 +620,97 @@ describe('fluxora/client.py', () => {
       expect(content).toContain('def cancel_stream(');
       expect(content).toContain('"DELETE"');
     });
+
+    it('cancel_stream() hits /api/streams/{id} (not /poll)', () => {
+      expect(content).toContain('f"/api/streams/{stream_id}"');
+      // Must NOT hit the /poll sub-path for cancellation
+      expect(content).not.toMatch(/cancel_stream[\s\S]{0,200}\/poll/);
+    });
+
+    it('update_stream_status() → PATCH /api/streams/{id}/status', () => {
+      expect(content).toContain('def update_stream_status(');
+      expect(content).toContain('"PATCH"');
+      expect(content).toContain('f"/api/streams/{stream_id}/status"');
+    });
+
+    it('update_stream_status() sends status in request body', () => {
+      expect(content).toContain('json_data={"status": new_status}');
+    });
+
+    it('update_stream_status() validates new_status against allowed values', () => {
+      expect(content).toContain('"active", "paused", "completed", "cancelled"');
+      expect(content).toContain('ValidationError');
+    });
+
+    it('update_stream_status() raises ValidationError for empty stream_id', () => {
+      expect(content).toContain('stream_id is required');
+    });
+
+    it('update_stream_status() unwraps response data to match TS SDK', () => {
+      expect(content).toContain('res.get("data", res)');
+    });
+
+    it('get_stream() raises ValidationError for empty stream_id', () => {
+      expect(content).toContain('stream_id is required');
+    });
+
+    it('get_stream() unwraps data["stream"] to match TS SDK', () => {
+      expect(content).toContain('.get("stream",');
+    });
+  });
+
+  // ── Privacy endpoints ───────────────────────────────────────────────────────
+  describe('Privacy endpoints', () => {
+    it('get_privacy_policy() → GET /api/privacy/policy', () => {
+      expect(content).toContain('def get_privacy_policy(self)');
+      expect(content).toContain('"/api/privacy/policy"');
+    });
+
+    it('get_privacy_policy() returns raw response (no envelope unwrap)', () => {
+      // The policy endpoint is not wrapped in successResponse; must return as-is.
+      expect(content).toContain('return self._request("GET", "/api/privacy/policy")');
+    });
+
+    it('get_privacy_retention() → GET /api/privacy/retention', () => {
+      expect(content).toContain('def get_privacy_retention(self)');
+      expect(content).toContain('"/api/privacy/retention"');
+    });
+
+    it('get_privacy_retention() returns raw response (no envelope unwrap)', () => {
+      expect(content).toContain('return self._request("GET", "/api/privacy/retention")');
+    });
+
+    it('put_privacy_consent() → PUT /api/privacy/consent', () => {
+      expect(content).toContain('def put_privacy_consent(');
+      expect(content).toContain('"PUT"');
+      expect(content).toContain('"/api/privacy/consent"');
+    });
+
+    it('put_privacy_consent() sends required consent fields', () => {
+      expect(content).toContain('"analytics_optout": analytics_optout');
+      expect(content).toContain('"marketing_optout": marketing_optout');
+      expect(content).toContain('"biometric_processing_consent": biometric_processing_consent');
+    });
+
+    it('put_privacy_consent() unwraps data["consent"] to match TS SDK', () => {
+      expect(content).toContain('.get("consent",');
+    });
+
+    it('get_privacy_consent() → GET /api/privacy/consent/{address}', () => {
+      expect(content).toContain('def get_privacy_consent(');
+      expect(content).toContain('"GET"');
+      expect(content).toContain('f"/api/privacy/consent/{address}"');
+    });
+
+    it('get_privacy_consent() raises ValidationError for empty address', () => {
+      expect(content).toContain('address is required');
+    });
+
+    it('get_privacy_consent() unwraps data["consent"] to match TS SDK', () => {
+      // Both put and get consent share the same unwrap pattern
+      const consentUnwraps = (content.match(/\.get\("consent",/g) || []).length;
+      expect(consentUnwraps).toBeGreaterThanOrEqual(2);
+    });
   });
 
   // ── Webhook endpoints ───────────────────────────────────────────────────────

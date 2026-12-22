@@ -38,7 +38,7 @@ class FluxoraClient:
         self.bearer_token = bearer_token
         self.timeout = timeout
         self.headers: Dict[str, str] = {
-            "User-Agent": "FluxoraPythonSDK/0.1.0",
+            "User-Agent": "FluxoraPythonSDK/0.2.0",
             "Accept": "application/json",
         }
 
@@ -223,8 +223,54 @@ class FluxoraClient:
         )
 
     def get_stream(self, stream_id: str) -> Dict[str, Any]:
-        """GET /api/streams/{streamId} - Get stream details by ID."""
-        return self._request("GET", f"/api/streams/{stream_id}")
+        """
+        GET /api/streams/{streamId} - Get stream details by ID.
+
+        Returns the stream object directly (unwrapped from the response envelope),
+        matching the shape returned by the TypeScript SDK's getStream method.
+
+        .. note::
+            **Breaking change from v0.1.x**: previous versions returned the full
+            ``{ success, data: { stream }, meta }`` envelope. v0.2.0 onwards returns
+            ``data["stream"]`` directly, matching the TypeScript SDK behaviour.
+
+        :param stream_id: The stream identifier.
+        :raises ValidationError: When ``stream_id`` is empty.
+        :raises ApiError: On 404 (not found) or 503.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        res = self._request("GET", f"/api/streams/{stream_id}")
+        return res.get("data", {}).get("stream", res)
+
+    def update_stream_status(
+        self,
+        stream_id: str,
+        new_status: str,
+    ) -> Dict[str, Any]:
+        """
+        PATCH /api/streams/{streamId}/status - Transition a stream to a new lifecycle status.
+
+        :param stream_id: The stream identifier.
+        :param new_status: Target status. Must be one of ``active``, ``paused``,
+            ``completed``, or ``cancelled``.
+        :raises ValidationError: When ``stream_id`` is empty or ``new_status`` is not
+            one of the permitted values.
+        :raises ApiError: On 409 (invalid state transition) or 404.
+        """
+        if not stream_id:
+            raise ValidationError("stream_id is required")
+        allowed = {"active", "paused", "completed", "cancelled"}
+        if new_status not in allowed:
+            raise ValidationError(
+                f"new_status must be one of: {', '.join(sorted(allowed))}"
+            )
+        res = self._request(
+            "PATCH",
+            f"/api/streams/{stream_id}/status",
+            json_data={"status": new_status},
+        )
+        return res.get("data", res)
 
     def poll_stream_events(
         self,
@@ -239,8 +285,82 @@ class FluxoraClient:
         return self._request("GET", f"/api/streams/{stream_id}/poll", params=params)
 
     def cancel_stream(self, stream_id: str) -> Dict[str, Any]:
-        """DELETE /api/streams/{streamId}/poll or /api/streams/{streamId} - Cancel a stream."""
-        return self._request("DELETE", f"/api/streams/{stream_id}/poll")
+        """DELETE /api/streams/{streamId} - Cancel a stream."""
+        return self._request("DELETE", f"/api/streams/{stream_id}")
+
+    # --- Privacy Endpoints ---
+
+    def get_privacy_policy(self) -> Dict[str, Any]:
+        """
+        GET /api/privacy/policy - Retrieve the PII policy document.
+
+        Returns the full policy document including field classifications, retention
+        schedule, and trust boundaries. The response is returned as-is (no envelope
+        unwrapping) matching the TypeScript SDK behaviour.
+
+        :return: Policy document dict with ``piiPolicy``, ``service``, ``version``,
+            and ``_links`` keys.
+        """
+        return self._request("GET", "/api/privacy/policy")
+
+    def get_privacy_retention(self) -> Dict[str, Any]:
+        """
+        GET /api/privacy/retention - Retrieve the data retention schedule.
+
+        Returns the complete data-retention schedule for every class of persisted data.
+        The response is returned as-is (no envelope unwrapping) matching the TypeScript
+        SDK behaviour.
+
+        :return: Dict with ``retentionSchedule``, ``legalHold``, and ``_links`` keys.
+        """
+        return self._request("GET", "/api/privacy/retention")
+
+    def put_privacy_consent(
+        self,
+        address: str,
+        analytics_optout: bool,
+        marketing_optout: bool,
+        biometric_processing_consent: bool,
+    ) -> Dict[str, Any]:
+        """
+        PUT /api/privacy/consent - Record or update a user's privacy consent.
+
+        The plaintext Stellar address is accepted only at the HTTP boundary; the server
+        converts it to a keyed HMAC and never stores it in plaintext.
+
+        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
+        matching the shape returned by the TypeScript SDK's ``putPrivacyConsent``.
+
+        :param address: Stellar public key identifying the user (G + 55 base32 chars).
+        :param analytics_optout: Whether the user opts out of analytics.
+        :param marketing_optout: Whether the user opts out of marketing.
+        :param biometric_processing_consent: Whether the user consents to biometric processing.
+        :raises ApiError: On 400 (invalid address / body) or 503 (pool exhausted).
+        """
+        body = {
+            "address": address,
+            "analytics_optout": analytics_optout,
+            "marketing_optout": marketing_optout,
+            "biometric_processing_consent": biometric_processing_consent,
+        }
+        res = self._request("PUT", "/api/privacy/consent", json_data=body)
+        return res.get("data", {}).get("consent", res)
+
+    def get_privacy_consent(self, address: str) -> Dict[str, Any]:
+        """
+        GET /api/privacy/consent/{address} - Fetch a user's current consent record.
+
+        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
+        matching the shape returned by the TypeScript SDK's ``getPrivacyConsent``.
+
+        :param address: Stellar public key of the user whose consent record to retrieve.
+        :raises ValidationError: When ``address`` is empty.
+        :raises ApiError: On 400 (invalid address), 404 (not found), or 503 (pool exhausted).
+        """
+        if not address:
+            raise ValidationError("address is required")
+        res = self._request("GET", f"/api/privacy/consent/{address}")
+        return res.get("data", {}).get("consent", res)
 
     # --- Webhook Endpoints ---
 
