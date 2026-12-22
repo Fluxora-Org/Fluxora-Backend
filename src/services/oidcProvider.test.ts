@@ -57,7 +57,10 @@ describe('OIDC provider — verifyIdToken (end-to-end, mocked JWKS)', () => {
     expect(result.address).toBe('GABC...XYZ');
     expect(result.role).toBe('operator');
     expect(result.sub).toBe('user-123');
-    expect(fetchMock).toHaveBeenCalledWith(`${ISSUER}/.well-known/jwks.json`);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${ISSUER}/.well-known/jwks.json`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('rejects a token signed with a key not present in the JWKS', async () => {
