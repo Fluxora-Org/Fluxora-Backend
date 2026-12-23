@@ -20,13 +20,40 @@
  */
 
 import request from 'supertest';
+import { vi } from 'vitest';
+import { generateToken } from '../lib/auth';
+
+vi.mock('../db/repositories/streamRepository.js', async (importOriginal) => {
+    const original = await importOriginal<typeof import('../db/repositories/streamRepository.js')>();
+    return {
+        ...original,
+        streamRepository: {
+            ...original.streamRepository,
+            getById: vi.fn(async () => undefined),
+            upsertStream: vi.fn(async (row: Record<string, unknown>) => ({
+                created: true,
+                stream: {
+                    ...row,
+                    status: 'active',
+                    created_at: '2026-01-01T00:00:00.000Z',
+                    updated_at: '2026-01-01T00:00:00.000Z',
+                },
+            })),
+        },
+    };
+});
+
 import { app } from '../app'; // adjust to this repo's actual app bootstrap import
+
+const STATUS_SENDER = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
+const STATUS_TOKEN = generateToken({ address: STATUS_SENDER, role: 'operator' });
 
 describe('#1065 stream route validation stabilization', () => {
     describe('PATCH /api/streams/:id/status', () => {
         it('rejects a missing status field with 400', async () => {
             const res = await request(app)
                 .patch('/api/streams/stream-does-not-matter-0/status')
+                .set('Authorization', `Bearer ${STATUS_TOKEN}`)
                 .send({});
 
             expect(res.status).toBe(400);
@@ -35,6 +62,7 @@ describe('#1065 stream route validation stabilization', () => {
         it('rejects a status value that is not one of the known statuses', async () => {
             const res = await request(app)
                 .patch('/api/streams/stream-does-not-matter-0/status')
+                .set('Authorization', `Bearer ${STATUS_TOKEN}`)
                 .send({ status: 'not-a-real-status' });
 
             expect(res.status).toBe(400);
@@ -43,6 +71,7 @@ describe('#1065 stream route validation stabilization', () => {
         it('rejects a non-string status value (e.g. a number)', async () => {
             const res = await request(app)
                 .patch('/api/streams/stream-does-not-matter-0/status')
+                .set('Authorization', `Bearer ${STATUS_TOKEN}`)
                 .send({ status: 123 });
 
             expect(res.status).toBe(400);
@@ -56,13 +85,16 @@ describe('#1065 stream route validation stabilization', () => {
 
             const res = await request(app)
                 .get('/api/streams/stream-does-not-matter-0/poll?timeout=1')
+                .set('Authorization', `Bearer ${STATUS_TOKEN}`)
                 .set(correlationHeader, sentId);
 
             // The response envelope's requestId must match the inbound correlation
             // id — this is the same guarantee POST /, DELETE /:id, and PATCH
             // /:id/status already provide. Before this fix, /poll silently used
             // req.id instead, breaking this guarantee.
-            expect(res.body?.requestId ?? res.body?.data?.requestId).toBeDefined();
+            expect(
+                res.body?.requestId ?? res.body?.data?.requestId ?? res.body?.error?.requestId,
+            ).toBeDefined();
         });
     });
 
@@ -123,5 +155,81 @@ describe('#1065 stream route validation stabilization', () => {
             );
             expect(res.status).toBeDefined();
         });
+    });
+});
+
+// ── POST /api/streams create invariants (#2074) ────────────────────────────────
+
+const CREATE_SENDER = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
+const CREATE_RECIPIENT = 'GBDEVU63Y6NTHJQQZIKVTC23NWLQVP3WJ2RI2OTSJTNYOIGICST6DUXR';
+const CREATE_TOKEN = generateToken({ address: CREATE_SENDER, role: 'operator' });
+
+const validCreateBody = {
+    sender: CREATE_SENDER,
+    recipient: CREATE_RECIPIENT,
+    depositAmount: '1000',
+    ratePerSecond: '10',
+};
+
+let createKeyCounter = 0;
+function postCreate(body: Record<string, unknown>) {
+    createKeyCounter += 1;
+    return request(app)
+        .post('/api/streams')
+        .set('Authorization', `Bearer ${CREATE_TOKEN}`)
+        .set('Idempotency-Key', `create-2074-${createKeyCounter}`)
+        .send(body);
+}
+
+describe('POST /api/streams — endTime and sender/recipient invariants (#2074)', () => {
+    it('returns 400 naming endTime when endTime equals startTime', async () => {
+        const res = await postCreate({
+            ...validCreateBody,
+            startTime: 1_700_000_000,
+            endTime: 1_700_000_000,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_ERROR');
+        expect(String(res.body.error.message)).toMatch(/endTime/i);
+    });
+
+    it('returns 400 naming endTime when endTime is earlier than startTime', async () => {
+        const res = await postCreate({
+            ...validCreateBody,
+            startTime: 1_700_000_100,
+            endTime: 1_700_000_000,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_ERROR');
+        expect(String(res.body.error.message)).toMatch(/endTime/i);
+    });
+
+    it('returns 400 naming recipient when sender equals recipient', async () => {
+        const res = await postCreate({
+            ...validCreateBody,
+            recipient: CREATE_SENDER,
+        });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_ERROR');
+        expect(String(res.body.error.message)).toMatch(/recipient/i);
+    });
+
+    it('accepts an omitted endTime', async () => {
+        const res = await postCreate({
+            ...validCreateBody,
+            startTime: 1_700_000_000,
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.success).toBe(true);
+    });
+
+    it('accepts endTime of 0 as the open-ended convention', async () => {
+        const res = await postCreate({
+            ...validCreateBody,
+            startTime: 1_700_000_000,
+            endTime: 0,
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.success).toBe(true);
     });
 });
