@@ -433,8 +433,8 @@ export function createApp(options: AppOptions = {}): FluxoraApp {
   const env = options.env ?? (getRuntimeEnv() as Record<string, string | undefined>);
 
   // Startup configuration validation (issue #1437): every config module is
-  // checked here so an invalid deployment fails immediately — at require time
-  // for the production singleton or in the first test that builds an app —
+  // checked here so an invalid deployment fails immediately — when production
+  // startup builds the process app, or in the first test that builds an app —
   // instead of surfacing mid-request when a handler first reads the setting.
   validateStartupConfig({ env });
 
@@ -676,5 +676,14 @@ export function registerProcessShutdownHooks(app: FluxoraApp): void {
 // and services that run after module load. No-op if already initialized.
 initializeConfig();
 
-export const app = createApp();
+/**
+ * Test-only singleton. Route tests import `{ app }` and never run `index.ts`.
+ * Production startup builds the process app with the real pool, config, and
+ * health manager so background jobs, collectors, and gRPC health can start.
+ * Importing this module outside tests must not construct a second app.
+ */
+export const app: FluxoraApp =
+  getRuntimeEnv().NODE_ENV === 'test'
+    ? createApp()
+    : (undefined as unknown as FluxoraApp);
 export default app;
