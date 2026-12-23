@@ -24,6 +24,7 @@ import { Permission } from '../middleware/permissions.js';
 import { getConfig } from '../config/env.js';
 import { apiKeyRepository } from '../db/repositories/apiKeyRepository.js';
 import { recordAuditEventToDb } from './auditLog.js';
+import { warn } from './logger.js';
 import type { ApiKeyRecord, ApiKeyCreated, ApiKeyView } from '../db/types.js';
 import { authApiKeyLookupDurationSeconds } from '../metrics/businessMetrics.js';
 
@@ -339,9 +340,15 @@ export async function findRecordByRawKey(rawKey: string): Promise<ApiKeyRecord |
         const newHash = currentDigest;
         // Persist new hash so subsequent validations succeed with current pepper.
         // Use repository method that only updates the digest to minimize churn.
-        // Handle asynchronous failures too: auth must not fail if this write fails.
-        void apiKeyRepository.updateKeyHash(candidate.id, newHash).catch(() => {
-          // Best effort only; authentication already succeeded.
+        // Handle asynchronous failures too: auth must not fail if this write
+        // fails, and the rejection must never go unhandled. Log the key id
+        // only, never the raw key or either digest.
+        const keyId = candidate.id;
+        void apiKeyRepository.updateKeyHash(keyId, newHash).catch((err: unknown) => {
+          warn('API key re-hash failed', {
+            keyId,
+            error: err instanceof Error ? err.name : 'UnknownError',
+          });
         });
       }
     }
