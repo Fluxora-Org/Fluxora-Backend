@@ -56,14 +56,13 @@ export function sanitizeResponses(req: Request, res: Response, next: NextFunctio
 
     // Public documentation contains deliberately published Stellar examples.
     // Masking those examples would make the OpenAPI contract invalid.
-    if (
-      req.method === 'GET' &&
-      (req.path === '/api/privacy/policy' || req.path === '/openapi.json') &&
-      res.statusCode < 400
-    ) {
     // The public policy document describes field rules rather than returning
     // personal data. Keep its published shape intact for clients and auditors.
-    if (isPublicPrivacyPolicyRead(req) && res.statusCode < 400) {
+    if (
+      req.method === 'GET' &&
+      res.statusCode < 400 &&
+      (req.path === '/openapi.json' || isPublicPrivacyPolicyRead(req))
+    ) {
       return send(body);
     }
 
