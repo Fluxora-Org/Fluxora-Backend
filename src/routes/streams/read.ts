@@ -282,11 +282,22 @@ async function exportStreamJsonLdHandler(req: Request, res: Response): Promise<v
   res.send(JSON.stringify(toStreamJsonLd(record)));
 }
 
+function suppressHeadErrorValidators(_req: Request, res: Response, next: () => void): void {
+  const originalJson = res.json.bind(res);
+  res.json = ((_body?: unknown) => {
+    res.removeHeader('ETag');
+    res.removeHeader('Last-Modified');
+    return res.end();
+  }) as Response['json'];
+  void originalJson;
+  next();
+}
+
 export function registerReadRoutes(router: Router): void {
   // Registration order matters: '/export' must precede '/:id'.
   router.get('/', ...streamReadAuth, asyncHandler(listStreamsHandler));
   router.get('/export', ...streamReadAuth, asyncHandler(exportStreamsHandler));
-  router.head('/:id', asyncHandler(headStreamHandler));
+  router.head('/:id', suppressHeadErrorValidators, ...streamReadAuth, asyncHandler(headStreamHandler));
   router.get('/:id', ...streamReadAuth, asyncHandler(getStreamHandler));
   router.get('/:id/export.jsonld', ...streamReadAuth, asyncHandler(exportStreamJsonLdHandler));
 }

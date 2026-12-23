@@ -13,10 +13,14 @@ import {
   validationError,
 } from '../../middleware/errorHandler.js';
 import { requireIdempotencyKey, parseIdempotencyKeyHeader } from '../../middleware/requestProtection.js';
-import { authenticate, authenticateApiKey, requirePrincipal, requireScope } from '../../middleware/auth.js';
-import { recordAuditEvent } from '../../lib/auditLog.js';
-import { authenticate, requireAuth, authenticateApiKey, requireScope } from '../../middleware/auth.js';
-import { recordAuditEventToDb } from '../../lib/auditLog.js';
+import {
+  authenticate,
+  authenticateApiKey,
+  requireAuth,
+  requirePrincipal,
+  requireScope,
+} from '../../middleware/auth.js';
+import { recordAuditEvent, recordAuditEventToDb } from '../../lib/auditLog.js';
 import { raiseAlert } from '../../lib/alerts.js';
 import { logger } from '../../lib/logger.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
