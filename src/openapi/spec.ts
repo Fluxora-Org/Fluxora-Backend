@@ -902,12 +902,19 @@ registry.registerPath({
   method: 'head',
   path: '/api/streams/{id}',
   summary: 'Check whether a stream exists',
+  description:
+    '**Authorization** — requires an API key with the `streams:read` scope ' +
+    '(`X-API-Key` header) or a valid Bearer token with `streams:read`.\n\n' +
+    'Returns `200` with `ETag` and `Last-Modified` headers when the stream exists.',
   tags: ['streams'],
+  security: [{ apiKeyAuth: [] }],
   request: { params: z.object({ id: z.string().openapi({ example: 'stream-abc123' }) }) },
   responses: {
     '200': {
       description: 'Stream exists',
     },
+    '401': errorResponses['401'],
+    '403': errorResponses['403'],
     '404': errorResponses['404'],
     '503': errorResponses['503'],
     '406': errorResponses['406'],
