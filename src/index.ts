@@ -28,10 +28,8 @@ import { getRuntimeEnv } from './config/runtime-env.js';
  * detected and a warning is logged, but their new values are NOT applied.
  */
 
-import { app } from './app.js';
+import { registerProcessShutdownHooks, type FluxoraApp } from './app.js';
 import { addShutdownHook, gracefulShutdown } from './shutdown.js';
-import { app, registerProcessShutdownHooks } from './app.js';
-import { gracefulShutdown } from './shutdown.js';
 import { indexerService } from './indexer/service.js';
 import { webhookDispatcher } from './webhooks/service.js';
 import { startGrpcGatewayIfEnabled, stopGrpcGatewayServer } from './indexer/grpcGateway.js';
@@ -60,13 +58,11 @@ import {
   createRedisChecker,
   createStellarRpcChecker,
   createDisabledChecker,
+  sanitiseErrorMessage,
   type StellarRpcClient,
 } from './health/checkers.js';
 import { getPool } from './db/pool.js';
-import { startTracing } from './tracing/index.js';
 import { initLogsBridge } from './tracing/logsBridge.js';
-import { getPool } from './db/pool.js';
-import { sanitiseErrorMessage } from './health/checkers.js';
 import {
   recordConfigReloadFailure,
   recordConfigReloadSuccess,
@@ -84,8 +80,9 @@ import {
   markIndexerReady,
   markReady,
 } from './startup/readiness.js';
+import { buildProductionApp } from './startup/productionApp.js';
 
-let server: ReturnType<typeof app.listen> | undefined;
+let server: ReturnType<FluxoraApp['listen']> | undefined;
 
 if (getRuntimeEnv().NODE_ENV !== 'test') {
   // app.ts calls initializeConfig() at module load, so getConfig() is safe here.
@@ -231,6 +228,10 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       budgetMs: cfg.startupProbeBudgetMs,
     });
 
+    const redisProbeResult = probeResults.find((result) => result.name === 'redis');
+    const stellarRpcProbeResult = probeResults.find((result) => result.name === 'stellar_rpc');
+    const redisProbeOk = !cfg.redisEnabled || redisProbeResult?.ok === true;
+
     // Refuse a stale schema before binding the port. A pending migration
     // throws here and lands in the startup:fatal handler below.
     await checkPendingMigrations();
@@ -306,8 +307,9 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
       },
     };
 
-    // Initialize health check manager with real per-dependency checkers.
-    app.locals.healthManager = createBoundedHealthCheckManager({
+    // Build the health manager before the app so createApp can start the
+    // optional gRPC health server from the same instance (issue #2130).
+    const healthManager = createBoundedHealthCheckManager({
       healthCheckTimeoutMs: cfg.healthCheckTimeoutMs,
       healthCheckPostgresTimeoutMs: cfg.healthCheckPostgresTimeoutMs,
       healthCheckRedisTimeoutMs: cfg.healthCheckRedisTimeoutMs,
@@ -333,6 +335,8 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
         createStellarRpcChecker(() => stellarRpcHealthClient, { timeoutMs: stellarHealthTimeoutMs }),
       ],
     });
+
+    const app = buildProductionApp({ config: cfg, healthManager });
 
     registerProcessShutdownHooks(app);
     server = app.listen(cfg.port, () => {
@@ -366,11 +370,6 @@ if (getRuntimeEnv().NODE_ENV !== 'test') {
         });
       }
 
-      // Indexer startup runs asynchronously after server is listening.
-      // Mark each stage ready as it completes, then mark the service fully ready.
-      indexerService.resumeIncompleteReplay()
-        .then(() => {
-          // Mark pool ready after the app initializes (which happens during require).
       void (async () => {
         // Verify the actual application pool before marking the pool phase ready.
         try {

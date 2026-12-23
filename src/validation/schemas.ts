@@ -10,8 +10,13 @@
  * @module validation/schemas
  */
 import { z } from 'zod';
+import { extendZodWithOpenApi } from '@asteasolutions/zod-to-openapi';
 import { MAX_DECIMAL_INTEGER_PART, STELLAR_DECIMALS } from '../serialization/decimal.js';
 import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from './stellarAddress.js';
+
+// Zod 4 does not retrofit `.openapi()` onto schemas created before the prototype
+// is patched, so extend here before any schema in this module is constructed.
+extendZodWithOpenApi(z);
 
 /** Regex for valid decimal strings: optional sign, digits, optional fraction */
 export const DECIMAL_STRING_REGEX = /^[+-]?\d+(\.\d+)?$/;
@@ -33,7 +38,7 @@ export const STELLAR_PUBLIC_KEY_REGEX = STELLAR_ACCOUNT_PUBLIC_KEY_REGEX;
  * @param fieldName - The name of the field, used in validation error messages.
  * @returns A Zod string schema with regex and magnitude/precision refinements.
  */
-export function decimalStringField(fieldName: string) {
+export function decimalStringField(fieldName: string): z.ZodType<string> {
   return z
     .string({ error: `${fieldName} must be a decimal string, not a number` })
     .regex(DECIMAL_STRING_REGEX, `${fieldName} must be a valid decimal string (e.g. "100", "0.0000116")`)
