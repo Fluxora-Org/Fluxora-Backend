@@ -10,6 +10,11 @@
  * @module validation/schemas
  */
 import { z } from 'zod';
+import {
+  MAX_DECIMAL_INTEGER_PART,
+  MAX_NEGATIVE_DECIMAL_INTEGER_PART,
+  STELLAR_DECIMALS,
+} from '../serialization/decimal.js';
 import { extendZodWithOpenApi } from '@asteasolutions/zod-to-openapi';
 import { MAX_DECIMAL_INTEGER_PART, STELLAR_DECIMALS } from '../serialization/decimal.js';
 import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from './stellarAddress.js';
@@ -44,12 +49,15 @@ export function decimalStringField(fieldName: string): z.ZodType<string> {
     .regex(DECIMAL_STRING_REGEX, `${fieldName} must be a valid decimal string (e.g. "100", "0.0000116")`)
     .refine(
       (val) => {
-        // Enforce magnitude limits by validating the integer part against MAX_DECIMAL_INTEGER_PART
+        // Enforce the signed int64 magnitude limit on the integer part.
         const dotIndex = val.indexOf('.');
         const integerPart = dotIndex === -1 ? val : val.slice(0, dotIndex);
         const absIntegerPart = integerPart.replace(/^[+-]/, '');
         try {
-          if (BigInt(absIntegerPart) > MAX_DECIMAL_INTEGER_PART) {
+          const maxIntegerPart = integerPart.startsWith('-')
+            ? MAX_NEGATIVE_DECIMAL_INTEGER_PART
+            : MAX_DECIMAL_INTEGER_PART;
+          if (BigInt(absIntegerPart) > maxIntegerPart) {
             return false;
           }
         } catch {
@@ -102,15 +110,41 @@ function nonNegativeIntegerField(fieldName: string) {
  * - sender / recipient: valid Stellar public keys (G followed by 55 base32 chars)
  * - depositAmount / ratePerSecond: decimal strings only (not numbers)
  * - startTime / endTime: non-negative integers when provided
+ * - endTime, when set and non-zero, must be strictly after startTime (or now)
+ * - sender and recipient must be different accounts after trimming
+ *
+ * `endTime: 0` remains the open-ended stream convention and skips the range check.
  */
-export const CreateStreamSchema = z.object({
-  sender: stellarPublicKeyField('sender'),
-  recipient: stellarPublicKeyField('recipient'),
-  depositAmount: decimalStringField('depositAmount').optional(),
-  ratePerSecond: decimalStringField('ratePerSecond').optional(),
-  startTime: nonNegativeIntegerField('startTime').optional(),
-  endTime: nonNegativeIntegerField('endTime').optional(),
-});
+export const CreateStreamSchema = z
+  .object({
+    sender: stellarPublicKeyField('sender'),
+    recipient: stellarPublicKeyField('recipient'),
+    depositAmount: decimalStringField('depositAmount').optional(),
+    ratePerSecond: decimalStringField('ratePerSecond').optional(),
+    startTime: nonNegativeIntegerField('startTime').optional(),
+    endTime: nonNegativeIntegerField('endTime').optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.sender.trim() === data.recipient.trim()) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['recipient'],
+        message: 'recipient must be different from sender',
+      });
+    }
+
+    // endTime omitted or 0 means open-ended; only a concrete end is range-checked.
+    if (data.endTime !== undefined && data.endTime !== 0) {
+      const startTime = data.startTime ?? Math.floor(Date.now() / 1000);
+      if (data.endTime <= startTime) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['endTime'],
+          message: 'endTime must be after startTime',
+        });
+      }
+    }
+  });
 
 export type CreateStreamInput = z.infer<typeof CreateStreamSchema>;
 

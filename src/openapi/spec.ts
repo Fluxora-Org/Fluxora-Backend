@@ -918,6 +918,11 @@ registry.registerPath({
   method: 'post',
   path: '/api/streams',
   summary: 'Create stream',
+  description:
+    'Creates a payment stream. `endTime` may be omitted or set to `0` for an open-ended stream; ' +
+    'any other `endTime` must be strictly greater than `startTime` (or the current unix time when ' +
+    '`startTime` is omitted). `sender` and `recipient` must be different accounts. ' +
+    'Inverted time ranges and self-streams return `400 VALIDATION_ERROR`.',
   tags: ['streams'],
   security: [{ bearerAuth: [] }],
   request: {
