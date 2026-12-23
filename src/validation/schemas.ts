@@ -10,7 +10,11 @@
  * @module validation/schemas
  */
 import { z } from 'zod';
-import { MAX_DECIMAL_INTEGER_PART, STELLAR_DECIMALS } from '../serialization/decimal.js';
+import {
+  MAX_DECIMAL_INTEGER_PART,
+  MAX_NEGATIVE_DECIMAL_INTEGER_PART,
+  STELLAR_DECIMALS,
+} from '../serialization/decimal.js';
 import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from './stellarAddress.js';
 
 /** Regex for valid decimal strings: optional sign, digits, optional fraction */
@@ -39,12 +43,15 @@ export function decimalStringField(fieldName: string) {
     .regex(DECIMAL_STRING_REGEX, `${fieldName} must be a valid decimal string (e.g. "100", "0.0000116")`)
     .refine(
       (val) => {
-        // Enforce magnitude limits by validating the integer part against MAX_DECIMAL_INTEGER_PART
+        // Enforce the signed int64 magnitude limit on the integer part.
         const dotIndex = val.indexOf('.');
         const integerPart = dotIndex === -1 ? val : val.slice(0, dotIndex);
         const absIntegerPart = integerPart.replace(/^[+-]/, '');
         try {
-          if (BigInt(absIntegerPart) > MAX_DECIMAL_INTEGER_PART) {
+          const maxIntegerPart = integerPart.startsWith('-')
+            ? MAX_NEGATIVE_DECIMAL_INTEGER_PART
+            : MAX_DECIMAL_INTEGER_PART;
+          if (BigInt(absIntegerPart) > maxIntegerPart) {
             return false;
           }
         } catch {

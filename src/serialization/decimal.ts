@@ -228,14 +228,17 @@ export function validateDecimalString(value: unknown, fieldName?: string): Valid
     };
   }
 
-  // Check for out of range: compare the integer part against int64 max.
+  // Check for out of range: compare the integer part against the signed int64 limit.
   // We extract the integer part directly to avoid magnitude errors from
   // stripping the decimal point (e.g. "1.5" must not be treated as 15).
   const dotIndex = value.indexOf('.');
   const integerPart = dotIndex === -1 ? value : value.slice(0, dotIndex);
   const absIntegerPart = integerPart.replace(/^[+-]/, '');
   try {
-    if (BigInt(absIntegerPart) > MAX_DECIMAL_INTEGER_PART) {
+    const maxIntegerPart = integerPart.startsWith('-')
+      ? MAX_NEGATIVE_DECIMAL_INTEGER_PART
+      : MAX_DECIMAL_INTEGER_PART;
+    if (BigInt(absIntegerPart) > maxIntegerPart) {
       return {
         valid: false,
         error: new DecimalSerializationError(
