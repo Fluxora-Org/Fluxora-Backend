@@ -50,11 +50,18 @@ vi.mock('../../src/db/repositories/apiKeyRepository.js', () => ({
   },
 }));
 
+vi.mock('../../src/lib/logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/lib/logger.js')>();
+  return { ...actual, warn: vi.fn() };
+});
+
 vi.mock('../../src/lib/auditLog.js', () => ({
   recordAuditEventToDb: vi.fn(async () => {}),
 }));
 
 import * as apiKeyModule from '../../src/lib/apiKey.js';
+import { warn as loggerWarn } from '../../src/lib/logger.js';
+import { apiKeyRepository } from '../../src/db/repositories/apiKeyRepository.js';
 import {
   createApiKey,
   rotateApiKey,
@@ -343,6 +350,52 @@ describe('src/lib/apiKey.ts unit tests', () => {
       // Verify stored digest was updated to the new pepper-derived value
       const updated = Array.from(inMemoryKeys.values()).find((k) => k.id === created.id)!;
       expect(updated.keyHash).toBe(expectedNew);
+    });
+
+    it('logs and drops a failed re-hash write without an unhandled rejection (#2071)', async () => {
+      _testCurrentPepper = 'old-pepper-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      _testPreviousPepper = undefined;
+      const created = await createApiKey('rehash-fails');
+      const stored = inMemoryKeys.get(created.id)!;
+      const oldHash = stored.keyHash;
+
+      _testPreviousPepper = _testCurrentPepper;
+      _testCurrentPepper = 'new-pepper-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+      const { createHmac } = await import('crypto');
+      const newHash = createHmac('sha256', _testCurrentPepper).update(stored.salt).update(created.key).digest('hex');
+
+      const dbError = new Error(`connection reset while writing ${newHash}`);
+      vi.mocked(apiKeyRepository.updateKeyHash).mockRejectedValueOnce(dbError);
+      vi.mocked(loggerWarn).mockClear();
+
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        const record = await findRecordByRawKey(created.key);
+        expect(record?.id).toBe(created.id);
+
+        // Let the rejected write settle and give Node a chance to report it.
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(unhandled).not.toHaveBeenCalled();
+        expect(loggerWarn).toHaveBeenCalledTimes(1);
+        expect(loggerWarn).toHaveBeenCalledWith('API key re-hash failed', {
+          keyId: created.id,
+          error: 'Error',
+        });
+        const logged = JSON.stringify(vi.mocked(loggerWarn).mock.calls);
+        expect(logged).not.toContain(created.key);
+        expect(logged).not.toContain(oldHash);
+        expect(logged).not.toContain(newHash);
+        expect(logged).not.toContain(stored.salt);
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+
+      // The stored digest is unchanged because the write failed.
+      expect(inMemoryKeys.get(created.id)!.keyHash).toBe(oldHash);
     });
   });
 
