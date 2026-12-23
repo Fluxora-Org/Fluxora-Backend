@@ -50,10 +50,8 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { Router, type Response } from 'express';
-import { recordAuditEventToDb } from '../lib/auditLog.js';
 import { Router } from 'express';
-import { getAuditEntries, recordAuditEventToDb, type AuditEntry } from '../lib/auditLog.js';
+import { recordAuditEventToDb } from '../lib/auditLog.js';
 import { successResponse } from '../utils/response.js';
 import { authenticate, requireAuth, requirePermission, Permission } from '../middleware/auth.js';
 import { ApiError } from '../errors.js';
