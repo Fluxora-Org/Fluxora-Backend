@@ -23,6 +23,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import type { Server } from 'http';
 import { isLiveDb } from '../helpers/liveDb.js';
+import type { ApiKeyRecord } from '../../src/db/types.js';
 
 // ---------------------------------------------------------------------------
 // Mocks — only active when live mode is disabled (unit/offline mode).
@@ -32,6 +33,7 @@ import { isLiveDb } from '../helpers/liveDb.js';
 
 if (!isLiveDb) {
   // Stub the repository so the test can run without a real database.
+  const mockApiKeys = new Map<string, ApiKeyRecord>();
   const mockStream = {
     id: 'e2e-stream-001',
     sender: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
@@ -83,6 +85,21 @@ if (!isLiveDb) {
       }
     },
   }));
+
+  vi.doMock('../../src/db/repositories/apiKeyRepository.js', () => ({
+    apiKeyRepository: {
+      insert: vi.fn(async (record: ApiKeyRecord) => {
+        mockApiKeys.set(record.id, record);
+      }),
+      findActiveByPrefix: vi.fn(async (prefix: string) =>
+        Array.from(mockApiKeys.values()).filter((record) => record.prefix === prefix && record.active),
+      ),
+    },
+  }));
+
+  vi.doMock('../../src/lib/auditLog.js', () => ({
+    recordAuditEventToDb: vi.fn().mockResolvedValue(undefined),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -107,12 +124,15 @@ describe('Stream lifecycle e2e', () => {
   let agent: any;
   let createdStreamId: string;
   let authHeader: string;
+  let apiKeyHeader: string;
 
   beforeAll(async () => {
     const { createApp } = await import('../../src/app.js');
     const { generateToken } = await import('../../src/lib/auth.js');
+    const { createApiKey } = await import('../../src/lib/apiKey.js');
     // Stream routes require an authenticated operator; sign with JWT_SECRET.
     authHeader = `Bearer ${generateToken({ address: SENDER, role: 'operator' })}`;
+    apiKeyHeader = (await createApiKey('e2e-stream-reader', ['streams:read'])).key;
     const app = createApp();
     server = app.listen(0); // random port
     agent = request(server);
@@ -204,26 +224,32 @@ describe('Stream lifecycle e2e', () => {
 
   // ── Get stream by id ──────────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — stream reads now require an API key with streams:read scope (authenticateApiKey); the suite only mints a JWT
-  it.skip('GET /api/streams/:id returns the created stream', async () => {
-    const res = await agent.get(`/api/streams/${createdStreamId}`).set('Authorization', authHeader);
+  it('GET /api/streams/:id returns the created stream', async () => {
+    const res = await agent
+      .get(`/api/streams/${createdStreamId}`)
+      .set('Authorization', authHeader)
+      .set('X-API-Key', apiKeyHeader);
     expect(res.status).toBe(200);
     expect(res.body.data.id).toBe(createdStreamId);
   });
 
   // ── Get stream: not found ─────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — stream reads now require an API key with streams:read scope (authenticateApiKey); the suite only mints a JWT
-  it.skip('GET /api/streams/:id returns 404 for unknown id', async () => {
-    const res = await agent.get('/api/streams/does-not-exist-xyz').set('Authorization', authHeader);
+  it('GET /api/streams/:id returns 404 for unknown id', async () => {
+    const res = await agent
+      .get('/api/streams/does-not-exist-xyz')
+      .set('Authorization', authHeader)
+      .set('X-API-Key', apiKeyHeader);
     expect(res.status).toBe(404);
   });
 
   // ── List streams ──────────────────────────────────────────────────────────
 
-  // TODO(ci): re-enable — stream reads now require an API key with streams:read scope (authenticateApiKey); the suite only mints a JWT
-  it.skip('GET /api/streams returns a list with at least one stream', async () => {
-    const res = await agent.get('/api/streams').set('Authorization', authHeader);
+  it('GET /api/streams returns a list with at least one stream', async () => {
+    const res = await agent
+      .get('/api/streams')
+      .set('Authorization', authHeader)
+      .set('X-API-Key', apiKeyHeader);
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.data.streams)).toBe(true);
     expect(res.body.data.streams.length).toBeGreaterThan(0);
