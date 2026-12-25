@@ -5,6 +5,10 @@ import { requireAdminAuth } from '../../src/middleware/adminAuth.js';
 import { authApiKeyLookupDurationSeconds } from '../../src/metrics/businessMetrics.js';
 import { generateToken } from '../../src/lib/auth.js';
 import { initializeConfig } from '../../src/config/env.js';
+import { isRevoked } from '../../src/redis/jwtRevocationStore.js';
+import { vi } from 'vitest';
+
+vi.mock('../../src/redis/jwtRevocationStore.js', () => ({ isRevoked: vi.fn().mockResolvedValue(false) }));
 
 function buildApp() {
   const app = express();
@@ -29,6 +33,7 @@ describe('requireAdminAuth middleware', () => {
   });
 
   beforeEach(() => {
+    vi.mocked(isRevoked).mockResolvedValue(false);
     originalKey = process.env.ADMIN_API_KEY;
   });
 
@@ -78,6 +83,23 @@ describe('requireAdminAuth middleware', () => {
     expect(res.body.success).toBe(false);
     expect(res.body.error.code).toBe('UNAUTHORIZED');
     expect(res.body.error.message).toMatch(/Bearer scheme/i);
+  });
+
+  it('rejects revoked admin JWTs with 401', async () => {
+    process.env.ADMIN_API_KEY = ADMIN_KEY;
+    vi.mocked(isRevoked).mockResolvedValue(true);
+    const token = generateToken({ address: 'GADMIN', role: 'admin', permissions: [] });
+    const res = await request(app).get('/protected').set('Authorization', 'Bearer ' + token);
+    expect(res.status).toBe(401);
+    expect(res.body.error.message).toBe('token_revoked');
+  });
+  it('fails closed when Redis revocation lookup is unavailable', async () => {
+    process.env.ADMIN_API_KEY = ADMIN_KEY;
+    vi.mocked(isRevoked).mockResolvedValue(true);
+    const token = generateToken({ address: 'GADMIN', role: 'admin', permissions: [] });
+    const res = await request(app).get('/protected').set('Authorization', 'Bearer ' + token);
+    expect(res.status).toBe(401);
+    expect(res.body.error.message).toBe('token_revoked');
   });
 
   it('returns 403 when token is wrong', async () => {
