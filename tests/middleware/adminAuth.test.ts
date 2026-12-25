@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import { requireAdminAuth } from '../../src/middleware/adminAuth.js';
@@ -6,7 +6,6 @@ import { authApiKeyLookupDurationSeconds } from '../../src/metrics/businessMetri
 import { generateToken } from '../../src/lib/auth.js';
 import { initializeConfig } from '../../src/config/env.js';
 import { isRevoked } from '../../src/redis/jwtRevocationStore.js';
-import { vi } from 'vitest';
 
 vi.mock('../../src/redis/jwtRevocationStore.js', () => ({ isRevoked: vi.fn().mockResolvedValue(false) }));
 
