@@ -65,7 +65,7 @@ function makeRes() {
 function run(req: FakeReq) {
   const res = makeRes();
   const next = vi.fn();
-  requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
+  void requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
   return { res, next };
 }
 
