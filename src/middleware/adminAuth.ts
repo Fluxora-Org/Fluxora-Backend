@@ -7,6 +7,8 @@ import { recordAuditEvent } from '../lib/auditLog.js';
 import { constantTimeEquals } from '../lib/constantTime.js';
 import { errorResponse } from '../utils/response.js';
 import { ApiErrorCode } from '../errors.js';
+import { tokenSchema } from './auth.js';
+import { isRevoked } from '../redis/jwtRevocationStore.js';
 
 /**
  * Maximum allowed length for the `Authorization` header value, in bytes.
@@ -39,7 +41,7 @@ const MAX_AUTHORIZATION_HEADER_LENGTH = 8192;
  * "Unconfigured" outcomes are recorded as `failure` so a missing env-var
  * is visible in the same panel as a credential mismatch.
  */
-export function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAdminAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const endTimer = authApiKeyLookupDurationSeconds.startTimer();
 
   const recordOutcome = (outcome: 'success' | 'failure') => {
@@ -150,18 +152,34 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
     return;
   }
 
-  // Check if token is a JWT token containing an authorized role (admin or data-protection-officer)
+  // JWT fallback uses the same claim schema and revocation policy as authenticate().
   try {
     const payload = verifyToken(token);
-    const role = payload?.role;
-    if (role === 'admin' || role === 'data-protection-officer') {
-      req.user = payload;
+    const parsed = tokenSchema.safeParse(payload);
+    if (parsed.success && (parsed.data.role === 'admin' || parsed.data.role === 'data-protection-officer')) {
+      if (parsed.data.jti) {
+        // isRevoked() is fail-closed; unexpected lookup errors are also denied.
+        let revoked = true;
+        try { revoked = await isRevoked(parsed.data.jti); } catch { revoked = true; }
+        if (revoked) {
+          recordOutcome('failure');
+          recordAuditEvent('ADMIN_AUTH_REFUSED', 'auth', 'admin', req.correlationId ?? req.id, {
+            reason: 'token_revoked', path: req.originalUrl || req.path, method: req.method, ip: req.ip,
+          });
+          warn('Admin authorization refused — JWT is revoked or revocation status is unavailable', {
+            correlationId: req.correlationId ?? req.id, path: req.originalUrl || req.path, method: req.method, ip: req.ip,
+          });
+          res.status(401).json(errorResponse(ApiErrorCode.UNAUTHORIZED, 'token_revoked', undefined, req.correlationId ?? req.id));
+          return;
+        }
+      }
+      req.user = parsed.data;
       recordOutcome('success');
       next();
       return;
     }
   } catch {
-    // JWT verification failed; fall through to 403
+    // JWT verification or claim validation failed; fall through to 403.
   }
 
   recordOutcome('failure');
