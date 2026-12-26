@@ -520,6 +520,30 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
+        "HEAD /api/streams/{id} → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "HEAD /api/streams/{id} → 403": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Insufficient permissions to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
         "HEAD /api/streams/{id} → 404": {
             "application/json": {
                 "default": {
@@ -596,6 +620,30 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
+        "PATCH /api/streams/{id}/status → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "PATCH /api/streams/{id}/status → 403": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Insufficient permissions to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
         "PATCH /api/streams/{id}/status → 404": {
             "application/json": {
                 "default": {
@@ -639,6 +687,195 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                     "error": {
                         "code": "SERVICE_UNAVAILABLE",
                         "message": "Service temporarily unavailable",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/auth/csrf → 200": {
+            "application/json": {
+                "default": {
+                    "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                },
+            },
+        },
+        "GET /api/auth/csrf → 406": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "NOT_ACCEPTABLE",
+                        "message": "Content type specified in Accept header is not supported",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/challenge → 200": {
+            "application/json": {
+                "default": {
+                    "challenge": "Fluxora Authentication Challenge\nDomain: api.fluxora.io\nAddress: GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN\nNonce: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nIssued At: 2026-01-01T00:00:00.000Z\nExpires At: 2026-01-01T00:05:00.000Z",
+                    "address": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+                    "nonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "issuedAt": "2026-01-01T00:00:00.000Z",
+                    "expiresAt": "2026-01-01T00:05:00.000Z",
+                    "domain": "api.fluxora.io",
+                },
+            },
+        },
+        "POST /api/auth/challenge → 400": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": "Request validation failed",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/challenge → 406": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "NOT_ACCEPTABLE",
+                        "message": "Content type specified in Accept header is not supported",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/challenge → 429": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "TOO_MANY_REQUESTS",
+                        "message": "Too many requests — retry after the Retry-After header",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/session → 200": {
+            "application/json": {
+                "default": {
+                    "token": "eyJ...",
+                    "jti": "550e8400-e29b-41d4-a716-446655440000",
+                    "exp": 1798761600,
+                    "user": {
+                        "address": "GAAZI4...",
+                        "role": "viewer",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/session → 400": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": "Request validation failed",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/session → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/session → 406": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "NOT_ACCEPTABLE",
+                        "message": "Content type specified in Accept header is not supported",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "POST /api/auth/session → 429": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "TOO_MANY_REQUESTS",
+                        "message": "Too many requests — retry after the Retry-After header",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit → 200": {
+            "application/json": {
+                "default": {
+                    "success": True,
+                    "data": {
+                        "entries": [
+                            {
+                                "seq": 1,
+                                "timestamp": "2026-01-01T00:00:00.000Z",
+                                "action": "stream.create",
+                                "resourceType": "stream",
+                                "resourceId": "stream-abc123",
+                                "correlationId": "req_abc123",
+                                "meta": None,
+                            },
+                        ],
+                        "total": 1,
+                    },
+                    "meta": {
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit → 403": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Insufficient permissions to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit → 406": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "NOT_ACCEPTABLE",
+                        "message": "Content type specified in Accept header is not supported",
                         "requestId": "req_abc123",
                     },
                 },
@@ -1002,18 +1239,23 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /api/auth/session → 200": {
+        "POST /api/auth/revoke → 200": {
             "application/json": {
                 "default": {
-                    "token": "eyJ...",
-                    "user": {
-                        "address": "GAAZI4...",
-                        "role": "viewer",
+                    "success": True,
+                    "data": {
+                        "jti": "2a4f6c8e-1234-5678-90ab-cdef12345678",
+                        "revoked": True,
+                        "ttl": 3600,
+                    },
+                    "meta": {
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "requestId": "req_abc123",
                     },
                 },
             },
         },
-        "POST /api/auth/session → 400": {
+        "POST /api/auth/revoke → 400": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -1025,7 +1267,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /api/auth/session → 401": {
+        "POST /api/auth/revoke → 401": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -1037,56 +1279,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /api/auth/session → 406": {
-            "application/json": {
-                "default": {
-                    "success": False,
-                    "error": {
-                        "code": "NOT_ACCEPTABLE",
-                        "message": "Content type specified in Accept header is not supported",
-                        "requestId": "req_abc123",
-                    },
-                },
-            },
-        },
-        "GET /api/audit → 200": {
-            "application/json": {
-                "default": {
-                    "success": True,
-                    "data": {
-                        "entries": [
-                            {
-                                "seq": 1,
-                                "timestamp": "2026-01-01T00:00:00.000Z",
-                                "action": "stream.create",
-                                "resourceType": "stream",
-                                "resourceId": "stream-abc123",
-                                "correlationId": "req_abc123",
-                                "meta": None,
-                            },
-                        ],
-                        "total": 1,
-                    },
-                    "meta": {
-                        "timestamp": "2026-01-01T00:00:00.000Z",
-                        "requestId": "req_abc123",
-                    },
-                },
-            },
-        },
-        "GET /api/audit → 401": {
-            "application/json": {
-                "default": {
-                    "success": False,
-                    "error": {
-                        "code": "UNAUTHORIZED",
-                        "message": "Authentication required to access this resource",
-                        "requestId": "req_abc123",
-                    },
-                },
-            },
-        },
-        "GET /api/audit → 403": {
+        "POST /api/auth/revoke → 403": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -1098,13 +1291,57 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "GET /api/audit → 406": {
+        "GET /api/audit/export → 200": {
+            "text/csv": {
+                "default": "id,seq,timestamp,action,resource_type,resource_id,correlation_id,meta\n\"audit-001\",\"1\",\"2026-01-01T00:00:00.000Z\",\"STREAM_CREATED\",\"stream\",\"stream-abc123\",\"req_abc123\",\"{}\"\n",
+            },
+            "application/x-ndjson": {
+                "default": "{\"id\":\"audit-001\",\"seq\":1,\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"action\":\"STREAM_CREATED\",\"resourceType\":\"stream\",\"resourceId\":\"stream-abc123\",\"correlationId\":\"req_abc123\",\"meta\":{}}\n",
+            },
+        },
+        "GET /api/audit/export → 400": {
             "application/json": {
                 "default": {
                     "success": False,
                     "error": {
-                        "code": "NOT_ACCEPTABLE",
-                        "message": "Content type specified in Accept header is not supported",
+                        "code": "VALIDATION_ERROR",
+                        "message": "Request validation failed",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit/export → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit/export → 403": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Insufficient permissions to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/audit/export → 500": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "INTERNAL_ERROR",
+                        "message": "An unexpected error occurred",
                         "requestId": "req_abc123",
                     },
                 },
@@ -1186,6 +1423,195 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                     "error": {
                         "code": "NOT_ACCEPTABLE",
                         "message": "Content type specified in Accept header is not supported",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "PUT /api/privacy/consent → 200": {
+            "application/json": {
+                "default": {
+                    "success": True,
+                    "data": {
+                        "consent": {
+                            "analytics_optout": True,
+                            "marketing_optout": False,
+                            "biometric_processing_consent": False,
+                            "created_at": "2026-01-01T00:00:00.000Z",
+                            "updated_at": "2026-01-01T00:00:00.000Z",
+                        },
+                    },
+                    "meta": {
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "PUT /api/privacy/consent → 400": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": "Request validation failed",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "PUT /api/privacy/consent → 405": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "METHOD_NOT_ALLOWED",
+                        "message": "POST is not allowed on this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "PUT /api/privacy/consent → 503": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "SERVICE_UNAVAILABLE",
+                        "message": "Service temporarily unavailable",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/privacy/consent/{address} → 200": {
+            "application/json": {
+                "default": {
+                    "success": True,
+                    "data": {
+                        "consent": {
+                            "analytics_optout": True,
+                            "marketing_optout": False,
+                            "biometric_processing_consent": False,
+                            "created_at": "2026-01-01T00:00:00.000Z",
+                            "updated_at": "2026-01-01T00:00:00.000Z",
+                        },
+                    },
+                    "meta": {
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/privacy/consent/{address} → 400": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "VALIDATION_ERROR",
+                        "message": "Request validation failed",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/privacy/consent/{address} → 404": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "NOT_FOUND",
+                        "message": "Resource not found",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/privacy/consent/{address} → 405": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "METHOD_NOT_ALLOWED",
+                        "message": "POST is not allowed on this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "GET /api/privacy/consent/{address} → 503": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "SERVICE_UNAVAILABLE",
+                        "message": "Service temporarily unavailable",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "DELETE /api/privacy/erasure/{recipientAddress} → 200": {
+            "application/json": {
+                "default": {
+                    "success": True,
+                    "data": {
+                        "erased": True,
+                        "rowsErased": 2,
+                        "rowsSkippedLegalHold": 1,
+                        "message": "2 row(s) erased. 1 row(s) skipped due to legal hold.",
+                    },
+                    "meta": {
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "DELETE /api/privacy/erasure/{recipientAddress} → 400": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "INVALID_ADDRESS",
+                        "message": "recipientAddress must be a valid Stellar account address.",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "DELETE /api/privacy/erasure/{recipientAddress} → 401": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication required to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "DELETE /api/privacy/erasure/{recipientAddress} → 403": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Insufficient permissions to access this resource",
+                        "requestId": "req_abc123",
+                    },
+                },
+            },
+        },
+        "DELETE /api/privacy/erasure/{recipientAddress} → 500": {
+            "application/json": {
+                "default": {
+                    "success": False,
+                    "error": {
+                        "code": "ERASURE_FAILED",
+                        "message": "An internal error occurred while processing the erasure request.",
                         "requestId": "req_abc123",
                     },
                 },
@@ -1660,6 +2086,10 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                     "key": "flx_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
                     "prefix": "flx_a1b2",
                     "createdAt": "2026-01-01T00:00:00.000Z",
+                    "scopes": [
+                        "streams:read",
+                        "streams:write",
+                    ],
                 },
             },
         },
@@ -1707,6 +2137,10 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                     "key": "flx_newrotatedkey000000000000000000",
                     "prefix": "flx_new",
                     "createdAt": "2026-01-01T00:00:00.000Z",
+                    "scopes": [
+                        "streams:read",
+                        "streams:write",
+                    ],
                 },
             },
         },
@@ -2126,7 +2560,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /admin/dlq/{id}/retry → 200": {
+        "POST /admin/dlq/{id}/replay → 200": {
             "application/json": {
                 "default": {
                     "success": True,
@@ -2150,7 +2584,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /admin/dlq/{id}/retry → 400": {
+        "POST /admin/dlq/{id}/replay → 400": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -2162,7 +2596,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /admin/dlq/{id}/retry → 401": {
+        "POST /admin/dlq/{id}/replay → 401": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -2174,7 +2608,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /admin/dlq/{id}/retry → 403": {
+        "POST /admin/dlq/{id}/replay → 403": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -2186,7 +2620,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
-        "POST /admin/dlq/{id}/retry → 404": {
+        "POST /admin/dlq/{id}/replay → 404": {
             "application/json": {
                 "default": {
                     "success": False,
@@ -2920,8 +3354,34 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
                 },
             },
         },
+        "POST /api/auth/challenge": {
+            "application/json": {
+                "default": {
+                    "address": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+                },
+            },
+        },
         "POST /api/auth/session": {
             "application/json": {},
+        },
+        "POST /api/auth/revoke": {
+            "application/json": {
+                "default": {
+                    "jti": "2a4f6c8e-1234-5678-90ab-cdef12345678",
+                    "exp": 1798761600,
+                    "ttl": 3600,
+                },
+            },
+        },
+        "PUT /api/privacy/consent": {
+            "application/json": {
+                "default": {
+                    "address": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+                    "analytics_optout": True,
+                    "marketing_optout": False,
+                    "biometric_processing_consent": False,
+                },
+            },
         },
         "PUT /api/admin/pause": {
             "application/json": {
@@ -2949,7 +3409,7 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
         "POST /api/admin/api-keys": {
             "application/json": {},
         },
-        "POST /admin/dlq/{id}/retry": {
+        "POST /admin/dlq/{id}/replay": {
             "application/json": {
                 "default": {
                     "failed": True,
@@ -3071,10 +3531,19 @@ OPENAPI_FIXTURES: Dict[str, Any] = {
         "GET /api/streams/{id}/export.jsonld → 304 Last-Modified": {
             "default": "Thu, 01 Jan 2026 00:00:00 GMT",
         },
+        "GET /api/audit/export → 200 Content-Disposition": {
+            "default": "attachment; filename=\"audit-export-2026-01-01T00-00-00-000Z.csv\"",
+        },
+        "PUT /api/privacy/consent → 405 Allow": {
+            "default": "PUT",
+        },
+        "GET /api/privacy/consent/{address} → 405 Allow": {
+            "default": "GET, HEAD",
+        },
     },
     "schemas": {
         "DecimalString": "1000000.0000000",
-        "StellarAddress": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+        "StellarAddress": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "StreamStatus": "active",
         "Stream.id": "stream-abc123",
         "Stream.startTime": 1700000000,

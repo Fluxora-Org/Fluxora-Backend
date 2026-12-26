@@ -12,7 +12,7 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from typing import Optional, Dict, Any, Union, List, cast
+from typing import Optional, Dict, Any, Union, List, Callable, cast
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
@@ -22,6 +22,7 @@ from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
 from .models import (
     CancelStreamResponse,
+    ChallengeResponse,
     CreateStreamRequest,
     HealthResponse,
     LivenessResponse,
@@ -120,7 +121,7 @@ class FluxoraClient:
         self.timeout = timeout
         self.retry = self._normalize_retry(retry)
         self.headers: Dict[str, str] = {
-            "User-Agent": "FluxoraPythonSDK/1.0.0",
+            "User-Agent": "FluxoraPythonSDK/0.2.0",
             "User-Agent": "FluxoraPythonSDK/0.2.0",
             "Accept": "application/json",
         }
@@ -263,6 +264,17 @@ class FluxoraClient:
                     )
                 )
 
+                is_in_flight_conflict = (
+                    err.code == 409
+                    and not is_idempotency_conflict
+                    and is_idempotent_post
+                    and err_code.upper() == "CONFLICT"
+                    and (
+                        "in-flight" in hint.lower()
+                        or "already being processed" in err_msg.lower()
+                    )
+                )
+
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp_bytes = resp.read()
@@ -308,17 +320,6 @@ class FluxoraClient:
                 stored_hash = err_details.get("storedHash") if isinstance(err_details, dict) else None
                 incoming_hash = err_details.get("incomingHash") if isinstance(err_details, dict) else None
                 raise IdempotencyConflictError(
-                is_in_flight_conflict = (
-                    err.code == 409
-                    and not is_idempotency_conflict
-                    and is_idempotent_post
-                    and err_code.upper() == "CONFLICT"
-                    and (
-                        "in-flight" in hint.lower()
-                        or "already being processed" in err_msg.lower()
-                    )
-                )
-
                 if is_idempotency_conflict:
                     stored_hash = err_data.get("stored_hash") or (
                         details.get("stored_hash") if isinstance(details, dict) else None
@@ -416,14 +417,40 @@ class FluxoraClient:
 
     # --- Auth Endpoints ---
 
-    def create_session(self, address: str, role: str = "viewer") -> SessionResponse:
+    def create_auth_challenge(self, address: str) -> ChallengeResponse:
         """
-        POST /api/auth/session - Issue JWT session token for a Stellar address.
+        POST /api/auth/challenge - Request a single-use Stellar authentication challenge.
 
         :param address: Stellar G-address public key.
-        :param role: Role string ('operator' or 'viewer').
         """
-        response = self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        response = self._request("POST", "/api/auth/challenge", json_data={"address": address})
+        return cast(ChallengeResponse, response)
+
+    def create_session(
+        self,
+        address: str,
+        signer: Callable[[str], str],
+    ) -> SessionResponse:
+        """
+        POST /api/auth/challenge + POST /api/auth/session - Issue JWT session token
+        after signing a server-issued single-use challenge.
+
+        :param address: Stellar G-address public key.
+        :param signer: Callback accepting the canonical challenge string and returning a base64/hex Ed25519 signature.
+        """
+        challenge_resp = self.create_auth_challenge(address)
+        challenge_data = challenge_resp.get("data", challenge_resp) if isinstance(challenge_resp, dict) else {}
+        challenge = challenge_data.get("challenge") if isinstance(challenge_data, dict) else None
+        if not challenge:
+            raise ValidationError("Auth challenge response did not contain a challenge")
+        signature = signer(challenge)
+        if not signature:
+            raise ValidationError("signer returned an empty signature for create_session")
+        response = self._request(
+            "POST",
+            "/api/auth/session",
+            json_data={"address": address, "challenge": challenge, "signature": signature},
+        )
         return cast(SessionResponse, response)
 
     # --- Stream Endpoints ---
@@ -720,10 +747,7 @@ class FluxoraClient:
 
     # --- Internal Endpoints ---
 
-    def trigger_indexer_sync(self, ledger_sequence: int) -> Dict[str, Any]:
-        """POST /internal/indexer/sync - Trigger internal indexer synchronization."""
-        return self._request("POST", "/internal/indexer/sync", json_data={"ledgerSequence": ledger_sequence})
-
+    
     def start_indexer_replay(self, contract_id: str, ledger: int) -> Dict[str, Any]:
         """POST /internal/indexer/events/replay - Trigger historical contract event replay."""
         return self._request("POST", "/internal/indexer/events/replay", json_data={"contract_id": contract_id, "ledger": ledger})

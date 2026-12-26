@@ -37,6 +37,8 @@ import type {
   StreamCreateResponse,
   HealthResponse,
   RootResponse,
+  AuthChallengeResponse,
+  ChallengeSigner,
   AuthSessionResponse,
   PrivacyConsent,
   PrivacyConsentResponse,
@@ -145,6 +147,7 @@ export interface FluxoraClientConfig {
    * Opt-in bounded retry policy. Defaults to `maxAttempts: 1` (retries disabled).
    */
   retry?: RetryConfig;
+  /**
    * Default request timeout in milliseconds. When set, requests abort with a
    * `TimeoutError` after this duration. Matches the Python SDK default (30 s)
    * when callers pass `30000`. Omit to disable the client-side timeout.
@@ -471,19 +474,52 @@ export class FluxoraClient {
   // ── Auth Endpoints ─────────────────────────────────────────────────────────
 
   /**
-   * POST /api/auth/session — Create an authenticated session.
-   *
-   * Issues a signed JWT for use as a Bearer token on subsequent requests.
+   * POST /api/auth/challenge — Request a single-use Stellar authentication challenge.
    *
    * @param address - Stellar public key (56-char G…).
-   * @param role    - User role (defaults to `'viewer'`).
    * @throws {ValidationError} When `address` is empty.
-   * @throws {FluxoraApiError} On 400 (invalid address format).
+   * @throws {FluxoraApiError} On 400 (invalid address format) or 429 (rate-limited).
    */
-  async createSession(address: string, role = 'viewer', options: RequestOptions = {}): Promise<AuthSessionResponse> {
+  async createAuthChallenge(address: string, options: RequestOptions = {}): Promise<AuthChallengeResponse> {
+    if (!address) throw new ValidationError('address is required for createAuthChallenge');
+    return this.request<AuthChallengeResponse>('POST', '/api/auth/challenge', {
+      body: { address },
+      ...options,
+    });
+  }
+
+  /**
+   * POST /api/auth/challenge + POST /api/auth/session — Create an authenticated session.
+   *
+   * Requests a single-use challenge for `address`, invokes `signer(challenge)`
+   * to produce an Ed25519 signature proving key ownership, and exchanges the
+   * signed challenge for a Fluxora JWT.
+   *
+   * @param address - Stellar public key (56-char G…).
+   * @param signer  - Callback that signs the canonical challenge text and returns a base64 or hex signature.
+   * @throws {ValidationError} When `address` is empty or `signer` is missing / returns an empty signature.
+   * @throws {FluxoraApiError} On 400/401/429 API errors.
+   */
+  async createSession(
+    address: string,
+    signer: ChallengeSigner,
+    options: RequestOptions = {},
+  ): Promise<AuthSessionResponse> {
     if (!address) throw new ValidationError('address is required for createSession');
+    if (typeof signer !== 'function') {
+      throw new ValidationError('signer callback is required for createSession');
+    }
+    const challengeRes = await this.createAuthChallenge(address, options);
+    const challenge = challengeRes.data?.challenge;
+    if (!challenge) {
+      throw new ValidationError('Auth challenge response did not contain a challenge');
+    }
+    const signature = await signer(challenge);
+    if (!signature) {
+      throw new ValidationError('signer returned an empty signature for createSession');
+    }
     return this.request<AuthSessionResponse>('POST', '/api/auth/session', {
-      body: { address, role },
+      body: { address, challenge, signature },
       ...options,
     });
   }
