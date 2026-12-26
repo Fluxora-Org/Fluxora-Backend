@@ -16,7 +16,6 @@ import {
   STELLAR_DECIMALS,
 } from '../serialization/decimal.js';
 import { extendZodWithOpenApi } from '@asteasolutions/zod-to-openapi';
-import { MAX_DECIMAL_INTEGER_PART, STELLAR_DECIMALS } from '../serialization/decimal.js';
 import { STELLAR_ACCOUNT_PUBLIC_KEY_REGEX } from './stellarAddress.js';
 
 // Zod 4 does not retrofit `.openapi()` onto schemas created before the prototype

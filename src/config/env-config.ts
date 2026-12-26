@@ -106,6 +106,10 @@ export interface Config {
   oidcIssuerUrl?: string | undefined;
   /** Expected `aud` (client_id) claim for OIDC ID tokens. */
   oidcAudience?: string | undefined;
+  /** Allowlisted Stellar addresses that receive the `operator` role on signed challenge sessions. */
+  operatorAddresses: string[];
+  /** Legacy flag allowing unsigned POST /api/auth/session requests. Defaults to true only in development. */
+  authAllowUnsignedSessions: boolean;
 
   maxRequestSizeBytes: number;
   maxJsonDepth: number;
@@ -441,6 +445,8 @@ function toConfig(env: ParsedEnv): Config {
 
     oidcIssuerUrl: env.OIDC_ISSUER_URL,
     oidcAudience: env.OIDC_AUDIENCE,
+    operatorAddresses: splitCommaSeparated(env.OPERATOR_ADDRESSES) ?? [],
+    authAllowUnsignedSessions: env.AUTH_ALLOW_UNSIGNED_SESSIONS ?? env.NODE_ENV === 'development',
 
     maxRequestSizeBytes: env.MAX_REQUEST_SIZE,
     maxJsonDepth: env.MAX_JSON_DEPTH,

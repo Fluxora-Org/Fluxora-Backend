@@ -635,17 +635,20 @@ describe('fluxora/client.py', () => {
 
   // ── Auth endpoints ──────────────────────────────────────────────────────────
   describe('Auth endpoints', () => {
+    it('create_auth_challenge() → POST /api/auth/challenge', () => {
+      expect(content).toContain('def create_auth_challenge(self, address: str) -> ChallengeResponse:');
+      expect(content).toContain('"/api/auth/challenge"');
+    });
+
     it('create_session() → POST /api/auth/session', () => {
       expect(content).toContain('def create_session(');
       expect(content).toContain('"/api/auth/session"');
     });
 
-    it('create_session accepts address and role parameters', () => {
+    it('create_session accepts address and signer callback parameters', () => {
       expect(content).toContain('address: str');
-      expect(content).toContain('role: str');
-      expect(content).toContain(
-        'create_session(self, address: str, role: str = "viewer") -> SessionResponse',
-      );
+      expect(content).toContain('signer: Callable[[str], str]');
+      expect(content).toContain(') -> SessionResponse:');
     });
   });
 

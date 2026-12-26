@@ -468,12 +468,12 @@ client = FluxoraClient(base_url="http://localhost:3000")
 health = client.get_health()
 print(f"Service status: {health.get('status')}")
 
-# 2. Create an auth session
+# 2. Create an auth session by signing a server-issued challenge
 session = client.create_session(
     address="GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX",
-    role="operator"
+    signer=lambda challenge: sign_with_stellar_keypair(challenge),
 )
-client.set_bearer_token(session.get("token"))
+client.set_bearer_token(session.get("data", session).get("token"))
 
 # 3. Create a stream with idempotency key
 idempotency_key = generate_idempotency_key()
@@ -982,7 +982,7 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from typing import Optional, Dict, Any, Union, List, cast
+from typing import Optional, Dict, Any, Union, List, Callable, cast
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Optional, Dict, Any, Union, List, Tuple, Sequence
@@ -992,6 +992,7 @@ from .exceptions import ApiError, IdempotencyConflictError, ValidationError
 from .idempotency import generate_idempotency_key
 from .models import (
     CancelStreamResponse,
+    ChallengeResponse,
     CreateStreamRequest,
     HealthResponse,
     LivenessResponse,
@@ -1386,14 +1387,40 @@ class FluxoraClient:
 
     # --- Auth Endpoints ---
 
-    def create_session(self, address: str, role: str = "viewer") -> SessionResponse:
+    def create_auth_challenge(self, address: str) -> ChallengeResponse:
         """
-        POST /api/auth/session - Issue JWT session token for a Stellar address.
+        POST /api/auth/challenge - Request a single-use Stellar authentication challenge.
 
         :param address: Stellar G-address public key.
-        :param role: Role string ('operator' or 'viewer').
         """
-        response = self._request("POST", "/api/auth/session", json_data={"address": address, "role": role})
+        response = self._request("POST", "/api/auth/challenge", json_data={"address": address})
+        return cast(ChallengeResponse, response)
+
+    def create_session(
+        self,
+        address: str,
+        signer: Callable[[str], str],
+    ) -> SessionResponse:
+        """
+        POST /api/auth/challenge + POST /api/auth/session - Issue JWT session token
+        after signing a server-issued single-use challenge.
+
+        :param address: Stellar G-address public key.
+        :param signer: Callback accepting the canonical challenge string and returning a base64/hex Ed25519 signature.
+        """
+        challenge_resp = self.create_auth_challenge(address)
+        challenge_data = challenge_resp.get("data", challenge_resp) if isinstance(challenge_resp, dict) else {}
+        challenge = challenge_data.get("challenge") if isinstance(challenge_data, dict) else None
+        if not challenge:
+            raise ValidationError("Auth challenge response did not contain a challenge")
+        signature = signer(challenge)
+        if not signature:
+            raise ValidationError("signer returned an empty signature for create_session")
+        response = self._request(
+            "POST",
+            "/api/auth/session",
+            json_data={"address": address, "challenge": challenge, "signature": signature},
+        )
         return cast(SessionResponse, response)
 
     # --- Stream Endpoints ---
@@ -1495,11 +1522,11 @@ class FluxoraClient:
 
         .. note::
             **Breaking change from v0.1.x**: previous versions returned the full
-            ``{ success, data: { stream }, meta }`` envelope. v0.2.0 onwards returns
-            ``data["stream"]`` directly, matching the TypeScript SDK behaviour.
+            \`\`{ success, data: { stream }, meta }\`\` envelope. v0.2.0 onwards returns
+            \`\`data["stream"]\`\` directly, matching the TypeScript SDK behaviour.
 
         :param stream_id: The stream identifier.
-        :raises ValidationError: When ``stream_id`` is empty.
+        :raises ValidationError: When \`\`stream_id\`\` is empty.
         :raises ApiError: On 404 (not found) or 503.
         """
         if not stream_id:
@@ -1516,9 +1543,9 @@ class FluxoraClient:
         PATCH /api/streams/{streamId}/status - Transition a stream to a new lifecycle status.
 
         :param stream_id: The stream identifier.
-        :param new_status: Target status. Must be one of ``active``, ``paused``,
-            ``completed``, or ``cancelled``.
-        :raises ValidationError: When ``stream_id`` is empty or ``new_status`` is not
+        :param new_status: Target status. Must be one of \`\`active\`\`, \`\`paused\`\`,
+            \`\`completed\`\`, or \`\`cancelled\`\`.
+        :raises ValidationError: When \`\`stream_id\`\` is empty or \`\`new_status\`\` is not
             one of the permitted values.
         :raises ApiError: On 409 (invalid state transition) or 404.
         """
@@ -1569,8 +1596,8 @@ class FluxoraClient:
         schedule, and trust boundaries. The response is returned as-is (no envelope
         unwrapping) matching the TypeScript SDK behaviour.
 
-        :return: Policy document dict with ``piiPolicy``, ``service``, ``version``,
-            and ``_links`` keys.
+        :return: Policy document dict with \`\`piiPolicy\`\`, \`\`service\`\`, \`\`version\`\`,
+            and \`\`_links\`\` keys.
         """
         return self._request("GET", "/api/privacy/policy")
 
@@ -1582,7 +1609,7 @@ class FluxoraClient:
         The response is returned as-is (no envelope unwrapping) matching the TypeScript
         SDK behaviour.
 
-        :return: Dict with ``retentionSchedule``, ``legalHold``, and ``_links`` keys.
+        :return: Dict with \`\`retentionSchedule\`\`, \`\`legalHold\`\`, and \`\`_links\`\` keys.
         """
         return self._request("GET", "/api/privacy/retention")
 
@@ -1599,8 +1626,8 @@ class FluxoraClient:
         The plaintext Stellar address is accepted only at the HTTP boundary; the server
         converts it to a keyed HMAC and never stores it in plaintext.
 
-        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
-        matching the shape returned by the TypeScript SDK's ``putPrivacyConsent``.
+        Returns the \`\`consent\`\` object directly (unwrapped from \`\`data.consent\`\`),
+        matching the shape returned by the TypeScript SDK's \`\`putPrivacyConsent\`\`.
 
         :param address: Stellar public key identifying the user (G + 55 base32 chars).
         :param analytics_optout: Whether the user opts out of analytics.
@@ -1621,11 +1648,11 @@ class FluxoraClient:
         """
         GET /api/privacy/consent/{address} - Fetch a user's current consent record.
 
-        Returns the ``consent`` object directly (unwrapped from ``data.consent``),
-        matching the shape returned by the TypeScript SDK's ``getPrivacyConsent``.
+        Returns the \`\`consent\`\` object directly (unwrapped from \`\`data.consent\`\`),
+        matching the shape returned by the TypeScript SDK's \`\`getPrivacyConsent\`\`.
 
         :param address: Stellar public key of the user whose consent record to retrieve.
-        :raises ValidationError: When ``address`` is empty.
+        :raises ValidationError: When \`\`address\`\` is empty.
         :raises ApiError: On 400 (invalid address), 404 (not found), or 503 (pool exhausted).
         """
         if not address:

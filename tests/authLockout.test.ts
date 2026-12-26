@@ -10,10 +10,13 @@
  * - Concurrent request threshold protection
  */
 
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { AuthAttemptStore } from '../src/redis/authAttemptStore.js';
+import { resetAuthChallengeStore } from '../src/redis/authChallengeStore.js';
+import { encodeStellarPublicKey } from '../src/lib/stellarAuth.js';
 import { setAuthAttemptStore } from '../src/middleware/authLockout.js';
 import { authRouter } from '../src/routes/auth.js';
 import { correlationIdMiddleware } from '../src/middleware/correlationId.js';
@@ -172,6 +175,7 @@ let app: SupertestApp;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
+  resetAuthChallengeStore();
   process.env.NODE_ENV = 'test';
   process.env.JWT_SECRET = 'a-very-long-secret-key-for-testing-only-12345';
   initializeConfig();
@@ -422,5 +426,49 @@ describe('Auth lockout', () => {
       .send({ idToken: 'invalid-token', address: 'GRACE' });
 
     expect(failureRes.status).toBe(401);
+  });
+
+  it('locks out repeated failed challenge signatures on both /session and /challenge', async () => {
+    const makeKp = () => {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const spki = publicKey.export({ format: 'der', type: 'spki' });
+      const rawPub = spki.subarray(spki.length - 32);
+      return {
+        address: encodeStellarPublicKey(rawPub),
+        signText: (text: string) => sign(null, Buffer.from(text, 'utf8'), privateKey).toString('base64'),
+      };
+    };
+
+    const victim = makeKp();
+    const attacker = makeKp();
+
+    for (let i = 0; i < 5; i++) {
+      const cRes = await request(app)
+        .post('/api/auth/challenge')
+        .set('X-Forwarded-For', '198.51.100.25')
+        .send({ address: victim.address })
+        .expect(200);
+      const challenge = cRes.body.data.challenge;
+      await request(app)
+        .post('/api/auth/session')
+        .set('X-Forwarded-For', '198.51.100.25')
+        .send({ address: victim.address, challenge, signature: attacker.signText(challenge) })
+        .expect(401);
+    }
+
+    // 6th attempt to /challenge or /session from same IP or address is locked out
+    const lockedChallenge = await request(app)
+      .post('/api/auth/challenge')
+      .set('X-Forwarded-For', '198.51.100.25')
+      .send({ address: victim.address })
+      .expect(429);
+    expect(lockedChallenge.headers['retry-after']).toBeDefined();
+
+    const lockedSession = await request(app)
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '198.51.100.25')
+      .send({ address: victim.address, challenge: 'anything', signature: 'anything' })
+      .expect(429);
+    expect(lockedSession.headers['retry-after']).toBeDefined();
   });
 });

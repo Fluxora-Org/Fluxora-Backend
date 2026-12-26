@@ -81,12 +81,14 @@ issue #1519). 163 variables across 11 subsystems.
 | `API_KEY_PEPPER` | Server-side pepper mixed into every API-key hash. Keeping it out of the database means a leaked `api_keys` table cannot be brute-forced offline. Optional so non-API-key deployments still boot; required at runtime by the hashing helpers, which fail closed when it is absent. | — |
 | `API_KEY_PEPPER_PREVIOUS` | Previous API-key pepper, accepted while keys are re-hashed during rotation. | — |
 | `API_KEYS` | Comma-separated list of valid API keys. When set, API_KEY_PEPPER becomes required (superRefine invariant). | — |
+| `AUTH_ALLOW_UNSIGNED_SESSIONS` | Legacy feature flag allowing unsigned `POST /api/auth/session` requests without a signed challenge or OIDC ID token. Deprecated — defaults to `true` in `development` and `false` outside `development`. | — |
 | `INDEXER_WORKER_TOKEN` | Shared token indexer workers use to authenticate to the API. Required, min 32 chars. | — |
 | `JWT_EXPIRES_IN` | JWT lifetime string accepted by jsonwebtoken, e.g. '24h'. @default '24h' | `24h` |
 | `JWT_SECRET` | Signs JWTs. Required, minimum 32 characters. Values never appear in error messages. | — |
 | `JWT_SECRET_PREVIOUS` | Previous signing key, still accepted during key rotation. Min 32 chars. | — |
 | `OIDC_AUDIENCE` | Expected `aud` (client_id) claim on OIDC ID tokens. | — |
 | `OIDC_ISSUER_URL` | OIDC issuer base URL, e.g. https://accounts.example.com. JWKS is fetched from `${OIDC_ISSUER_URL}/.well-known/jwks.json`. Unset disables OIDC login. */ | — |
+| `OPERATOR_ADDRESSES` | Comma-separated allowlist of Stellar account addresses granted the `operator` role on signed challenge sessions. Unlisted addresses always receive `viewer`. @default unset (no self-service operator addresses) | — |
 | `PGCRYPTO_KEY` | pgcrypto column-encryption key for PII columns. Required in production (minimum 32 characters); optional otherwise. | — |
 | `PGCRYPTO_KEY_PREVIOUS` | Previous pgcrypto key, still used to read rows written before rotation. Min 32 chars. | — |
 
