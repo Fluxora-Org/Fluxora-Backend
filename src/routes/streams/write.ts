@@ -13,7 +13,6 @@ import {
   validationError,
 } from '../../middleware/errorHandler.js';
 import { requireIdempotencyKey, parseIdempotencyKeyHeader } from '../../middleware/requestProtection.js';
-import { authenticate, authenticateApiKey, requireAuth, requirePrincipal, requireScope } from '../../middleware/auth.js';
 import {
   authenticate,
   authenticateApiKey,
