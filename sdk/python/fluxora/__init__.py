@@ -19,11 +19,14 @@ from .fixtures import OPENAPI_FIXTURES
 from .models import (
     AcceptedResponse,
     CancelStreamResponse,
+    ChallengeResponse,
     CreateStreamRequest,
     ErrorResponse,
     EventReplayResponse,
     HealthResponse,
     LivenessResponse,
+    PrivacyConsent,
+    PrivacyConsentResponse,
     ReadinessResponse,
     ResponseMeta,
     RootResponse,
@@ -32,10 +35,10 @@ from .models import (
     StreamEventRecord,
     StreamListResponse,
     StreamResponse,
+    StreamUpdateResponse,
     SuccessResponse,
 )
 
-__version__ = "1.0.0"
 __version__ = "0.2.0"
 
 __all__ = [
@@ -53,11 +56,14 @@ __all__ = [
     "OPENAPI_FIXTURES",
     "AcceptedResponse",
     "CancelStreamResponse",
+    "ChallengeResponse",
     "CreateStreamRequest",
     "ErrorResponse",
     "EventReplayResponse",
     "HealthResponse",
     "LivenessResponse",
+    "PrivacyConsent",
+    "PrivacyConsentResponse",
     "ReadinessResponse",
     "ResponseMeta",
     "RootResponse",
@@ -66,5 +72,6 @@ __all__ = [
     "StreamEventRecord",
     "StreamListResponse",
     "StreamResponse",
+    "StreamUpdateResponse",
     "SuccessResponse",
 ]

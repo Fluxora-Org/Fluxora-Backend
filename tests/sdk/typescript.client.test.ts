@@ -254,44 +254,86 @@ describe('getHealthLive()', () => {
 // =============================================================================
 
 describe('createSession()', () => {
-  it('calls POST /api/auth/session with address and role', async () => {
+  it('requests a challenge, signs it with the callback, and calls POST /api/auth/session', async () => {
     const client = new FluxoraClient();
-    fetchMock.mockResolvedValueOnce(
-      makeResponse({ success: true, data: { token: 'jwt-abc', user: { address: 'GABC', role: 'operator' } } }),
+    const challengeText = 'Fluxora Authentication Challenge\nNonce: ' + 'a'.repeat(64);
+    fetchMock
+      .mockResolvedValueOnce(
+        makeResponse({
+          success: true,
+          data: {
+            challenge: challengeText,
+            address: 'GABC',
+            nonce: 'a'.repeat(64),
+            issuedAt: '2026-01-01T00:00:00.000Z',
+            expiresAt: '2026-01-01T00:05:00.000Z',
+            domain: 'localhost:3000',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({ success: true, data: { token: 'jwt-abc', user: { address: 'GABC', role: 'viewer' } } }),
+      );
+
+    const signer = vi.fn(async (challenge: string) => `sig-for:${challenge.slice(0, 10)}`);
+    const res = await client.createSession('GABC', signer);
+
+    expect(res.data.token).toBe('jwt-abc');
+    expect(signer).toHaveBeenCalledWith(challengeText);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'http://localhost:3000/api/auth/challenge',
+      expect.objectContaining({ method: 'POST' }),
     );
-    await client.createSession('GABC', 'operator');
-    expect(fetchMock).toHaveBeenCalledWith(
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
       'http://localhost:3000/api/auth/session',
       expect.objectContaining({ method: 'POST' }),
     );
-    const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-    expect(body).toEqual({ address: 'GABC', role: 'operator' });
-  });
-
-  it('defaults role to "viewer"', async () => {
-    const client = new FluxoraClient();
-    fetchMock.mockResolvedValueOnce(
-      makeResponse({ success: true, data: { token: 'jwt', user: { address: 'GABC', role: 'viewer' } } }),
-    );
-    await client.createSession('GABC');
-    const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-    expect(body.role).toBe('viewer');
+    const sessionBody = JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string);
+    expect(sessionBody).toEqual({
+      address: 'GABC',
+      challenge: challengeText,
+      signature: `sig-for:${challengeText.slice(0, 10)}`,
+    });
   });
 
   it('throws ValidationError when address is empty', async () => {
     const client = new FluxoraClient();
-    await expect(client.createSession('')).rejects.toThrow(ValidationError);
+    await expect(client.createSession('', () => 'sig')).rejects.toThrow(ValidationError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('sets Content-Type: application/json', async () => {
+  it('throws ValidationError when signer is missing or returns an empty signature', async () => {
     const client = new FluxoraClient();
+    await expect(client.createSession('GABC', undefined as any)).rejects.toThrow(ValidationError);
+
     fetchMock.mockResolvedValueOnce(
-      makeResponse({ success: true, data: { token: 'jwt' } }),
+      makeResponse({
+        success: true,
+        data: { challenge: 'Fluxora Authentication Challenge', address: 'GABC', nonce: 'a'.repeat(64), issuedAt: '', expiresAt: '', domain: '' },
+      }),
     );
-    await client.createSession('GABC');
-    const { headers } = fetchMock.mock.calls[0][1] as RequestInit;
-    expect((headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    await expect(client.createSession('GABC', () => '')).rejects.toThrow(ValidationError);
+  });
+
+  it('sets Content-Type: application/json on challenge and session requests', async () => {
+    const client = new FluxoraClient();
+    fetchMock
+      .mockResolvedValueOnce(
+        makeResponse({
+          success: true,
+          data: { challenge: 'challenge-text', address: 'GABC', nonce: 'a'.repeat(64), issuedAt: '', expiresAt: '', domain: '' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({ success: true, data: { token: 'jwt' } }),
+      );
+    await client.createSession('GABC', () => 'signed-value');
+    const { headers: h1 } = fetchMock.mock.calls[0][1] as RequestInit;
+    const { headers: h2 } = fetchMock.mock.calls[1][1] as RequestInit;
+    expect((h1 as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect((h2 as Record<string, string>)['Content-Type']).toBe('application/json');
   });
 });
 

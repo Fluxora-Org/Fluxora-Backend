@@ -122,23 +122,67 @@ revocation flips `active = false` so the key can no longer authenticate.
 | :--- | :--- | :--- | :--- |
 | `API_KEY_PEPPER` | String (≥ 32 chars) | Required to mint/validate keys | Server-side pepper mixed into every API-key hash. Keep it out of the database and rotate it only with a re-hash plan, since rotating it invalidates all existing keys. |
 
-# Authentication and Pluggable OIDC Support
+# Authentication: Stellar Challenge Signing & Pluggable OIDC Support
 
-Fluxora supports two parallel authentication paths at the session creation endpoint `POST /api/auth/session` to obtain a Fluxora JWT:
+Fluxora supports two parallel authentication paths at `POST /api/auth/session` to obtain a Fluxora JWT:
 
-1. **Shared-Secret Authentication (Fallback):** Generates a JWT using a static pre-configured secret.
+1. **Signed Stellar Challenge Authentication (Self-Service):** The caller proves control of a Stellar Ed25519 account by requesting a server-issued, single-use, short-lived challenge (`POST /api/auth/challenge`), signing it with the account's Ed25519 private key, and submitting `{ address, challenge, signature }` to `POST /api/auth/session`.
 2. **Pluggable OIDC/OAuth2 Authentication:** Exchanges an ID token from an external Identity Provider (SSO) for a Fluxora JWT.
 
 ---
 
 ## Configuration
 
-To enable OIDC/OAuth2 authentication, configure the following environment variables:
-
 | Environment Variable | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
+| `OPERATOR_ADDRESSES` | Comma-separated Stellar addresses | No | Allowlist of Stellar account addresses granted the `operator` role on signed challenge sessions. Unlisted self-service addresses always receive `viewer`. |
+| `AUTH_ALLOW_UNSIGNED_SESSIONS` | Boolean | No | Legacy deprecation flag allowing unsigned `POST /api/auth/session` requests for one release. Defaults to `true` in `development` and `false` outside `development`. Logs a deprecation warning when used. |
 | `OIDC_ISSUER_URL` | URL | No | The base URL of the identity provider (e.g. `https://keycloak.example.com/realms/myrealm` or `https://auth0.com`). If set, OIDC authentication is enabled. |
 | `OIDC_AUDIENCE` | String | No | The client ID / audience expected in incoming ID tokens. Signature claims validation will enforce this check if set. |
+
+---
+
+## Flow: Signed Stellar Challenge Authentication
+
+1. **Request a challenge** (`POST /api/auth/challenge`, rate-limited by `authLockoutMiddleware`):
+   ```http
+   POST /api/auth/challenge
+   Content-Type: application/json
+
+   {
+     "address": "GCSX22222222222222222222222222222222222222222222222222UV"
+   }
+   ```
+   The server generates a 32-byte random nonce, stores `nonce → { address, challenge, expiresAt }` in Redis (with an in-memory fallback) with a TTL of 5 minutes (300 seconds), and returns the canonical challenge text:
+   ```json
+   {
+     "success": true,
+     "data": {
+       "challenge": "Fluxora Authentication Challenge\nDomain: api.fluxora.io\nAddress: GCSX...\nNonce: <64-hex>\nIssued At: 2026-01-01T00:00:00.000Z\nExpires At: 2026-01-01T00:05:00.000Z",
+       "address": "GCSX...",
+       "nonce": "<64-hex>",
+       "issuedAt": "2026-01-01T00:00:00.000Z",
+       "expiresAt": "2026-01-01T00:05:00.000Z",
+       "domain": "api.fluxora.io"
+     }
+   }
+   ```
+2. **Sign the challenge** with the Stellar account's Ed25519 private key over the UTF-8 bytes of `challenge` (base64 or 128-char hex encoded).
+3. **Exchange for a JWT** (`POST /api/auth/session`, rate-limited by `authLockoutMiddleware`):
+   ```http
+   POST /api/auth/session
+   Content-Type: application/json
+
+   {
+     "address": "GCSX22222222222222222222222222222222222222222222222222UV",
+     "challenge": "Fluxora Authentication Challenge\n...",
+     "signature": "<base64-ed25519-signature>"
+   }
+   ```
+   The server atomically loads and deletes the nonce (single-use), verifies expiry, address match, canonical text match, and the Ed25519 signature against the account's public key. Failed attempts record a lockout failure for both source IP and Stellar address.
+
+- **Role enforcement:** Self-service sessions ignore any `role` field in the request body and always receive `viewer` unless the address is explicitly listed in `OPERATOR_ADDRESSES`.
+- **Legacy unsigned requests:** Rejected with `401` unless `AUTH_ALLOW_UNSIGNED_SESSIONS=true` (default `true` only in `development`).
 
 ---
 

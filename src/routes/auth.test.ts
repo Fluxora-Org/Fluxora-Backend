@@ -1,9 +1,12 @@
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { resetConfig, initializeConfig } from '../config/env.js';
 import { isErrorEnvelope } from '../utils/response.js';
+import { encodeStellarPublicKey } from '../lib/stellarAuth.js';
+import { resetAuthChallengeStore } from '../redis/authChallengeStore.js';
 
 vi.mock('../services/oidcProvider.js', () => ({
   verifyIdToken: vi.fn(),
@@ -31,6 +34,280 @@ function makeApp() {
   app.use(errorHandler);
   return app;
 }
+
+function makeStellarKeypair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const rawPub = spki.subarray(spki.length - 32);
+  const address = encodeStellarPublicKey(rawPub);
+  return {
+    address,
+    signChallenge: (challenge: string) =>
+      sign(null, Buffer.from(challenge, 'utf8'), privateKey).toString('base64'),
+  };
+}
+
+describe('POST /api/auth/challenge & signed POST /api/auth/session', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'test',
+      JWT_SECRET: 'test-secret-value-32-plus-characters',
+    };
+    delete process.env.AUTH_ALLOW_UNSIGNED_SESSIONS;
+    delete process.env.OPERATOR_ADDRESSES;
+    resetConfig();
+    initializeConfig();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('issues a single-use challenge with TTL <= 5 min and exchanges a valid signature for a viewer JWT', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .set('X-Forwarded-For', '203.0.113.50')
+      .send({ address: kp.address });
+
+    expect(challengeRes.status).toBe(200);
+    expect(challengeRes.headers['cache-control']).toBe('no-store');
+    expect(challengeRes.body.success).toBe(true);
+    const { challenge, address, nonce, issuedAt, expiresAt, domain } = challengeRes.body.data;
+    expect(address).toBe(kp.address);
+    expect(nonce).toMatch(/^[0-9a-f]{64}$/);
+    expect(domain).toBeTruthy();
+    expect(challenge).toContain(`Address: ${kp.address}`);
+    expect(challenge).toContain(`Nonce: ${nonce}`);
+    const ttlMs = Date.parse(expiresAt) - Date.parse(issuedAt);
+    expect(ttlMs).toBeGreaterThan(0);
+    expect(ttlMs).toBeLessThanOrEqual(5 * 60 * 1000);
+
+    const signature = kp.signChallenge(challenge);
+    const sessionRes = await request(app)
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.50')
+      .send({ address: kp.address, challenge, signature });
+
+    expect(sessionRes.status).toBe(200);
+    expect(sessionRes.body.success).toBe(true);
+    expect(sessionRes.body.data.token).toBeDefined();
+    expect(sessionRes.body.data.jti).toBeDefined();
+    expect(sessionRes.body.data.user).toEqual({ address: kp.address, role: 'viewer' });
+    expect(store.resetAttempts).toHaveBeenCalledWith('203.0.113.50');
+    expect(store.resetAttempts).toHaveBeenCalledWith(kp.address);
+  });
+
+  it('ignores role: operator on the self-service path and always issues viewer', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp.address });
+    const { challenge } = challengeRes.body.data;
+    const signature = kp.signChallenge(challenge);
+
+    const sessionRes = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge, signature, role: 'operator' });
+
+    expect(sessionRes.status).toBe(200);
+    expect(sessionRes.body.data.user.role).toBe('viewer');
+    const decoded = jwt.decode(sessionRes.body.data.token) as { role: string; permissions: string[] };
+    expect(decoded.role).toBe('viewer');
+    expect(decoded.permissions).toEqual(['streams:read']);
+  });
+
+  it('grants operator role when the signed address is listed in OPERATOR_ADDRESSES', async () => {
+    const kp = makeStellarKeypair();
+    process.env.OPERATOR_ADDRESSES = kp.address;
+    resetConfig();
+    initializeConfig();
+
+    const app = makeApp();
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp.address });
+    const { challenge } = challengeRes.body.data;
+    const signature = kp.signChallenge(challenge);
+
+    const sessionRes = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge, signature });
+
+    expect(sessionRes.status).toBe(200);
+    expect(sessionRes.body.data.user.role).toBe('operator');
+  });
+
+  it('rejects a signature from the wrong key with 401 and records failure', async () => {
+    const app = makeApp();
+    const kp1 = makeStellarKeypair();
+    const kp2 = makeStellarKeypair();
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(0),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp1.address });
+    const { challenge } = challengeRes.body.data;
+    const wrongSignature = kp2.signChallenge(challenge);
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .set('X-Forwarded-For', '203.0.113.51')
+      .send({ address: kp1.address, challenge, signature: wrongSignature });
+
+    expect(res.status).toBe(401);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+    expect(store.recordFailure).toHaveBeenCalledWith('203.0.113.51');
+    expect(store.recordFailure).toHaveBeenCalledWith(kp1.address);
+  });
+
+  it('rejects a reused nonce (single-use challenge) with 401', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp.address });
+    const { challenge } = challengeRes.body.data;
+    const signature = kp.signChallenge(challenge);
+
+    const first = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge, signature });
+    expect(first.status).toBe(200);
+
+    const replay = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge, signature });
+    expect(replay.status).toBe(401);
+    expect(replay.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('rejects an expired challenge with 401', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp.address });
+    const { challenge } = challengeRes.body.data;
+    const signature = kp.signChallenge(challenge);
+
+    // Advance past the 5-minute TTL
+    vi.advanceTimersByTime(5 * 60 * 1000 + 1000);
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge, signature });
+
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('rejects a challenge submitted with a different address with 401', async () => {
+    const app = makeApp();
+    const kp1 = makeStellarKeypair();
+    const kp2 = makeStellarKeypair();
+
+    const challengeRes = await request(app)
+      .post('/api/auth/challenge')
+      .send({ address: kp1.address });
+    const { challenge } = challengeRes.body.data;
+    const signatureByKp2 = kp2.signChallenge(challenge);
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp2.address, challenge, signature: signatureByKp2 });
+
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('rejects unsigned session requests by default outside development', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, role: 'operator' });
+
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('allows unsigned sessions only when AUTH_ALLOW_UNSIGNED_SESSIONS=true and still ignores role: operator', async () => {
+    process.env.AUTH_ALLOW_UNSIGNED_SESSIONS = 'true';
+    resetConfig();
+    initializeConfig();
+
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, role: 'operator' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user).toEqual({ address: kp.address, role: 'viewer' });
+  });
+
+  it('rate-limits POST /api/auth/challenge via authLockoutMiddleware', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+    const store = {
+      isLockedOut: vi.fn().mockResolvedValue(45),
+      recordFailure: vi.fn().mockResolvedValue(undefined),
+      resetAttempts: vi.fn().mockResolvedValue(undefined),
+    };
+    setAuthAttemptStore(store as any);
+
+    const res = await request(app)
+      .post('/api/auth/challenge')
+      .set('X-Forwarded-For', '203.0.113.52')
+      .send({ address: kp.address });
+
+    expect(res.status).toBe(429);
+    expect(res.headers['retry-after']).toBe('45');
+    expect(res.body.error.code).toBe('TOO_MANY_REQUESTS');
+  });
+
+  it('rejects invalid Stellar address on POST /api/auth/challenge with 400', async () => {
+    const res = await request(makeApp())
+      .post('/api/auth/challenge')
+      .send({ address: 'not-a-stellar-address' });
+
+    expect(res.status).toBe(400);
+    expect(isErrorEnvelope(res.body)).toBe(true);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+  });
+});
 
 describe('POST /api/auth/session — OIDC path', () => {
   const originalEnv = process.env;
@@ -157,7 +434,7 @@ describe('POST /api/auth/session — OIDC path', () => {
     expect(res.status).toBe(400);
     expect(isErrorEnvelope(res.body)).toBe(true);
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
-    expect(res.body.error.message).toMatch(/Stellar address is required/i);
+    expect(res.body.error.message).toBe('Invalid session request');
 
     const invalidRole = await request(makeApp())
       .post('/api/auth/session')
@@ -286,6 +563,7 @@ describe('POST /api/auth/session — jti claim', () => {
 
   beforeEach(() => {
     setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
     process.env = {
       ...originalEnv,
       NODE_ENV: 'development',
@@ -298,6 +576,123 @@ describe('POST /api/auth/session — jti claim', () => {
 
   afterEach(() => {
     setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('issues a token that decodes with a UUID jti', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+    const c = await request(app).post('/api/auth/challenge').send({ address: kp.address });
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge: c.body.data.challenge, signature: kp.signChallenge(c.body.data.challenge) });
+
+    expect(res.status).toBe(200);
+    const { token, jti } = res.body.data;
+    expect(token).toBeDefined();
+    expect(typeof jti).toBe('string');
+    expect(jti).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+
+    const decoded = jwt.decode(token) as { jti?: string };
+    expect(decoded?.jti).toBe(jti);
+  });
+
+  it('issues different jtis for two consecutive sessions', async () => {
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+
+    const c1 = await request(app).post('/api/auth/challenge').send({ address: kp.address });
+    const res1 = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge: c1.body.data.challenge, signature: kp.signChallenge(c1.body.data.challenge) });
+
+    const c2 = await request(app).post('/api/auth/challenge').send({ address: kp.address });
+    const res2 = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge: c2.body.data.challenge, signature: kp.signChallenge(c2.body.data.challenge) });
+
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res1.body.data.jti).toBeDefined();
+    expect(res2.body.data.jti).toBeDefined();
+    expect(res1.body.data.jti).not.toBe(res2.body.data.jti);
+  });
+
+  it('session response includes exp alongside jti', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const app = makeApp();
+    const kp = makeStellarKeypair();
+    const c = await request(app).post('/api/auth/challenge').send({ address: kp.address });
+
+    const res = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge: c.body.data.challenge, signature: kp.signChallenge(c.body.data.challenge) });
+
+    expect(res.status).toBe(200);
+    const { exp } = res.body.data;
+    expect(typeof exp).toBe('number');
+    expect(exp).toBeGreaterThan(before);
+  });
+});
+
+describe('jti revocation — authenticate rejects a revoked session token (#2069)', () => {
+  const originalEnv = process.env;
+
+  beforeEach(() => {
+    setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'development',
+      JWT_SECRET: 'test-secret-value-32-plus-characters',
+    };
+    resetConfig();
+    initializeConfig();
+    vi.clearAllMocks();
+    (mockIsRevoked as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+    (mockRevoke as ReturnType<typeof vi.fn>).mockResolvedValue({ revoked: true, ttlSeconds: 3600 });
+  });
+
+  afterEach(() => {
+    setAuthAttemptStore(null as any);
+    resetAuthChallengeStore();
+    process.env = originalEnv;
+    resetConfig();
+  });
+
+  it('rejects a token with token_revoked after its jti is revoked', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/auth', authRouter);
+    const { authenticate: mwAuthenticate, requireAuth: mwRequireAuth } = await import('../middleware/auth.js');
+    app.get('/protected', mwAuthenticate, mwRequireAuth, (_req, res) => res.json({ ok: true }));
+    app.use(errorHandler);
+
+    const kp = makeStellarKeypair();
+    const c = await request(app).post('/api/auth/challenge').send({ address: kp.address });
+    const sessionRes = await request(app)
+      .post('/api/auth/session')
+      .send({ address: kp.address, challenge: c.body.data.challenge, signature: kp.signChallenge(c.body.data.challenge) });
+
+    expect(sessionRes.status).toBe(200);
+    const { token, jti } = sessionRes.body.data;
+    expect(jti).toBeDefined();
+
+    (mockIsRevoked as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => id === jti);
+
+    const protectedRes = await request(app)
+      .get('/protected')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(protectedRes.status).toBe(401);
+    expect(isErrorEnvelope(protectedRes.body)).toBe(true);
+    expect(protectedRes.body.error.message).toBe('token_revoked');
+    expect(mockIsRevoked).toHaveBeenCalledWith(jti);
+  });
+});
+
 describe('GET /api/auth/csrf', () => {
   const originalEnv = process.env;
 
@@ -312,114 +707,6 @@ describe('GET /api/auth/csrf', () => {
     resetConfig();
   });
 
-  it('issues a token that decodes with a UUID jti', async () => {
-    const res = await request(makeApp())
-      .post('/api/auth/session')
-      .send({ address: 'GABC...XYZ', role: 'operator' });
-
-    expect(res.status).toBe(200);
-    const { token, jti } = res.body.data;
-    expect(token).toBeDefined();
-    // jti is returned in the response body
-    expect(typeof jti).toBe('string');
-    expect(jti).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
-
-    // The same jti must be embedded in the token itself
-    const decoded = jwt.decode(token) as { jti?: string };
-    expect(decoded?.jti).toBe(jti);
-  });
-
-  it('issues different jtis for two consecutive sessions', async () => {
-    const app = makeApp();
-
-    const res1 = await request(app)
-      .post('/api/auth/session')
-      .send({ address: 'GABC...XYZ', role: 'operator' });
-    const res2 = await request(app)
-      .post('/api/auth/session')
-      .send({ address: 'GABC...XYZ', role: 'operator' });
-
-    expect(res1.status).toBe(200);
-    expect(res2.status).toBe(200);
-    expect(res1.body.data.jti).toBeDefined();
-    expect(res2.body.data.jti).toBeDefined();
-    expect(res1.body.data.jti).not.toBe(res2.body.data.jti);
-  });
-
-  it('session response includes exp alongside jti', async () => {
-    const before = Math.floor(Date.now() / 1000);
-
-    const res = await request(makeApp())
-      .post('/api/auth/session')
-      .send({ address: 'GABC...XYZ', role: 'viewer' });
-
-    expect(res.status).toBe(200);
-    const { exp } = res.body.data;
-    expect(typeof exp).toBe('number');
-    // exp must be in the future
-    expect(exp).toBeGreaterThan(before);
-  });
-});
-
-describe('jti revocation — authenticate rejects a revoked session token (#2069)', () => {
-  const originalEnv = process.env;
-
-  beforeEach(() => {
-    setAuthAttemptStore(null as any);
-    process.env = {
-      ...originalEnv,
-      NODE_ENV: 'development',
-      JWT_SECRET: 'test-secret-value-32-plus-characters',
-    };
-    resetConfig();
-    initializeConfig();
-    vi.clearAllMocks();
-    // Default: not revoked
-    (mockIsRevoked as ReturnType<typeof vi.fn>).mockResolvedValue(false);
-    (mockRevoke as ReturnType<typeof vi.fn>).mockResolvedValue({ revoked: true, ttlSeconds: 3600 });
-  });
-
-  afterEach(() => {
-    setAuthAttemptStore(null as any);
-    process.env = originalEnv;
-    resetConfig();
-  });
-
-  it('rejects a token with token_revoked after its jti is revoked', async () => {
-    // 1. Issue a session and extract jti + exp.
-    const sessionRes = await request(makeApp())
-      .post('/api/auth/session')
-      .send({ address: 'GABC...XYZ', role: 'operator' });
-
-    expect(sessionRes.status).toBe(200);
-    const { token, jti, exp } = sessionRes.body.data;
-    expect(jti).toBeDefined();
-
-    // 2. Simulate revocation: the next isRevoked call for this jti returns true.
-    (mockIsRevoked as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => id === jti);
-
-    // Build a minimal app that exposes a protected route so we can confirm rejection.
-    const app = express();
-    app.use(express.json());
-    app.use('/api/auth', authRouter);
-    // A simple protected route that requires authentication
-    const { authenticate: mwAuthenticate, requireAuth: mwRequireAuth } = await import('../middleware/auth.js');
-    app.get('/protected', mwAuthenticate, mwRequireAuth, (_req, res) => res.json({ ok: true }));
-    app.use(errorHandler);
-
-    // 3. The revoked token must be rejected with token_revoked.
-    const protectedRes = await request(app)
-      .get('/protected')
-      .set('Authorization', `Bearer ${token}`);
-
-    expect(protectedRes.status).toBe(401);
-    expect(isErrorEnvelope(protectedRes.body)).toBe(true);
-    expect(protectedRes.body.error.message).toBe('token_revoked');
-
-    // Confirm isRevoked was called with the correct jti
-    expect(mockIsRevoked).toHaveBeenCalledWith(jti);
-
-    void exp; // used above in assertions
   it('sets the fluxora_csrf cookie, Cache-Control: no-store, and returns the token envelope', async () => {
     const res = await request(makeApp()).get('/api/auth/csrf');
 

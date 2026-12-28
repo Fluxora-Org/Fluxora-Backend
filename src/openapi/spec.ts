@@ -1105,8 +1105,65 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: '/api/auth/challenge',
+  summary: 'Issue a single-use Stellar authentication challenge',
+  description:
+    'Returns a short-lived (≤ 5 min), single-use canonical challenge string that the caller must sign with their Stellar Ed25519 keypair before calling POST /api/auth/session. Rate-limited by auth lockout.',
+  tags: ['auth'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            address: z
+              .string()
+              .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+          }),
+          example: {
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': {
+      description: 'Challenge issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            challenge: z.string(),
+            address: z.string(),
+            nonce: z.string(),
+            issuedAt: z.string(),
+            expiresAt: z.string(),
+            domain: z.string(),
+          }),
+          example: {
+            challenge:
+              'Fluxora Authentication Challenge\nDomain: api.fluxora.io\nAddress: GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN\nNonce: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nIssued At: 2026-01-01T00:00:00.000Z\nExpires At: 2026-01-01T00:05:00.000Z',
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+            nonce: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            issuedAt: '2026-01-01T00:00:00.000Z',
+            expiresAt: '2026-01-01T00:05:00.000Z',
+            domain: 'api.fluxora.io',
+          },
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '429': errorResponses['429'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: '/api/auth/session',
   summary: 'Create session (get JWT)',
+  description:
+    'Issues a Fluxora JWT after verifying either a Stellar Ed25519 signature over a server-issued challenge from POST /api/auth/challenge, or an external OIDC ID token. Self-service sessions receive the viewer role unless the address is in OPERATOR_ADDRESSES.',
   tags: ['auth'],
   request: {
     body: {
@@ -1118,7 +1175,14 @@ registry.registerPath({
               .string()
               .optional()
               .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
-            role: z.enum(['operator', 'viewer']).optional().openapi({ example: 'viewer' }),
+            challenge: z
+              .string()
+              .optional()
+              .openapi({ description: 'Canonical challenge text returned by POST /api/auth/challenge' }),
+            signature: z
+              .string()
+              .optional()
+              .openapi({ description: 'Base64- or hex-encoded Ed25519 signature over the challenge text' }),
             idToken: z.string().optional().openapi({ description: 'External OIDC ID token' }),
           }),
         },
@@ -1132,14 +1196,22 @@ registry.registerPath({
         'application/json': {
           schema: z.object({
             token: z.string(),
+            jti: z.string().optional(),
+            exp: z.number().optional(),
             user: z.object({ address: z.string(), role: z.string() }),
           }),
-          example: { token: 'eyJ...', user: { address: 'GAAZI4...', role: 'viewer' } },
+          example: {
+            token: 'eyJ...',
+            jti: '550e8400-e29b-41d4-a716-446655440000',
+            exp: 1798761600,
+            user: { address: 'GAAZI4...', role: 'viewer' },
+          },
         },
       },
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
+    '429': errorResponses['429'],
     '406': errorResponses['406'],
   },
 });
@@ -1868,8 +1940,65 @@ registry.registerPath({
 
 registry.registerPath({
   method: 'post',
+  path: '/api/auth/challenge',
+  summary: 'Issue a single-use Stellar authentication challenge',
+  description:
+    'Returns a short-lived (≤ 5 min), single-use canonical challenge string that the caller must sign with their Stellar Ed25519 keypair before calling POST /api/auth/session. Rate-limited by auth lockout.',
+  tags: ['auth'],
+  request: {
+    body: {
+      required: true,
+      content: {
+        'application/json': {
+          schema: z.object({
+            address: z
+              .string()
+              .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
+          }),
+          example: {
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    '200': {
+      description: 'Challenge issued',
+      content: {
+        'application/json': {
+          schema: z.object({
+            challenge: z.string(),
+            address: z.string(),
+            nonce: z.string(),
+            issuedAt: z.string(),
+            expiresAt: z.string(),
+            domain: z.string(),
+          }),
+          example: {
+            challenge:
+              'Fluxora Authentication Challenge\nDomain: api.fluxora.io\nAddress: GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN\nNonce: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nIssued At: 2026-01-01T00:00:00.000Z\nExpires At: 2026-01-01T00:05:00.000Z',
+            address: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+            nonce: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            issuedAt: '2026-01-01T00:00:00.000Z',
+            expiresAt: '2026-01-01T00:05:00.000Z',
+            domain: 'api.fluxora.io',
+          },
+        },
+      },
+    },
+    '400': errorResponses['400'],
+    '429': errorResponses['429'],
+    '406': errorResponses['406'],
+  },
+});
+
+registry.registerPath({
+  method: 'post',
   path: '/api/auth/session',
   summary: 'Create session (get JWT)',
+  description:
+    'Issues a Fluxora JWT after verifying either a Stellar Ed25519 signature over a server-issued challenge from POST /api/auth/challenge, or an external OIDC ID token. Self-service sessions receive the viewer role unless the address is in OPERATOR_ADDRESSES.',
   tags: ['auth'],
   request: {
     body: {
@@ -1881,7 +2010,14 @@ registry.registerPath({
               .string()
               .optional()
               .openapi({ example: 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN' }),
-            role: z.enum(['operator', 'viewer']).optional().openapi({ example: 'viewer' }),
+            challenge: z
+              .string()
+              .optional()
+              .openapi({ description: 'Canonical challenge text returned by POST /api/auth/challenge' }),
+            signature: z
+              .string()
+              .optional()
+              .openapi({ description: 'Base64- or hex-encoded Ed25519 signature over the challenge text' }),
             idToken: z.string().optional().openapi({ description: 'External OIDC ID token' }),
           }),
         },
@@ -1895,14 +2031,22 @@ registry.registerPath({
         'application/json': {
           schema: z.object({
             token: z.string(),
+            jti: z.string().optional(),
+            exp: z.number().optional(),
             user: z.object({ address: z.string(), role: z.string() }),
           }),
-          example: { token: 'eyJ...', user: { address: 'GAAZI4...', role: 'viewer' } },
+          example: {
+            token: 'eyJ...',
+            jti: '550e8400-e29b-41d4-a716-446655440000',
+            exp: 1798761600,
+            user: { address: 'GAAZI4...', role: 'viewer' },
+          },
         },
       },
     },
     '400': errorResponses['400'],
     '401': errorResponses['401'],
+    '429': errorResponses['429'],
     '406': errorResponses['406'],
   },
 });

@@ -74,6 +74,15 @@ export function generateToken(payload: UserPayload): string {
 }
 
 /**
+ * Extracts `jti` and `exp` from a freshly-signed JWT without re-verifying it.
+ * Used by POST /api/auth/session so route files do not import `jsonwebtoken` directly.
+ */
+export function decodeTokenMetadata(token: string): { jti?: string; exp?: number } {
+  const decoded = jwt.decode(token) as { jti?: string; exp?: number } | null;
+  return { jti: decoded?.jti, exp: decoded?.exp };
+}
+
+/**
  * Verifies a JWT and returns the decoded payload.
  */
 export function verifyToken(token: string): UserPayload {

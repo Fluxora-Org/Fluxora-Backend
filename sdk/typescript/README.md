@@ -1,6 +1,6 @@
 # @fluxora/sdk — TypeScript Client SDK
 
-> **Version**: 1.0.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
+> **Version**: 0.2.0 · **Generated from** `openapi.yaml` by `scripts/generate-sdk-ts.mjs`.
 > Do not edit by hand — run `pnpm generate:sdk:ts` to regenerate.
 
 Typed TypeScript client for the [Fluxora Backend API](../../docs/api.md).
@@ -214,11 +214,12 @@ surface is intentionally small:
 | `getHealth()` | GET /health |
 | `getHealthReady()` | GET /health/ready |
 | `getHealthLive()` | GET /health/live |
-| `createSession(address, role?)` | POST /api/auth/session |
+| `createAuthChallenge(address)` | POST /api/auth/challenge |
+| `createSession(address, signer)` | POST /api/auth/challenge + POST /api/auth/session |
 | `getPrivacyPolicy()` | GET /api/privacy/policy |
 | `getPrivacyRetention()` | GET /api/privacy/retention |
-| `putPrivacyConsent(consent)` | PUT /api/privacy/consent — **requires Bearer token; caller must own the address or be admin/DPO** |
-| `getPrivacyConsent(address)` | GET /api/privacy/consent/:address — **requires Bearer token; caller must own the address or be admin/DPO** |
+| `putPrivacyConsent(consent)` | PUT /api/privacy/consent |
+| `getPrivacyConsent(address)` | GET /api/privacy/consent/:address |
 | `queueWebhook(payload)` | POST /internal/webhooks/queue |
 | `getWebhookDelivery(id)` | GET /internal/webhooks/deliveries/:id |
 

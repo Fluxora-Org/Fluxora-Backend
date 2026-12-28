@@ -187,6 +187,13 @@ export interface RedisClient {
   setNx(key: string, value: string, pxMs: number): Promise<boolean>;
   del(key: string): Promise<void>;
   /**
+   * Atomically read and delete a key (single-use consumption).
+   *
+   * @nonRetryable The key may have been deleted server-side before a
+   * connection error was reported. Treat any error as final.
+   */
+  getDel?(key: string): Promise<string | null>;
+  /**
    * Delete only when the lock value still belongs to this owner.
    *
    * @nonRetryable The Lua CAS script is atomic but the reply can be lost
@@ -481,6 +488,18 @@ class IORedisClient implements RedisClient {
     assertRedisKey(key);
     return this.withCommandMetrics(async () => {
       await this.client.del(key);
+    });
+  }
+
+  async getDel(key: string): Promise<string | null> {
+    assertRedisKey(key);
+    return this.withCommandMetrics(async () => {
+      const result = await this.client.eval(
+        "local v = redis.call('get', KEYS[1]); if v then redis.call('del', KEYS[1]) end; return v",
+        1,
+        key,
+      );
+      return typeof result === 'string' ? result : null;
     });
   }
 
@@ -1053,6 +1072,10 @@ export class NoOpRedisClient implements RedisClient {
   async del(key: string): Promise<void> {
     assertRedisKey(key);
     return;
+  }
+  async getDel(key: string): Promise<string | null> {
+    assertRedisKey(key);
+    return null;
   }
   async exists(key: string): Promise<boolean> {
     assertRedisKey(key);

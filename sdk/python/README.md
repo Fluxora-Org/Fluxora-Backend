@@ -51,12 +51,12 @@ client = FluxoraClient(base_url="http://localhost:3000")
 health = client.get_health()
 print(f"Service status: {health.get('status')}")
 
-# 2. Create an auth session
+# 2. Create an auth session by signing a server-issued challenge
 session = client.create_session(
     address="GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX",
-    role="operator"
+    signer=lambda challenge: sign_with_stellar_keypair(challenge),
 )
-client.set_bearer_token(session.get("token"))
+client.set_bearer_token(session.get("data", session).get("token"))
 
 # 3. Create a stream with idempotency key
 idempotency_key = generate_idempotency_key()

@@ -1,7 +1,6 @@
 openapi: 3.1.0
 info:
   title: Fluxora HTTP API
-  version: 1.0.0
   version: 0.2.0
   description: |
     Fluxora Backend: Off-chain companion to the streaming contract.
@@ -162,15 +161,17 @@ paths:
                         type: boolean
                         description: Whether chain ingestion/indexing is paused.
 
-  /api/auth/session:
+  /api/auth/challenge:
     post:
-      summary: Create authentication session
-      operationId: createSession
+      summary: Issue authentication challenge
+      operationId: createAuthChallenge
       tags:
         - Auth
       description: |
-        Issues a JWT token for authenticated access to privileged endpoints.
-        In this iteration, any valid Stellar address can obtain a session.
+        Issues a single-use, short-lived (≤ 5 min) canonical challenge string
+        that the caller must sign with their Stellar Ed25519 keypair before
+        exchanging it for a session JWT at `POST /api/auth/session`.
+        Rate-limited by auth lockout middleware.
       requestBody:
         required: true
         content:
@@ -182,14 +183,62 @@ paths:
               properties:
                 address:
                   type: string
-                  description: Stellar public key
+                  description: Stellar public key (56-char G-address)
                   pattern: '^G[A-Z2-7]{55}$'
                   example: GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX
-                role:
+      responses:
+        '200':
+          description: Challenge issued successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many failed authentication attempts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/auth/session:
+    post:
+      summary: Create authentication session
+      operationId: createSession
+      tags:
+        - Auth
+      description: |
+        Issues a JWT token after verifying proof of Stellar account ownership
+        via an Ed25519 signature over a server-issued challenge from
+        `POST /api/auth/challenge`, or via an external OIDC ID token.
+        Self-service sessions always receive `viewer` unless the address is
+        explicitly allowlisted via `OPERATOR_ADDRESSES`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                address:
                   type: string
-                  enum: [operator, viewer]
-                  default: viewer
-                  description: User role for authorization
+                  description: Stellar public key (required for signed challenge flow)
+                  pattern: '^G[A-Z2-7]{55}$'
+                  example: GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX
+                challenge:
+                  type: string
+                  description: Canonical challenge text returned by POST /api/auth/challenge
+                signature:
+                  type: string
+                  description: Base64- or hex-encoded Ed25519 signature over the challenge text
+                idToken:
+                  type: string
+                  description: External OIDC ID token (alternative to signed challenge)
       responses:
         '200':
           description: Session created successfully
@@ -199,6 +248,18 @@ paths:
                 $ref: '#/components/schemas/SessionResponse'
         '400':
           description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or expired challenge/signature or credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many failed authentication attempts
           content:
             application/json:
               schema:
@@ -1394,6 +1455,45 @@ components:
               description: Detailed liveness report
         meta:
           $ref: '#/components/schemas/ResponseMeta'
+
+    ChallengeResponse:
+      type: object
+      required:
+        - success
+        - data
+        - meta
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        data:
+          type: object
+          required:
+            - challenge
+            - address
+            - nonce
+            - issuedAt
+            - expiresAt
+            - domain
+          properties:
+            challenge:
+              type: string
+              description: Canonical challenge text to sign with the Stellar Ed25519 keypair
+            address:
+              type: string
+              example: GBBD47UZQ5CYVVEUVRYNQZX3G5KRZTAYF5XSVS2UKMCCWW5LJJLXNVQX
+            nonce:
+              type: string
+              description: 64-character hex single-use nonce
+            issuedAt:
+              type: string
+              format: date-time
+            expiresAt:
+              type: string
+              format: date-time
+            domain:
+              type: string
+              example: api.fluxora.io
 
     SessionResponse:
       type: object

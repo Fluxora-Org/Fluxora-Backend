@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign } from 'node:crypto';
 import request from 'supertest';
 import { vi } from 'vitest';
 
@@ -24,6 +25,7 @@ vi.mock('../src/db/pool.js', () => ({
 
 import { app } from '../src/app.js';
 import { generateToken } from '../src/lib/auth.js';
+import { encodeStellarPublicKey } from '../src/lib/stellarAuth.js';
 import { initializeConfig, getConfig } from '../src/config/env.js';
 import jwt from 'jsonwebtoken';
 
@@ -77,14 +79,45 @@ describe('Auth Protected Routes', () => {
   });
 
   describe('POST /api/auth/session', () => {
-    it('should create a session and return a token', async () => {
+    function makeTestStellarKeypair() {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const spki = publicKey.export({ format: 'der', type: 'spki' });
+      const rawPub = spki.subarray(spki.length - 32);
+      const stellarAddress = encodeStellarPublicKey(rawPub);
+      return {
+        address: stellarAddress,
+        signChallenge: (challenge: string) =>
+          sign(null, Buffer.from(challenge, 'utf8'), privateKey).toString('base64'),
+      };
+    }
+
+    it('should create a session after signing a challenge and return a viewer token', async () => {
+      const kp = makeTestStellarKeypair();
+      const challengeRes = await request(app)
+        .post('/api/auth/challenge')
+        .send({ address: kp.address });
+
+      expect(challengeRes.status).toBe(200);
+      const challenge = challengeRes.body.data.challenge;
+      const signature = kp.signChallenge(challenge);
+
       const res = await request(app)
         .post('/api/auth/session')
-        .send({ address, role: 'operator' });
+        .send({ address: kp.address, challenge, signature, role: 'operator' });
 
       expect(res.status).toBe(200);
-      expect(res.body.token).toBeDefined();
-      expect(res.body.user.address).toBe(address);
+      expect(res.body.data.token).toBeDefined();
+      expect(res.body.data.user.address).toBe(kp.address);
+      expect(res.body.data.user.role).toBe('viewer');
+    });
+
+    it('should reject an unsigned session request by default outside development', async () => {
+      const res = await request(app)
+        .post('/api/auth/session')
+        .send({ address });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
     });
 
     it('should return 400 for invalid input', async () => {
@@ -94,15 +127,6 @@ describe('Auth Protected Routes', () => {
 
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');
-    });
-
-    it('should default role to viewer when not specified', async () => {
-      const res = await request(app)
-        .post('/api/auth/session')
-        .send({ address });
-
-      expect(res.status).toBe(200);
-      expect(res.body.user.role).toBe('viewer');
     });
   });
 

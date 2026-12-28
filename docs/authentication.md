@@ -19,7 +19,7 @@ Related reading:
 | **Issuer / Audience** | `fluxora` / `fluxora` |
 | **Signing secret** | `JWT_SECRET` env var (primary); `JWT_SECRET_PREVIOUS` accepted during rotation |
 | **Clock tolerance** | ±10 seconds |
-| **Source** | Issued by `POST /api/auth/session` (shared-secret or OIDC path) |
+| **Source** | Issued by `POST /api/auth/session` (signed Stellar challenge via `POST /api/auth/challenge`, or OIDC path) |
 
 **Token claims**
 
@@ -192,7 +192,7 @@ This mechanism authenticates **inbound** webhooks sent by external systems to `P
 
 ## 2. Auth Lockout
 
-`authLockoutMiddleware` (`src/middleware/authLockout.ts`) runs on `POST /api/auth/session`. It tracks failed attempts by **source IP** and **Stellar address** in a Redis-backed store (`AuthAttemptStore`). When either threshold is exceeded the endpoint returns `429 Too Many Requests` with a `Retry-After` header.
+`authLockoutMiddleware` (`src/middleware/authLockout.ts`) runs on `POST /api/auth/challenge` and `POST /api/auth/session`. It tracks failed attempts by **source IP** and **Stellar address** in a Redis-backed store (`AuthAttemptStore`). When either threshold is exceeded the endpoint returns `429 Too Many Requests` with a `Retry-After` header.
 
 The store is injected via `setAuthAttemptStore()` at startup; when no store is configured the middleware is a no-op.
 
@@ -240,7 +240,8 @@ The table below lists every route group, the credential(s) required, and any add
 | `/metrics` | GET | Admin Bearer (§1.3) | `requireAdminAuth` |
 | `/docs` | GET | None | — |
 | `/docs/openapi.json` | GET | None | — |
-| `/api/auth/session` | POST | None | Rate-limited by `authLockoutMiddleware`; accepts optional OIDC ID token (§1.6) |
+| `/api/auth/challenge` | POST | None | Rate-limited by `authLockoutMiddleware`; issues a single-use, ≤ 5 min challenge for a Stellar account |
+| `/api/auth/session` | POST | Signed challenge or OIDC ID token (§1.6) | Rate-limited by `authLockoutMiddleware`; verifies Ed25519 challenge signature (self-service always gets `viewer` unless in `OPERATOR_ADDRESSES`) or OIDC ID token |
 | `/api/auth/revoke` | POST | JWT Bearer (§1.1) | `requirePermission(admin:pause)` |
 | `/api/streams` | GET | JWT Bearer (§1.1) or API Key (§1.2) | `authenticateApiKey`, `requireScope(streams:read)` |
 | `/api/streams` | POST | JWT Bearer (§1.1) or API Key (§1.2) | `requirePrincipal`, `requireScope(streams:write)` (rejects both headers with `400 AMBIGUOUS_CREDENTIALS`) |
@@ -310,7 +311,9 @@ Some routes accept multiple credential types. The precedence rules are:
 | `src/middleware/adminAuth.ts` | `requireAdminAuth` |
 | `src/middleware/tokenAuth.ts` | `verifyWsToken` |
 | `src/middleware/authLockout.ts` | `authLockoutMiddleware`, `setAuthAttemptStore` |
-| `src/lib/auth.ts` | `generateToken`, `verifyToken` (HS256 sign / verify) |
+| `src/lib/auth.ts` | `generateToken`, `verifyToken`, `decodeTokenMetadata` (HS256 sign / verify) |
+| `src/lib/stellarAuth.ts` | Canonical challenge formatting, nonce parsing, and Stellar Ed25519 signature verification |
+| `src/redis/authChallengeStore.ts` | Single-use challenge nonce store (Redis with in-memory fallback, TTL ≤ 5 min) |
 | `src/lib/apiKey.ts` | `createApiKey`, `rotateApiKey`, `revokeApiKey`, `findRecordByRawKey`, `getApiKeyFromRequest` |
 | `src/services/oidcProvider.ts` | `verifyIdToken`, `getJwks`, `preventReplay` |
 | `src/redis/jwtRevocationStore.ts` | `revoke`, `isRevoked` |

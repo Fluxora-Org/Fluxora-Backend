@@ -6,7 +6,7 @@
  * co-presence invariant lives in the composed schema's `superRefine`.
  */
 import { z } from 'zod';
-import { optionalString, optionalUrlString } from './parsers.js';
+import { booleanEnv, optionalString, optionalUrlString } from './parsers.js';
 
 function secretWithMin(name: string, message: string) {
   return z.preprocess(
@@ -67,4 +67,17 @@ export const authEnvSchema = {
   OIDC_ISSUER_URL: optionalUrlString('OIDC_ISSUER_URL'),
   /** Expected `aud` (client_id) claim on OIEC ID tokens. */
   OIDC_AUDIENCE: optionalString('OIDC_AUDIENCE'),
+  /**
+   * Comma-separated allowlist of Stellar account addresses granted the
+   * `operator` role on signed challenge sessions. Unlisted addresses always
+   * receive `viewer`.
+   * @default unset (no self-service operator addresses)
+   */
+  OPERATOR_ADDRESSES: optionalString('OPERATOR_ADDRESSES'),
+  /**
+   * Legacy feature flag allowing unsigned `POST /api/auth/session` requests
+   * without a signed challenge or OIDC ID token. Deprecated — defaults to
+   * `true` in `development` and `false` outside `development`.
+   */
+  AUTH_ALLOW_UNSIGNED_SESSIONS: booleanEnv().optional(),
 };

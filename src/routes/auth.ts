@@ -1,13 +1,21 @@
+import { randomBytes } from 'node:crypto';
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
-import jwt from 'jsonwebtoken';
-import { generateToken } from '../lib/auth.js';
+import { generateToken, decodeTokenMetadata } from '../lib/auth.js';
+import {
+  AUTH_CHALLENGE_TTL_SECONDS,
+  formatAuthChallenge,
+  parseNonceFromChallenge,
+  verifyStellarSignature,
+} from '../lib/stellarAuth.js';
+import { isValidStellarAccountAddress } from '../validation/stellarAddress.js';
 import { validationError, unauthorized, asyncHandler } from '../middleware/errorHandler.js';
 import { successResponse } from '../utils/response.js';
-import { info } from '../lib/logger.js';
+import { info, warn } from '../lib/logger.js';
 import { getConfig } from '../config/env.js';
 import { verifyIdToken } from '../services/oidcProvider.js';
 import { revoke } from '../redis/jwtRevocationStore.js';
+import { getAuthChallengeStore } from '../redis/authChallengeStore.js';
 import { Permission, authenticate, requirePermission } from '../middleware/auth.js';
 import { authLockoutMiddleware } from '../middleware/authLockout.js';
 import { generateCsrfToken, setCsrfCookie } from '../middleware/csrf.js';
@@ -15,6 +23,16 @@ import { getClientIp } from '../ws/connectionLimiter.js';
 import { RevokeRequestSchema } from '../validation/schemas.js';
 
 export const authRouter = Router();
+
+async function recordAuthFailure(req: Request, address?: string): Promise<void> {
+  const store = req.authAttemptStore;
+  if (!store) return;
+  const ip = getClientIp(req);
+  await store.recordFailure(ip);
+  if (address) {
+    await store.recordFailure(address);
+  }
+}
 
 /**
  * @openapi
@@ -47,21 +65,102 @@ authRouter.get('/csrf', (req: Request, res: Response) => {
   res.json(successResponse({ token }, req.correlationId));
 });
 
-// Schema for session creation supporting OIDC token exchange and shared-secret fallback
-const SessionRequestSchema = z.object({
-  address: z.string().optional(),
-  role: z.enum(['operator', 'viewer']).optional().default('viewer'),
-  idToken: z.string().optional(),
-}).refine(data => {
-  // If idToken is not provided, address is required.
-  if (!data.idToken && (!data.address || data.address.trim() === '')) {
-    return false;
-  }
-  return true;
-}, {
-  message: 'Stellar address is required when idToken is not provided',
-  path: ['address'],
+// ── Challenge endpoint ──
+
+const ChallengeRequestSchema = z.object({
+  address: z
+    .string()
+    .trim()
+    .refine((value) => isValidStellarAccountAddress(value), {
+      message: 'Valid Stellar account public key (G...) is required',
+    }),
 });
+
+authRouter.post(
+  '/challenge',
+  authLockoutMiddleware,
+  asyncHandler(async (req: Request, res: Response) => {
+    const result = ChallengeRequestSchema.safeParse(req.body);
+    const requestId = req.correlationId;
+
+    if (!result.success) {
+      info('Auth challenge request validation failed', {
+        requestId,
+        issues: result.error.issues.map((issue) => ({
+          path: issue.path.join('.'),
+          code: issue.code,
+          message: issue.message,
+        })),
+      });
+      throw validationError('Invalid challenge request');
+    }
+
+    const { address } = result.data;
+    const now = Date.now();
+    const expiresAtMs = now + AUTH_CHALLENGE_TTL_SECONDS * 1000;
+    const issuedAt = new Date(now).toISOString();
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const nonce = randomBytes(32).toString('hex');
+    const domain = req.get('host') || 'fluxora';
+
+    const challenge = formatAuthChallenge({
+      address,
+      nonce,
+      issuedAt,
+      expiresAt,
+      domain,
+    });
+
+    const challengeStore = await getAuthChallengeStore();
+    await challengeStore.save(
+      nonce,
+      { address, challenge, expiresAt: expiresAtMs },
+      AUTH_CHALLENGE_TTL_SECONDS,
+    );
+
+    info('Auth challenge issued', { address, requestId, expiresAt });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(
+      successResponse(
+        {
+          challenge,
+          address,
+          nonce,
+          issuedAt,
+          expiresAt,
+          domain,
+        },
+        requestId,
+      ),
+    );
+  }),
+);
+
+// ── Session endpoint ──
+
+// Schema for session creation supporting OIDC token exchange and signed Stellar challenge
+const SessionRequestSchema = z
+  .object({
+    address: z.string().optional(),
+    challenge: z.string().optional(),
+    signature: z.string().optional(),
+    role: z.enum(['operator', 'viewer']).optional(),
+    idToken: z.string().optional(),
+  })
+  .refine(
+    (data) => {
+      // If idToken is not provided, address is required.
+      if (!data.idToken && (!data.address || data.address.trim() === '')) {
+        return false;
+      }
+      return true;
+    },
+    {
+      message: 'Stellar address is required when idToken is not provided',
+      path: ['address'],
+    },
+  );
 
 authRouter.post(
   '/session',
@@ -87,13 +186,15 @@ authRouter.post(
       throw validationError('Invalid session request');
     }
 
-    const { address, role, idToken } = result.data;
+    const { address, challenge, signature, role, idToken } = result.data;
     const config = getConfig();
 
     let targetAddress = address;
-    let targetRole = role;
+    let targetRole: 'operator' | 'viewer' = 'viewer';
+    let authMethod: 'oidc' | 'challenge' | 'legacy-unsigned' = 'challenge';
 
     if (idToken) {
+      authMethod = 'oidc';
       if (!config.oidcIssuerUrl) {
         throw validationError('OIDC authentication is not configured on this server');
       }
@@ -102,14 +203,7 @@ authRouter.post(
       try {
         verified = await verifyIdToken(idToken);
       } catch {
-        const store = req.authAttemptStore;
-        const ip = getClientIp(req);
-        if (store) {
-          await store.recordFailure(ip);
-          if (targetAddress) {
-            await store.recordFailure(targetAddress);
-          }
-        }
+        await recordAuthFailure(req, targetAddress);
         throw unauthorized('Invalid credentials');
       }
 
@@ -118,19 +212,64 @@ authRouter.post(
       const roleMismatch = roleWasSupplied && role !== verified.role;
 
       if (addressMismatch || roleMismatch) {
-        const store = req.authAttemptStore;
-        if (store) {
-          await store.recordFailure(getClientIp(req));
-          if (address) {
-            await store.recordFailure(address);
-          }
-        }
+        await recordAuthFailure(req, address);
         throw validationError('Invalid session request');
       }
 
       // OIDC identity and permissions must come exclusively from verified claims.
       targetAddress = verified.address;
-      targetRole = verified.role;
+      targetRole = verified.role as 'operator' | 'viewer';
+    } else if (challenge !== undefined || signature !== undefined) {
+      authMethod = 'challenge';
+      if (!challenge || !signature || !targetAddress) {
+        await recordAuthFailure(req, targetAddress);
+        throw unauthorized('Invalid credentials');
+      }
+
+      const nonce = parseNonceFromChallenge(challenge);
+      if (!nonce) {
+        await recordAuthFailure(req, targetAddress);
+        throw unauthorized('Invalid credentials');
+      }
+
+      const challengeStore = await getAuthChallengeStore();
+      const record = await challengeStore.consume(nonce);
+
+      if (
+        !record ||
+        record.address !== targetAddress ||
+        record.challenge !== challenge ||
+        Date.now() > record.expiresAt
+      ) {
+        await recordAuthFailure(req, targetAddress);
+        throw unauthorized('Invalid credentials');
+      }
+
+      const signatureValid = verifyStellarSignature(targetAddress, challenge, signature);
+      if (!signatureValid) {
+        await recordAuthFailure(req, targetAddress);
+        throw unauthorized('Invalid credentials');
+      }
+
+      // Self-service sessions ignore any client-supplied role. Operator access
+      // requires OIDC or explicit inclusion in OPERATOR_ADDRESSES.
+      const allowlist = config.operatorAddresses ?? [];
+      targetRole = allowlist.includes(targetAddress) ? 'operator' : 'viewer';
+    } else {
+      // Legacy unsigned path — gated behind AUTH_ALLOW_UNSIGNED_SESSIONS.
+      if (!config.authAllowUnsignedSessions) {
+        await recordAuthFailure(req, targetAddress);
+        throw unauthorized('Signed challenge is required to create a session');
+      }
+
+      authMethod = 'legacy-unsigned';
+      warn(
+        'Deprecated unsigned session request accepted (AUTH_ALLOW_UNSIGNED_SESSIONS is enabled). Migrate to POST /api/auth/challenge and signed POST /api/auth/session.',
+        { address: targetAddress, requestId },
+      );
+
+      const allowlist = config.operatorAddresses ?? [];
+      targetRole = targetAddress && allowlist.includes(targetAddress) ? 'operator' : 'viewer';
     }
 
     if (!targetAddress) {
@@ -141,9 +280,9 @@ authRouter.post(
       throw validationError('Invalid session request');
     }
 
-    const token = generateToken({ address: targetAddress, role: targetRole as 'operator' | 'viewer' });
+    const token = generateToken({ address: targetAddress, role: targetRole });
 
-    info('Session created', { address: targetAddress, role: targetRole, requestId, authMethod: idToken ? 'oidc' : 'shared-secret' });
+    info('Session created', { address: targetAddress, role: targetRole, requestId, authMethod });
 
     const store = req.authAttemptStore;
     if (store) {
@@ -152,18 +291,23 @@ authRouter.post(
       await store.resetAttempts(targetAddress);
     }
 
-    // Decode without re-verifying — we just signed it one line above.
+    // Extract jti and exp without re-verifying — we just signed it above.
     // Returning jti and exp lets operators revoke a session without having to
     // base64-decode the token themselves. (#2069)
-    const decoded = jwt.decode(token) as { jti?: string; exp?: number } | null;
+    const { jti, exp } = decodeTokenMetadata(token);
 
-    res.json(successResponse({
-      token,
-      jti: decoded?.jti,
-      exp: decoded?.exp,
-      user: { address: targetAddress, role: targetRole },
-    }, requestId));
-  })
+    res.json(
+      successResponse(
+        {
+          token,
+          jti,
+          exp,
+          user: { address: targetAddress, role: targetRole },
+        },
+        requestId,
+      ),
+    );
+  }),
 );
 
 // ── Revocation endpoint ──
@@ -196,10 +340,15 @@ authRouter.post(
       requestId,
     });
 
-    res.json(successResponse({
-      jti,
-      revoked: revocation.revoked,
-      ttl: revocation.ttlSeconds,
-    }, requestId));
-  })
+    res.json(
+      successResponse(
+        {
+          jti,
+          revoked: revocation.revoked,
+          ttl: revocation.ttlSeconds,
+        },
+        requestId,
+      ),
+    );
+  }),
 );

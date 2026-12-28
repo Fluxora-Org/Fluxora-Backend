@@ -190,11 +190,30 @@ export interface RootResponse {
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
+/** Response from POST /api/auth/challenge. */
+export interface AuthChallengeResponse {
+  success: boolean;
+  data: {
+    challenge: string;
+    address: string;
+    nonce: string;
+    issuedAt: string;
+    expiresAt: string;
+    domain: string;
+  };
+  meta?: ResponseMeta;
+}
+
+/** Callback that signs a server-issued challenge string and returns a base64 or hex Ed25519 signature. */
+export type ChallengeSigner = (challenge: string) => string | Promise<string>;
+
 /** Response from POST /api/auth/session. */
 export interface AuthSessionResponse {
   success: boolean;
   data: {
     token: string;
+    jti?: string;
+    exp?: number;
     user?: { address: string; role: string };
     address?: string;
     role?: string;
