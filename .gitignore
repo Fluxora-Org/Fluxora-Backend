@@ -9,9 +9,12 @@ dist/
 build/
 
 # Environment variables
+.env
+.env.local
 .env.*.local
 
 # IDE
+.vscode/
 .idea/
 *.swp
 *.swo
@@ -36,4 +39,3 @@ coverage/
 tmp/
 temp/
 *.tmp
-config.bat
