@@ -77,7 +77,7 @@ export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
   admin: Object.values(Permission) as Permission[],
 };
 
-const tokenSchema = z.object({
+export const tokenSchema = z.object({
   address: z.string(),
   role: z.string(),
   permissions: z.array(z.nativeEnum(Permission)),

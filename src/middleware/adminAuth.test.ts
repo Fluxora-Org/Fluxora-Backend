@@ -18,11 +18,14 @@ vi.mock('../metrics/businessMetrics.js', () => ({
   authApiKeyLookupDurationSeconds: { startTimer: (...args: unknown[]) => (startTimer as any)(...args) },
 }));
 vi.mock('../lib/auth.js', () => ({ verifyToken: vi.fn() }));
+vi.mock('./auth.js', () => ({ tokenSchema: { safeParse: (payload: unknown) => ({ success: true, data: payload }) } }));
+vi.mock('../redis/jwtRevocationStore.js', () => ({ isRevoked: vi.fn().mockResolvedValue(false) }));
 vi.mock('../lib/logger.js', () => ({ warn: vi.fn() }));
 vi.mock('../lib/auditLog.js', () => ({ recordAuditEvent: vi.fn() }));
 
 import { getRuntimeEnv } from '../config/runtime-env.js';
 import { verifyToken } from '../lib/auth.js';
+import { isRevoked } from '../redis/jwtRevocationStore.js';
 import { warn } from '../lib/logger.js';
 import { recordAuditEvent } from '../lib/auditLog.js';
 import { requireAdminAuth } from './adminAuth.js';
@@ -62,7 +65,7 @@ function makeRes() {
 function run(req: FakeReq) {
   const res = makeRes();
   const next = vi.fn();
-  requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
+  void requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
   return { res, next };
 }
 
@@ -96,6 +99,7 @@ function expectRefusal(
 
 beforeEach(() => {
   setAdminKey(ADMIN_KEY);
+  vi.mocked(isRevoked).mockResolvedValue(false);
   vi.mocked(verifyToken).mockImplementation(() => {
     throw new Error('not a jwt');
   });
@@ -104,6 +108,28 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
+});
+
+describe('requireAdminAuth — JWT revocation', () => {
+  it('rejects a revoked admin JWT with 401 and an audit reason', async () => {
+    vi.mocked(verifyToken).mockReturnValue({ address: 'GABC', role: 'admin', permissions: [], jti: 'revoked-1' } as never);
+    vi.mocked(isRevoked).mockResolvedValue(true);
+    const req = withAuth('Bearer header.payload.sig');
+    const res = makeRes();
+    const next = vi.fn();
+    await requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
+    expectRefusal(res, next, 401, 'UNAUTHORIZED', 'token_revoked');
+    expect(isRevoked).toHaveBeenCalledWith('revoked-1');
+  });
+  it('fails closed when the revocation lookup throws', async () => {
+    vi.mocked(verifyToken).mockReturnValue({ address: 'GABC', role: 'admin', permissions: [], jti: 'redis-outage' } as never);
+    vi.mocked(isRevoked).mockRejectedValue(new Error('Redis unavailable'));
+    const req = withAuth('Bearer header.payload.sig');
+    const res = makeRes();
+    const next = vi.fn();
+    await requireAdminAuth(req as unknown as Request, res as unknown as Response, next as NextFunction);
+    expectRefusal(res, next, 401, 'UNAUTHORIZED', 'token_revoked');
+  });
 });
 
 describe('requireAdminAuth — normal path', () => {

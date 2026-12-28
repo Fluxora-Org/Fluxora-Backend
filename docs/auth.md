@@ -18,7 +18,7 @@ The other modules exist for narrower jobs. Use them only for exactly that job:
 | Module | What it is for | Do not use it for |
 |---|---|---|
 | `src/lib/auth.ts` | `generateToken` / `verifyToken` primitives | Guarding a handler: `verifyToken` skips revocation and payload validation |
-| `src/middleware/adminAuth.ts` | `requireAdminAuth`: operator gate (`ADMIN_API_KEY` or admin/DPO JWT) for `/api/admin`, `/metrics`, `/internal/webhooks`, rate-limit config, privacy erasure | Tenant or user routes: its JWT fallback does not check revocation |
+| `src/middleware/adminAuth.ts` | `requireAdminAuth`: operator gate (`ADMIN_API_KEY` or admin/DPO JWT) for `/api/admin`, `/metrics`, `/internal/webhooks`, rate-limit config, privacy erasure | Tenant or user routes: it is an operator-only guard; its JWT fallback validates the shared JWT claim schema and checks revocation |
 | `src/middleware/tokenAuth.ts` | `verifyWsToken`: WebSocket upgrades, and the extra `?token=` check on the SSE / long-poll stream routes (which run `authenticateApiKey` + `requireScope` first) | The sole guard on any HTTP route: it checks the signature only |
 | `src/services/oidcProvider.ts` | `verifyIdToken`: OIDC ID-token exchange in `POST /api/auth/session` | Authenticating API requests |
 
