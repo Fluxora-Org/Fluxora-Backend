@@ -14,16 +14,14 @@
  *   - Posts `HashResultMessage` back with the matching `taskId`.
  *
  * Security:
- *   - Cryptographic keys arrive via `workerData` (structured clone) at
- *     worker creation time; the worker does NOT read environment variables
- *     or files for key material.
- *   - Keys are held in worker-local memory only for the lifetime of the
- *     worker and are garbage-collected when the worker terminates.
+ *   - Cryptographic keys arrive in each `HashTaskMessage` via `parentPort`;
+ *     the worker does NOT read environment variables or files for key material.
+ *   - Key values are held only while their individual task is processed.
  *   - The worker never logs, serializes, or transmits key material.
  */
 
 import { createHmac } from 'node:crypto';
-import { parentPort, workerData } from 'node:worker_threads';
+import { parentPort } from 'node:worker_threads';
 
 export interface HashTaskMessage {
   type: 'hash';

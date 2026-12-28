@@ -221,16 +221,9 @@ jobs:
         env:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/indexer_test
           MIGRATION_ATOMICITY_DATABASE_URL: postgresql://test_user:test_password@localhost:5432/indexer_test
-        run: >-
-          pnpm exec vitest run --reporter=json --outputFile=live-db-vitest.json
-          tests/db/vacuumCollector.collect.test.ts
-          tests/db/webhookOutbox.dispatchIndex.test.ts
-          tests/db/streams.compositeIndexes.test.ts
-          tests/db/hotPathQueryIndexes.test.ts
-          tests/db/logicalReplication.test.ts
-          tests/db/contractEvents.partitionPruning.test.ts
-          tests/db/rowMapping.schema.test.ts
-          tests/db/migrations.atomicity.test.ts
+        # Live DB suites are declared in tests/db/live-db.suites.json and executed
+        # via pnpm run test:live-db (no inline suite list).
+        run: pnpm run test:live-db
 
       - name: Assert live database suites executed
         if: false

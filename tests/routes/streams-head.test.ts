@@ -4,6 +4,7 @@ import express from 'express';
 
 const mockGetById = vi.fn();
 const mockExistsById = vi.fn();
+const mockFindRecordByRawKey = vi.fn();
 
 vi.mock('../../src/db/repositories/streamRepository.js', () => ({
   streamRepository: {
@@ -14,6 +15,14 @@ vi.mock('../../src/db/repositories/streamRepository.js', () => ({
     updateStream:   vi.fn(),
     countByStatus:  vi.fn().mockResolvedValue({ active: 0, paused: 0, completed: 0, cancelled: 0 }),
   },
+}));
+
+vi.mock('../../src/lib/apiKey.js', () => ({
+  getApiKeyFromRequest: (headers: Record<string, string | string[] | undefined>) => {
+    const val = headers['x-api-key'];
+    return typeof val === 'string' ? val : undefined;
+  },
+  findRecordByRawKey: (...a: unknown[]) => mockFindRecordByRawKey(...a),
 }));
 
 vi.mock('../../src/db/pool.js', () => ({
@@ -29,6 +38,9 @@ import { errorHandler } from '../../src/middleware/errorHandler.js';
 import { initializeConfig } from '../../src/config/env.js';
 
 initializeConfig();
+
+const VALID_API_KEY = 'valid-read-key';
+const NO_SCOPE_API_KEY = 'write-only-key';
 
 function makeApp() {
   const app = express();
@@ -69,14 +81,47 @@ describe('HEAD /api/streams/:id', () => {
     mockExistsById.mockResolvedValue({
       updated_at: '2024-01-01T00:00:00.000Z',
     });
+    mockFindRecordByRawKey.mockImplementation(async (rawKey: string) => {
+      if (rawKey === VALID_API_KEY) {
+        return { id: 'key-read', active: true, scopes: ['streams:read'] };
+      }
+      if (rawKey === NO_SCOPE_API_KEY) {
+        return { id: 'key-write', active: true, scopes: ['streams:write'] };
+      }
+      return null;
+    });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('returns 200 with cache validators for an existing stream', async () => {
+  it('returns 401 with no body and leaks no cache validators when unauthenticated', async () => {
     const res = await request(app).head('/api/streams/stream-abc123-0');
+
+    expect(res.status).toBe(401);
+    expect(res.text ?? '').toBe('');
+    expect(res.headers.etag).toBeUndefined();
+    expect(res.headers['last-modified']).toBeUndefined();
+    expect(mockExistsById).not.toHaveBeenCalled();
+  });
+
+  it('returns 403 with no body when the API key lacks streams:read', async () => {
+    const res = await request(app)
+      .head('/api/streams/stream-abc123-0')
+      .set('x-api-key', NO_SCOPE_API_KEY);
+
+    expect(res.status).toBe(403);
+    expect(res.text ?? '').toBe('');
+    expect(res.headers.etag).toBeUndefined();
+    expect(res.headers['last-modified']).toBeUndefined();
+    expect(mockExistsById).not.toHaveBeenCalled();
+  });
+
+  it('returns 200 with cache validators for an existing stream with streams:read', async () => {
+    const res = await request(app)
+      .head('/api/streams/stream-abc123-0')
+      .set('x-api-key', VALID_API_KEY);
 
     expect(res.status).toBe(200);
     expect(res.headers.etag).toMatch(/^W\/"/);
@@ -89,18 +134,13 @@ describe('HEAD /api/streams/:id', () => {
   it('returns 404 when the stream does not exist', async () => {
     mockExistsById.mockResolvedValue(undefined);
 
-    const res = await request(app).head('/api/streams/does-not-exist');
+    const res = await request(app)
+      .head('/api/streams/does-not-exist')
+      .set('x-api-key', VALID_API_KEY);
 
     expect(res.status).toBe(404);
     expect(res.headers.etag).toBeUndefined();
     expect(res.headers['last-modified']).toBeUndefined();
-  });
-
-  it('does not require authentication for lightweight existence checks', async () => {
-    const res = await request(app).head('/api/streams/stream-abc123-0');
-
-    expect(res.status).toBe(200);
-    expect(res.headers.etag).toBeDefined();
   });
 
   it('shares stream metadata with GET during concurrent lookups', async () => {
@@ -110,8 +150,8 @@ describe('HEAD /api/streams/:id', () => {
     mockGetById.mockResolvedValue(makeRecord({ status: 'completed' }));
 
     const [headRes, getRes] = await Promise.all([
-      request(app).head('/api/streams/stream-abc123-0'),
-      request(app).get('/api/streams/stream-abc123-0'),
+      request(app).head('/api/streams/stream-abc123-0').set('x-api-key', VALID_API_KEY),
+      request(app).get('/api/streams/stream-abc123-0').set('x-api-key', VALID_API_KEY),
     ]);
 
     expect(headRes.status).toBe(200);
@@ -124,7 +164,9 @@ describe('HEAD /api/streams/:id', () => {
     const { PoolExhaustedError } = await import('../../src/db/pool.js');
     mockExistsById.mockRejectedValue(new PoolExhaustedError());
 
-    const res = await request(app).head('/api/streams/stream-x');
+    const res = await request(app)
+      .head('/api/streams/stream-x')
+      .set('x-api-key', VALID_API_KEY);
 
     expect(res.status).toBe(503);
   });

@@ -107,6 +107,16 @@ export function assessReadiness(
   }
 
   if (report.status === 'degraded') {
+    const blockingDegraded = report.dependencies.filter(
+      (d) => d.status === 'degraded' && d.blocking !== false,
+    );
+
+    // A dependency explicitly marked non-blocking (soft Redis / RPC) is
+    // surfaced as degraded but does not prevent the instance from serving.
+    if (blockingDegraded.length === 0) {
+      return { ready: true, status: report.status, dependencies, blocking: [] };
+    }
+
     const uptimeMs = report.uptime * 1000;
 
     // Startup phase: we are still warming up, so do not accept traffic yet.
@@ -115,15 +125,15 @@ export function assessReadiness(
         ready: false,
         status: report.status,
         dependencies,
-        blocking: report.dependencies.filter((d) => d.status === 'degraded').map((d) => d.name),
+        blocking: blockingDegraded.map((d) => d.name),
         reason: 'degraded_during_startup',
       };
     }
 
     // Steady state: tolerate a freshly degraded dependency, but drain the
     // instance once the degradation has persisted past the grace period.
-    const stale = report.dependencies.filter((d) => {
-      if (d.status !== 'degraded' || !d.degradedSince) return false;
+    const stale = blockingDegraded.filter((d) => {
+      if (!d.degradedSince) return false;
       const degradedSinceMs = Date.parse(d.degradedSince);
       if (Number.isNaN(degradedSinceMs)) return false;
       return now - degradedSinceMs >= gracePeriodMs;

@@ -68,9 +68,9 @@ describe('resolvePoolConfig — POOL_MODE', () => {
     expect(resolvePoolConfig().poolMode).toBe('session');
   });
 
-  it('falls back to "session" for an unknown POOL_MODE value', () => {
+  it('rejects an unknown POOL_MODE value via config validation', () => {
     process.env.POOL_MODE = 'unicorn';
-    expect(resolvePoolConfig().poolMode).toBe('session');
+    expect(() => resolvePoolConfig()).toThrow(/POOL_MODE/);
   });
 
   it('falls back to "session" for empty POOL_MODE', () => {
@@ -97,7 +97,7 @@ describe('createPool — session mode (POOL_MODE=session)', () => {
 
     (pool as any).emit('connect', client);
 
-    expect(client.query).toHaveBeenCalledWith('SET statement_timeout = $1', [3000]);
+    expect(client.query).toHaveBeenCalledWith('SELECT set_config(\'statement_timeout\', $1, false)', ['3000']);
     pool.end();
   });
 
@@ -127,6 +127,22 @@ describe('createPool — session mode (POOL_MODE=session)', () => {
       poolMode: 'session',
     });
     expect((pool as any)._poolMode).toBe('session');
+    pool.end();
+  });
+
+  it('does not apply statement_timeout when statementTimeoutMs is not a safe integer', () => {
+    const client = makeClient();
+    const pool = createPool({
+      connectionString: 'postgresql://localhost/test',
+      min: 1, max: 5,
+      connectionTimeoutMillis: 1000, idleTimeoutMillis: 5000,
+      queueLimit: 50, statementTimeoutMs: 'invalid',
+      poolMode: 'session',
+    });
+
+    (pool as any).emit('connect', client);
+
+    expect(client.query).not.toHaveBeenCalled();
     pool.end();
   });
 });
@@ -287,8 +303,8 @@ describe('createPool — reconnect behaviour', () => {
     (pool as any).emit('connect', client1);
     (pool as any).emit('connect', client2);
 
-    expect(client1.query).toHaveBeenCalledWith('SET statement_timeout = $1', [7000]);
-    expect(client2.query).toHaveBeenCalledWith('SET statement_timeout = $1', [7000]);
+    expect(client1.query).toHaveBeenCalledWith('SELECT set_config(\'statement_timeout\', $1, false)', ['7000']);
+    expect(client2.query).toHaveBeenCalledWith('SELECT set_config(\'statement_timeout\', $1, false)', ['7000']);
     pool.end();
   });
 
@@ -366,9 +382,9 @@ describe('isTransactionPoolMode — env fallback when no pool', () => {
   });
 });
 
-// ── allowExitOnIdle: false in transaction mode ────────────────────────────────
+// ── allowExitOnIdle stays false for the long-running application pool ─────────
 
-describe('createPool — allowExitOnIdle in transaction mode', () => {
+describe('createPool — allowExitOnIdle', () => {
   beforeEach(() => deRegisterDbMetrics());
 
   it('sets allowExitOnIdle: false when poolMode=transaction', () => {
@@ -384,7 +400,7 @@ describe('createPool — allowExitOnIdle in transaction mode', () => {
     pool.end();
   });
 
-  it('sets allowExitOnIdle: true when poolMode=session', () => {
+  it('sets allowExitOnIdle: false when poolMode=session', () => {
     const pool = createPool({
       connectionString: 'postgresql://localhost/test',
       min: 1, max: 5,
@@ -393,11 +409,11 @@ describe('createPool — allowExitOnIdle in transaction mode', () => {
       poolMode: 'session',
     });
     // @ts-ignore - accessing internal option
-    expect(pool.options.allowExitOnIdle).toBe(true);
+    expect(pool.options.allowExitOnIdle).toBe(false);
     pool.end();
   });
 
-  it('sets allowExitOnIdle: true when poolMode not specified (default session)', () => {
+  it('sets allowExitOnIdle: false when poolMode is not specified', () => {
     const pool = createPool({
       connectionString: 'postgresql://localhost/test',
       min: 1, max: 5,
@@ -405,7 +421,7 @@ describe('createPool — allowExitOnIdle in transaction mode', () => {
       queueLimit: 50, statementTimeoutMs: 5000,
     });
     // @ts-ignore - accessing internal option
-    expect(pool.options.allowExitOnIdle).toBe(true);
+    expect(pool.options.allowExitOnIdle).toBe(false);
     pool.end();
   });
 });
@@ -427,7 +443,7 @@ describe('createPool — default (no poolMode field)', () => {
 
     (pool as any).emit('connect', client);
 
-    expect(client.query).toHaveBeenCalledWith('SET statement_timeout = $1', [4000]);
+    expect(client.query).toHaveBeenCalledWith('SELECT set_config(\'statement_timeout\', $1, false)', ['4000']);
     pool.end();
   });
 });

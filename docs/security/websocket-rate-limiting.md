@@ -13,8 +13,8 @@ The following environment variables control the connection limiting behavior:
 | Variable                    | Default | Description                                                                                                                                         |
 | --------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WS_MAX_CONNECTIONS_PER_IP` | `10`    | Maximum number of concurrent WebSocket connections allowed per authenticated identity; anonymous connections use the source IP as the fallback key. |
-| `WS_ABUSE_THRESHOLD`        | `5`     | Number of rejected connection attempts allowed within a sliding window before an IP is banned.                                                      |
-| `WS_BAN_TTL_S`              | `3600`  | Duration (in seconds) for which an IP is banned after triggering the abuse threshold.                                                               |
+| `WS_ABUSE_THRESHOLD`        | `5`     | Positive integer: number of rejected connection attempts allowed within a sliding window before an IP is banned.                                    |
+| `WS_BAN_TTL_S`              | `3600`  | Integer from 1 to 2,592,000: duration (in seconds) for which an IP is banned after triggering the abuse threshold (maximum 30 days).                 |
 
 ## Connection Rejection
 

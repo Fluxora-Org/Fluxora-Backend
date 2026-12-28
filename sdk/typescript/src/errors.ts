@@ -153,3 +153,40 @@ export class ValidationError extends FluxoraClientError {
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
+
+// ── Timeout / Abort ───────────────────────────────────────────────────────────
+
+/**
+ * Thrown when a request exceeds the configured `timeoutMs` or an abort signal
+ * fires due to a timeout.
+ *
+ * A caller-initiated abort (a signal passed via request options that was aborted
+ * by the caller) is rethrown as the original abort reason, not as `TimeoutError`.
+ */
+export class TimeoutError extends FluxoraClientError {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly requestId?: string;
+  public readonly method?: string;
+  public readonly path?: string;
+
+  constructor(message: string, requestId?: string, method?: string, path?: string) {
+    super(message);
+    this.name = 'TimeoutError';
+    this.statusCode = 0;
+    this.code = 'TIMEOUT';
+    this.requestId = requestId;
+    this.method = method;
+    this.path = path;
+/** Raised when an SSE replay cursor has expired and the caller must resync. */
+export class StaleCursorError extends FluxoraClientError {
+  public readonly code = 'STALE_CURSOR' as const;
+  public readonly cursor?: string;
+
+  constructor(message = 'SSE replay cursor is stale; resync from a trusted checkpoint', cursor?: string) {
+    super(message);
+    this.name = 'StaleCursorError';
+    this.cursor = cursor;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}

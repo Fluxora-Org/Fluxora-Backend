@@ -178,17 +178,6 @@ function redactDatabaseUrl(url: string): string {
 }
 
 /**
- * Validate the retention window for dropOldPartitions.
- * Must be a finite, positive number of days.
- */
-function validateOlderThanDays(days: number): { valid: boolean; reason?: string } {
-  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
-    return { valid: false, reason: 'olderThanDays must be a finite number greater than 0.' }
-  }
-  return { valid: true }
-}
-
-/**
  * Validate that a value is a safe, plain SQL identifier — used for both the
  * parent table name (query parameter, already safe) and, defensively, for
  * partition names read back from pg_catalog before they are interpolated
@@ -196,19 +185,6 @@ function validateOlderThanDays(days: number): { valid: boolean; reason?: string 
  */
 function isSafeIdentifier(name: string): boolean {
   return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)
-}
-
-/**
- * Validate the parent table name for dropOldPartitions.
- */
-function validateParentTable(name: string): { valid: boolean; reason?: string } {
-  if (!name || name.trim() === '') {
-    return { valid: false, reason: 'parentTable is required but was not provided.' }
-  }
-  if (!isSafeIdentifier(name.trim())) {
-    return { valid: false, reason: 'parentTable must be a valid SQL identifier.' }
-  }
-  return { valid: true }
 }
 
 // ── S3 upload helper ──────────────────────────────────────────────────────────

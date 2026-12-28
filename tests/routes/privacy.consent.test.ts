@@ -8,6 +8,11 @@
  *   - Writes validated by Zod schema and idempotent (last-write-wins).
  *   - Minimum 95% test coverage.
  *   - Security, headers, edge cases, error handling, 405 method rejection.
+ *
+ * Issue #2088 requirements:
+ *   - Anonymous consent calls return 401.
+ *   - A user cannot read or write another address's consent (returns 404).
+ *   - Admin and DPO access bypass owner check.
  */
 
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
@@ -15,6 +20,11 @@ import request from 'supertest';
 import { computeAddressHash } from '../../src/pii/pgcryptoEncryption.js';
 import { PoolExhaustedError } from '../../src/db/pool.js';
 import { loadConfig } from '../../src/config/env.js';
+import {
+  generateAdminToken,
+  generateUserToken,
+  generateDpoToken,
+} from '../lib/authHelpers.js';
 
 // ── Mock database pool ───────────────────────────────────────────────────────
 const mockQuery = vi.hoisted(() => vi.fn());
@@ -99,10 +109,222 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
   });
 
+  // ── Authentication guard (issue #2088) ────────────────────────────────────
+
+  describe('Authentication enforcement (#2088)', () => {
+    it('PUT returns 401 when no Bearer token is provided', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error?.code).toBe('UNAUTHORIZED');
+    });
+
+    it('GET returns 401 when no Bearer token is provided', async () => {
+      const res = await request(app).get(`/api/privacy/consent/${VALID_ADDRESS}`);
+
+      expect(res.status).toBe(401);
+      expect(res.body.error?.code).toBe('UNAUTHORIZED');
+    });
+
+    it('PUT returns 401 when Bearer token is invalid', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', 'Bearer not-a-valid-jwt')
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
+
+      expect(res.status).toBe(401);
+    });
+
+    it('GET returns 401 when Bearer token is invalid', async () => {
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', 'Bearer not-a-valid-jwt');
+
+      expect(res.status).toBe(401);
+    });
+  });
+
+  // ── Owner-only enforcement (issue #2088) ──────────────────────────────────
+
+  describe('Owner-only access (#2088)', () => {
+    it('PUT returns 404 when authenticated user tries to write another address', async () => {
+      const token = generateUserToken(VALID_ADDRESS_2); // owner of VALID_ADDRESS_2
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS, // different address
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error?.code).toBe('NOT_FOUND');
+    });
+
+    it('GET returns 404 when authenticated user queries another address', async () => {
+      const token = generateUserToken(VALID_ADDRESS_2); // owner of VALID_ADDRESS_2
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`) // different address
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error?.code).toBe('NOT_FOUND');
+    });
+
+    it('PUT succeeds when owner writes their own consent', async () => {
+      const token = generateUserToken(VALID_ADDRESS);
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: true,
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.consent).toMatchObject({
+        analytics_optout: true,
+        marketing_optout: false,
+        biometric_processing_consent: true,
+      });
+    });
+
+    it('GET succeeds when owner reads their own consent', async () => {
+      const token = generateUserToken(VALID_ADDRESS);
+
+      // Seed a consent record first
+      await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: false,
+          marketing_optout: true,
+          biometric_processing_consent: false,
+        });
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.consent).toMatchObject({
+        analytics_optout: false,
+        marketing_optout: true,
+        biometric_processing_consent: false,
+      });
+    });
+  });
+
+  // ── Admin and DPO bypass (issue #2088) ────────────────────────────────────
+
+  describe('Admin and DPO bypass (#2088)', () => {
+    it('admin can write consent for any address', async () => {
+      const token = generateAdminToken();
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: true,
+          biometric_processing_consent: false,
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('admin can read consent for any address', async () => {
+      const ownerToken = generateUserToken(VALID_ADDRESS);
+
+      // Seed the record as the owner
+      await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: true,
+        });
+
+      const adminToken = generateAdminToken();
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('DPO can write consent for any address', async () => {
+      const token = generateDpoToken();
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: false,
+          marketing_optout: false,
+          biometric_processing_consent: true,
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('DPO can read consent for any address', async () => {
+      const ownerToken = generateUserToken(VALID_ADDRESS);
+
+      await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: true,
+          biometric_processing_consent: false,
+        });
+
+      const dpoToken = generateDpoToken();
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${dpoToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+  });
+
   // ── PUT /api/privacy/consent ──────────────────────────────────────────────
 
   describe('PUT /api/privacy/consent', () => {
     it('successfully creates recipient consent preferences and returns 200 with consent state', async () => {
+      const token = generateUserToken(VALID_ADDRESS);
       const payload = {
         address: VALID_ADDRESS,
         analytics_optout: true,
@@ -110,7 +332,10 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
         biometric_processing_consent: true,
       };
 
-      const res = await request(app).put('/api/privacy/consent').send(payload);
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send(payload);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -133,26 +358,30 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
 
     it('enforces idempotency (last-write-wins) when updating existing consent', async () => {
-      const payload1 = {
-        address: VALID_ADDRESS,
-        analytics_optout: false,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      };
+      const token = generateUserToken(VALID_ADDRESS);
 
-      const res1 = await request(app).put('/api/privacy/consent').send(payload1);
+      const res1 = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: false,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
       expect(res1.status).toBe(200);
       expect(res1.body.data.consent.analytics_optout).toBe(false);
       const createdAt1 = res1.body.data.consent.created_at;
 
-      const payload2 = {
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: true,
-        biometric_processing_consent: false,
-      };
-
-      const res2 = await request(app).put('/api/privacy/consent').send(payload2);
+      const res2 = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: true,
+          biometric_processing_consent: false,
+        });
       expect(res2.status).toBe(200);
       expect(res2.body.data.consent).toMatchObject({
         analytics_optout: true,
@@ -164,66 +393,90 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
 
     it('sets Cache-Control: no-store and X-Content-Type-Options: nosniff headers', async () => {
-      const payload = {
-        address: VALID_ADDRESS,
-        analytics_optout: false,
-        marketing_optout: true,
-        biometric_processing_consent: false,
-      };
+      const token = generateUserToken(VALID_ADDRESS);
 
-      const res = await request(app).put('/api/privacy/consent').send(payload);
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: false,
+          marketing_optout: true,
+          biometric_processing_consent: false,
+        });
 
       expect(res.headers['cache-control']).toBe('no-store');
       expect(res.headers['x-content-type-options']).toBe('nosniff');
     });
 
     it('returns 400 validation error when address is invalid or missing', async () => {
-      const resMissing = await request(app).put('/api/privacy/consent').send({
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      });
+      const token = generateAdminToken();
+
+      const resMissing = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
       expect(resMissing.status).toBe(400);
       expect(resMissing.body.error.code).toBe('VALIDATION_ERROR');
 
-      const resInvalid = await request(app).put('/api/privacy/consent').send({
-        address: INVALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      });
+      const resInvalid = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: INVALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
       expect(resInvalid.status).toBe(400);
       expect(resInvalid.body.error.code).toBe('VALIDATION_ERROR');
       expect(resInvalid.body.error.message).toContain('address');
     });
 
     it('returns 400 validation error when optout fields are missing or not boolean', async () => {
-      const resNonBool = await request(app).put('/api/privacy/consent').send({
-        address: VALID_ADDRESS,
-        analytics_optout: 'yes',
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      });
+      const token = generateUserToken(VALID_ADDRESS);
+
+      const resNonBool = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: 'yes',
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
       expect(resNonBool.status).toBe(400);
       expect(resNonBool.body.error.code).toBe('VALIDATION_ERROR');
 
-      const resMissingField = await request(app).put('/api/privacy/consent').send({
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-      });
+      const resMissingField = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+        });
       expect(resMissingField.status).toBe(400);
       expect(resMissingField.body.error.code).toBe('VALIDATION_ERROR');
     });
 
     it('returns 400 validation error when extra unrecognized fields are supplied (strict object rule)', async () => {
-      const resExtra = await request(app).put('/api/privacy/consent').send({
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-        unknown_field: 'unallowed',
-      });
+      const token = generateUserToken(VALID_ADDRESS);
+
+      const resExtra = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+          unknown_field: 'unallowed',
+        });
       expect(resExtra.status).toBe(400);
       expect(resExtra.body.error.code).toBe('VALIDATION_ERROR');
     });
@@ -244,15 +497,22 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
 
   describe('GET /api/privacy/consent/:address', () => {
     it('returns 200 with consent state for an existing record', async () => {
-      // Seed consent
-      await request(app).put('/api/privacy/consent').send({
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: true,
-      });
+      const token = generateUserToken(VALID_ADDRESS);
 
-      const res = await request(app).get(`/api/privacy/consent/${VALID_ADDRESS}`);
+      // Seed consent
+      await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: true,
+        });
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -271,7 +531,11 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
 
     it('returns 404 NOT_FOUND when consent record does not exist', async () => {
-      const res = await request(app).get(`/api/privacy/consent/${VALID_ADDRESS_2}`);
+      const token = generateUserToken(VALID_ADDRESS_2);
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS_2}`)
+        .set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(404);
       expect(res.body.error.code).toBe('NOT_FOUND');
@@ -279,7 +543,11 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
 
     it('returns 400 validation error when address parameter is invalid Stellar key format', async () => {
-      const res = await request(app).get(`/api/privacy/consent/${INVALID_ADDRESS}`);
+      const token = generateAdminToken();
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${INVALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');
@@ -287,14 +555,20 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     });
 
     it('sets Cache-Control: no-store and X-Content-Type-Options: nosniff headers', async () => {
-      const res = await request(app).get(`/api/privacy/consent/${VALID_ADDRESS}`);
+      const token = generateUserToken(VALID_ADDRESS);
+
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${token}`);
 
       expect(res.headers['cache-control']).toBe('no-store');
       expect(res.headers['x-content-type-options']).toBe('nosniff');
     });
 
     it('returns 405 Method Not Allowed with Allow header for unsupported HTTP verbs', async () => {
-      const resPost = await request(app).post(`/api/privacy/consent/${VALID_ADDRESS}`).send({});
+      const resPost = await request(app)
+        .post(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .send({});
       expect(resPost.status).toBe(405);
       expect(resPost.headers['allow']).toBe('GET, HEAD');
       expect(resPost.body.error.code).toBe('METHOD_NOT_ALLOWED');
@@ -311,14 +585,16 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     it('returns 503 SERVICE_UNAVAILABLE when database pool is exhausted on PUT', async () => {
       mockQuery.mockRejectedValueOnce(new PoolExhaustedError());
 
-      const payload = {
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      };
-
-      const res = await request(app).put('/api/privacy/consent').send(payload);
+      const token = generateUserToken(VALID_ADDRESS);
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
 
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
@@ -328,7 +604,10 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
     it('returns 503 SERVICE_UNAVAILABLE when database pool is exhausted on GET', async () => {
       mockQuery.mockRejectedValueOnce(new PoolExhaustedError());
 
-      const res = await request(app).get(`/api/privacy/consent/${VALID_ADDRESS}`);
+      const token = generateUserToken(VALID_ADDRESS);
+      const res = await request(app)
+        .get(`/api/privacy/consent/${VALID_ADDRESS}`)
+        .set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
@@ -339,17 +618,66 @@ describe('CCPA/BIPA Privacy Consent Endpoints', () => {
       const baseConfig = loadConfig();
       const appWithoutKey = createApp({ config: { ...baseConfig, pgcryptoKey: '' } });
 
-      const payload = {
-        address: VALID_ADDRESS,
-        analytics_optout: true,
-        marketing_optout: false,
-        biometric_processing_consent: false,
-      };
-
-      const res = await request(appWithoutKey).put('/api/privacy/consent').send(payload);
+      const token = generateUserToken(VALID_ADDRESS);
+      const res = await request(appWithoutKey)
+        .put('/api/privacy/consent')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          address: VALID_ADDRESS,
+          analytics_optout: true,
+          marketing_optout: false,
+          biometric_processing_consent: false,
+        });
 
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('SERVICE_UNAVAILABLE');
+    });
+  });
+
+  // ── CSRF Protection ────────────────────────────────────────────────────────
+
+  describe('CSRF protection on PUT /api/privacy/consent', () => {
+    const validPayload = {
+      address: VALID_ADDRESS,
+      analytics_optout: true,
+      marketing_optout: false,
+      biometric_processing_consent: true,
+    };
+
+    it('returns 403 when a cookie is sent without an X-CSRF-Token header', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Cookie', 'session=abc123')
+        .send(validPayload);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(res.body.error.message).toMatch(/CSRF/i);
+    });
+
+    it('passes when the fluxora_csrf cookie matches the X-CSRF-Token header from GET /api/auth/csrf', async () => {
+      const csrfRes = await request(app).get('/api/auth/csrf');
+      expect(csrfRes.status).toBe(200);
+      const token: string = csrfRes.body.data.token;
+
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Cookie', `session=abc123; fluxora_csrf=${token}`)
+        .set('X-CSRF-Token', token)
+        .send(validPayload);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+
+    it('allows bearer-only requests without cookies to bypass CSRF checks', async () => {
+      const res = await request(app)
+        .put('/api/privacy/consent')
+        .set('Authorization', 'Bearer some-bearer-token')
+        .send(validPayload);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
     });
   });
 });

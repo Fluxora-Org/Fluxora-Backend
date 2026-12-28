@@ -98,9 +98,7 @@ describe('WebhookDispatcher outbox polling', () => {
         created_at: new Date(),
       },
     ]);
-    global.fetch = vi.fn(
-      async () => new Response(null, { status: 204, headers: { 'Content-Type': 'application/json' } })
-    ) as unknown as typeof fetch;
+    global.fetch = vi.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
 
     await createDispatcher(client, breaker).pollOnce();
 
@@ -592,7 +590,35 @@ describe('WebhookDispatcher outbox polling', () => {
       expect(insert).toBeDefined();
     });
 
-    it('succeeds normally when response is 2xx', async () => {
+    it('delivers successfully on 204 without a Content-Type header', async () => {
+      const client = createClient([
+        {
+          id: 'success-204-no-content-type',
+          stream_id: 'stream-success-204',
+          event_type: 'stream.created',
+          payload: { id: 'evt-204', data: 'test' },
+          created_at: new Date(),
+        },
+      ]);
+
+      global.fetch = vi.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+
+      const dispatcher = createDispatcher(client, breaker);
+      await dispatcher.pollOnce();
+
+      expect(global.fetch).toHaveBeenCalledOnce();
+      expect(client.queries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sql: 'UPDATE webhook_outbox SET processed = true WHERE id = $1',
+            params: ['success-204-no-content-type'],
+          }),
+        ])
+      );
+      expect(client.queries.some((q) => q.sql.includes('INSERT INTO webhook_outbox'))).toBe(false);
+    });
+
+    it('succeeds normally with a 200 text/plain response', async () => {
       const client = createClient([
         {
           id: 'success-200-1',
@@ -604,7 +630,8 @@ describe('WebhookDispatcher outbox polling', () => {
       ]);
 
       global.fetch = vi.fn(
-        async () => new Response(null, { status: 200, headers: { 'Content-Type': 'application/json' } })
+        async () =>
+          new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
       ) as unknown as typeof fetch;
 
       const dispatcher = createDispatcher(client, breaker);

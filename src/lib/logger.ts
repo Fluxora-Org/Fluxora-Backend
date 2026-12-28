@@ -158,11 +158,6 @@ export interface LogContext {
   [key: string]: unknown;
 }
 
-function splitContext(context: LogContext = {}): { correlationId?: string; meta?: Record<string, unknown> } {
-  const { correlationId, ...meta } = context;
-  return { correlationId, meta };
-}
-
 function normalizeLogArguments(
   correlationOrContext?: string | LogContext,
   meta?: Record<string, unknown>,

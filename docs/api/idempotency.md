@@ -6,9 +6,11 @@ Fluxora Backend supports idempotency for `POST /api/streams` to ensure that repl
 
 1. **First request** — the client sends `POST /api/streams` with a unique `Idempotency-Key` header.
 2. **Fingerprinting** — the backend computes a SHA-256 hex digest of the canonicalized request body (keys sorted, whitespace stripped).
-3. **Cache lookup** — the backend checks the Redis-backed idempotency store keyed by `Idempotency-Key`.
-4. **Cache miss** — the stream is created normally. The response (status code + body + fingerprint) is stored in Redis with the configured TTL.
-5. **Subsequent requests** — if a request with the same `Idempotency-Key` is received:
+3. **Cache lookup** — the backend checks the Redis-backed idempotency store keyed by tenant and `Idempotency-Key`.
+4. **Reservation (`in_progress`)** — on a cache miss, the backend atomically reserves the key before creating the stream. Any concurrent duplicate with the same key receives `409 Conflict` with a hint to retry after the in-flight request completes.
+5. **Execution & persistence (or release on failure)** — the stream is created and the response (status code + body + fingerprint) is stored in Redis with the remaining TTL. If stream creation fails before a response is stored, the `in_progress` reservation is released (via an atomic compare-and-delete in Redis) so the client can retry immediately with the same key.
+6. **Subsequent requests** — if a request with the same `Idempotency-Key` is received:
+   - **In-flight reservation** → `409 Conflict` is returned while the first request is still executing.
    - **Same body hash** → the cached response is returned immediately with `Idempotency-Replayed: true`. No DB write occurs.
    - **Different body hash** → `409 Conflict` is returned. The cached response is **not** overwritten.
 

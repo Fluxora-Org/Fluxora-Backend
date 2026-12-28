@@ -237,6 +237,17 @@ export class FakeRedisClient implements RedisClient {
         this.expiryAt.delete(key);
     }
 
+    async delIfValue(key: string, value: string): Promise<void> {
+        this.maybeThrow('delIfValue');
+        this.sweepExpired(key);
+        if (this.strings.get(key) === value) {
+            this.strings.delete(key);
+            this.sortedSets.delete(key);
+            this.ttls.delete(key);
+            this.expiryAt.delete(key);
+        }
+    }
+
     async exists(key: string): Promise<boolean> {
         this.maybeThrow('exists');
         return this.strings.has(key) || this.sortedSets.has(key);

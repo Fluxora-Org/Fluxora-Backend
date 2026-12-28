@@ -38,9 +38,17 @@ Created via migration `migrations/20260725000000_privacy_consents.ts`.
 
 Upserts consent preferences for a recipient Stellar address. Writes are idempotent (last-write-wins; updates `updated_at`).
 
+#### Authentication
+
+Requires a valid Bearer JWT. The authenticated caller must be the **owner** of the address in the request body, or hold the `admin` or `data-protection-officer` role.
+
+- Anonymous requests → `401 Unauthorized`
+- Cross-address writes (caller ≠ address owner, non-admin) → `404 Not Found` (intentionally avoids confirming record existence)
+
 #### Request Headers
 
 ```http
+Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
@@ -92,9 +100,22 @@ X-Content-Type-Options: nosniff
 
 Retrieves recorded consent preferences for a recipient by hashing the route parameter and querying `privacy_consents`.
 
+#### Authentication
+
+Requires a valid Bearer JWT. The authenticated caller must be the **owner** of the address in the path, or hold the `admin` or `data-protection-officer` role.
+
+- Anonymous requests → `401 Unauthorized`
+- Cross-address reads (caller ≠ address owner, non-admin) → `404 Not Found` (intentionally avoids confirming record existence)
+
 #### Request Parameters
 
 - **`:address`** *(path parameter)*: Valid Stellar public key.
+
+#### Request Headers
+
+```http
+Authorization: Bearer <token>
+```
 
 #### Success Response (`200 OK`)
 
@@ -116,7 +137,8 @@ Retrieves recorded consent preferences for a recipient by hashing the route para
 #### Error Responses
 
 - **`400 Bad Request`** (`VALIDATION_ERROR`): Provided Stellar address is malformed or invalid.
-- **`404 Not Found`** (`NOT_FOUND`): No consent record found for the address.
+- **`401 Unauthorized`** (`UNAUTHORIZED`): No valid Bearer token supplied.
+- **`404 Not Found`** (`NOT_FOUND`): No consent record found for the address, or the authenticated caller does not own the address (cross-address access is indistinguishable from a missing record).
 - **`405 Method Not Allowed`** (`METHOD_NOT_ALLOWED`): Invalid HTTP verb (e.g. POST, DELETE). Exposes `Allow` header.
 - **`503 Service Unavailable`** (`SERVICE_UNAVAILABLE`): Database pool exhausted or `pgcryptoKey` unconfigured.
 
@@ -124,6 +146,9 @@ Retrieves recorded consent preferences for a recipient by hashing the route para
 
 ## Security & Architecture Notes
 
-1. **Deterministic HMAC Hashing**: Uses `crypto.createHmac('sha256', pgcryptoKey)` matching `src/pii/pgcryptoEncryption.ts` so lookup matches stream PII encryption strategy without storing plaintext.
-2. **Fail-Closed Strategy**: If `pgcryptoKey` is missing or empty, handlers fail closed with `503 Service Unavailable` rather than storing or operating on plaintext addresses.
-3. **No Intermediate Caching**: All consent endpoints enforce `Cache-Control: no-store` to prevent proxy/CDN caching of recipient state.
+1. **Authentication Required**: Both `PUT /api/privacy/consent` and `GET /api/privacy/consent/:address` require a valid Bearer JWT (`requireAuth`). Anonymous requests are rejected with `401 Unauthorized`.
+2. **Owner-or-Admin Authorisation**: After authentication, the route compares the caller's address (from the token) against the target address using the same HMAC hash used for storage. Users with the `admin` or `data-protection-officer` role bypass this check and may read/write any address's consent. All other callers may only access their own consent record.
+3. **Cross-Address GET Returns 404**: When an authenticated non-admin caller requests another address's consent, the response is `404 Not Found` rather than `403 Forbidden`. This prevents the endpoint from confirming whether a consent record exists for a given address.
+4. **Deterministic HMAC Hashing**: Uses `crypto.createHmac('sha256', pgcryptoKey)` matching `src/pii/pgcryptoEncryption.ts` so lookup matches stream PII encryption strategy without storing plaintext.
+5. **Fail-Closed Strategy**: If `pgcryptoKey` is missing or empty, handlers fail closed with `503 Service Unavailable` rather than storing or operating on plaintext addresses.
+6. **No Intermediate Caching**: All consent endpoints enforce `Cache-Control: no-store` to prevent proxy/CDN caching of recipient state.

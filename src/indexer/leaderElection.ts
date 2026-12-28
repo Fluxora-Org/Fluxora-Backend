@@ -140,6 +140,13 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
     this.renewIntervalMs = opts.renewIntervalMs ?? Math.floor(this.leaseMs / 3);
     this.instanceId = opts.instanceId ?? `${process.pid}:${crypto.randomUUID()}`;
     this.clockNowMs = opts.clockNowMs ?? (() => Date.now());
+    if (typeof this.redis.delIfValue !== 'function') {
+      logger.warn(
+        'RedisClient does not implement delIfValue; falling back to non-atomic get+del on leader release',
+        undefined,
+        { instanceId: this.instanceId },
+      );
+    }
   }
 
   isLeader(): boolean {
@@ -147,7 +154,7 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
   }
 
   /**
-   * Attempt to acquire the lease via `SET XX PX`. Fails safe: any Redis
+   * Attempt to acquire the lease via `SET NX PX`. Fails safe: any Redis
    * error is treated as "not leader" rather than assuming leadership.
    *
    * Idempotent for the current holder: if the key is already held by this
@@ -219,9 +226,13 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
     this.stopHeartbeat();
     this._isLeader = false;
     try {
-      const current = await this.redis.get(LEADER_KEY);
-      if (current === this.instanceId) {
-        await this.redis.del(LEADER_KEY);
+      if (typeof this.redis.delIfValue === 'function') {
+        await this.redis.delIfValue(LEADER_KEY, this.instanceId);
+      } else {
+        const current = await this.redis.get(LEADER_KEY);
+        if (current === this.instanceId) {
+          await this.redis.del(LEADER_KEY);
+        }
       }
     } catch (err) {
       logger.warn("Indexer leader election release failed", undefined, {
@@ -238,7 +249,7 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
   private async renew(): Promise<void> {
     const now = this.clockNowMs();
     const elapsed = now >= this._lastRenewAttemptMs ? now - this._lastRenewAttemptMs : 0;
-    if (elapsed > this.leaseMs) {
+    if (elapsed >= this.leaseMs) {
       // The process was paused or the clock jumped forward for longer
       // than a full lease: we cannot know our lease is still valid, so drop
       // leadership without contacting Redis.
@@ -266,9 +277,11 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
         error: err instanceof Error ? err.message : String(err),
       });
       indexerLeaderElectionFailuresTotal.inc({ reason: 'renew_error' });
-      // Transient Redis error: keep the leadership flag as-is and let the
-      // next tick retry. The stale-clock guard above will self-revoke if
-      // the outage lasts a full lease period.
+      // A Redis error during renewal means we cannot confirm the lease is
+      // still ours. Drop leadership immediately so callers abort in-flight
+      // work at a safe boundary rather than continuing as a stale leader.
+      this._isLeader = false;
+      this.stopHeartbeat();
     }
   }
 
@@ -289,4 +302,63 @@ export class RedisIndexerLeaderElection implements IndexerLeaderElection {
       this.heartbeat = null;
     }
   }
+
+  /**
+   * Test-only hook: stop any running heartbeat timer so the accessor's reset
+   * helper can tear this instance down cleanly.
+   */
+  _stopHeartbeatForReset(): void {
+    this.stopHeartbeat();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide accessor
+// ---------------------------------------------------------------------------
+//
+// `app.ts` wires the indexer leader election once at startup (passing the
+// Redis client when Redis is enabled, or nothing when it is disabled) and
+// `src/indexer/service.ts` reads it per batch. Modeled on `getIdempotencyStore`
+// in `src/routes/streams/state.ts`: a lazily initialised module singleton with
+// a safe NoOp default, so callers that run before (or without) initialisation
+// still get a working object rather than throwing.
+
+const defaultLeaderElection: IndexerLeaderElection = new NoOpLeaderElection();
+let currentLeaderElection: IndexerLeaderElection = defaultLeaderElection;
+
+/**
+ * Install the process-wide leader election. When `redis` is `null`/`undefined`
+ * the accessor keeps returning the always-leader `NoOpLeaderElection`;
+ * otherwise a `RedisIndexerLeaderElection` is swapped in.
+ */
+export function initializeIndexerLeaderElection(
+  redis: RedisClient | null | undefined,
+  options?: IndexerLeaderElectionOptions,
+): IndexerLeaderElection {
+  if (!redis) {
+    currentLeaderElection = defaultLeaderElection;
+    return currentLeaderElection;
+  }
+  currentLeaderElection = new RedisIndexerLeaderElection(redis, options);
+  return currentLeaderElection;
+}
+
+/**
+ * Return the process-wide leader election. Safe to call before
+ * `initializeIndexerLeaderElection`: returns the `NoOpLeaderElection` default
+ * so single-process / Redis-disabled deployments continue to behave as leader.
+ */
+export function getIndexerLeaderElection(): IndexerLeaderElection {
+  return currentLeaderElection;
+}
+
+/**
+ * Test-only: stop the current instance's heartbeat (if any) and restore the
+ * `NoOpLeaderElection` default. Used by unit tests to isolate setups.
+ */
+export function _resetIndexerLeaderElection(): void {
+  if (currentLeaderElection instanceof RedisIndexerLeaderElection) {
+    currentLeaderElection._stopHeartbeatForReset();
+  }
+  currentLeaderElection = defaultLeaderElection;
 }

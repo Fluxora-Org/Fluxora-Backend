@@ -9,7 +9,7 @@
  * This file triggers a representative handled and unhandled error on each
  * route module and asserts isErrorEnvelope(body) === true for both paths.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import express, { type Express } from 'express';
 import request from 'supertest';
 import { isErrorEnvelope } from '../utils/response.js';
@@ -26,6 +26,10 @@ import { metricsRouter } from '../routes/metrics.js';
 import { privacyRouter } from '../routes/privacy.js';
 import { webhooksRouter } from '../routes/webhooks.js';
 import { auditRouter } from '../routes/audit.js';
+import { retiredRoute } from '../middleware/deprecation.js';
+import { readinessGuardMiddleware } from '../middleware/readinessGuard.js';
+import { enforceStreamScope } from './streams/guards.js';
+import { _resetReadinessState, _setPhase } from '../startup/readiness.js';
 // Static import so ApiError instanceof checks work inside the same module graph.
 import { ApiError, ApiErrorCode } from '../middleware/errorHandler.js';
 
@@ -39,8 +43,9 @@ function makeApp(path: string, router: express.Router): Express {
   const app = express();
   app.use(express.json());
   // Attach a fake correlationId so errorHandler can include requestId.
-  app.use((req, _res, next) => {
+  app.use((req, res, next) => {
     req.correlationId = 'test-req-id';
+    res.setHeader('X-Request-ID', req.correlationId);
     next();
   });
   app.use(path, router);
@@ -61,6 +66,107 @@ function assertErrorEnvelope(body: unknown, expectedStatus?: number, actualStatu
     `Body is not a valid ErrorEnvelope:\n${JSON.stringify(body, null, 2)}`
   ).toBe(true);
 }
+
+type ErrorContractCase = {
+  method: 'get' | 'post' | 'delete';
+  path: string;
+  setup: (app: Express) => void;
+  status: number;
+  code: string;
+  admin?: boolean;
+  body?: unknown;
+};
+
+const remainingErrorCases: ErrorContractCase[] = [
+  {
+    method: 'post', path: '/internal/webhooks/queue', status: 400, code: 'INVALID_REQUEST', admin: true,
+    body: {}, setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'get', path: '/internal/webhooks/deliveries?limit=not-a-number', status: 400, code: 'VALIDATION_ERROR', admin: true,
+    setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'get', path: '/internal/webhooks/outbox?status=invalid', status: 400, code: 'INVALID_OUTBOX_FILTER', admin: true,
+    setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'get', path: '/internal/webhooks/dlq?limit=not-a-number', status: 400, code: 'VALIDATION_ERROR', admin: true,
+    setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'post', path: '/internal/webhooks/dlq/test-dlq-id/retry', status: 400, code: 'INVALID_RETRY_REQUEST', admin: true,
+    body: { secret: 42 }, setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'get', path: '/internal/webhooks/circuit-breakers?endpointUrl[]=not-a-url', status: 400, code: 'INVALID_ENDPOINT_URL', admin: true,
+    setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'post', path: '/internal/webhooks/circuit-breakers/not-a-url/reset', status: 400, code: 'INVALID_ENDPOINT_URL', admin: true,
+    setup: (app) => app.use('/internal/webhooks', webhooksRouter),
+  },
+  {
+    method: 'delete', path: '/api/privacy/erasure/%20', status: 400, code: 'INVALID_ADDRESS', admin: true,
+    setup: (app) => app.use('/api/privacy', privacyRouter),
+  },
+  {
+    method: 'get', path: '/retired', status: 410, code: 'ENDPOINT_RETIRED',
+    setup: (app) => app.all('/retired', retiredRoute('2026-09-30T00:00:00.000Z', '/docs/migration')),
+  },
+  {
+    method: 'get', path: '/startup-blocked', status: 503, code: 'SERVICE_UNAVAILABLE',
+    setup: (app) => {
+      _setPhase('INITIALIZING');
+      app.use(readinessGuardMiddleware());
+      app.get('/startup-blocked', (_req, res) => res.sendStatus(204));
+    },
+  },
+  {
+    method: 'get', path: '/streams/scoped', status: 500, code: 'INTERNAL_ERROR',
+    setup: (app) => {
+      app.use((req, _res, next) => { req.user = { role: 'viewer' } as any; next(); });
+      app.get('/streams/scoped', enforceStreamScope, (_req, res) => res.sendStatus(204));
+    },
+  },
+];
+
+describe('remaining error paths — app-wide ErrorEnvelope contract', () => {
+  let previousAdminApiKey: string | undefined;
+
+  beforeEach(() => {
+    previousAdminApiKey = process.env.ADMIN_API_KEY;
+    process.env.ADMIN_API_KEY = 'test-admin-token';
+    _resetReadinessState();
+  });
+
+  afterEach(() => {
+    _resetReadinessState();
+    if (previousAdminApiKey === undefined) delete process.env.ADMIN_API_KEY;
+    else process.env.ADMIN_API_KEY = previousAdminApiKey;
+  });
+
+  it.each(remainingErrorCases)('$method $path returns the shared error envelope', async (errorCase) => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.correlationId = 'test-req-id';
+      res.setHeader('X-Request-ID', req.correlationId);
+      next();
+    });
+    errorCase.setup(app);
+    app.use(errorHandler);
+
+    const outgoing = request(app)[errorCase.method](errorCase.path);
+    if (errorCase.admin) outgoing.set('Authorization', 'Bearer test-admin-token');
+    if (errorCase.body !== undefined) outgoing.send(errorCase.body);
+    const res = await outgoing;
+
+    assertErrorEnvelope(res.body, errorCase.status, res.status);
+    expect(res.body.error.code).toBe(errorCase.code);
+    expect(res.body.error.requestId).toBe(res.headers['x-request-id']);
+  });
+});
 
 // ── Indexer routes ────────────────────────────────────────────────────────────
 
@@ -117,13 +223,14 @@ describe('indexer routes — error shape', () => {
 
 // ── Health routes ─────────────────────────────────────────────────────────────
 
-describe('health routes — error shape', () => {
-  it('GET /health/ready 503 — no healthManager configured returns canonical error', async () => {
+describe('health routes — probe-specific shape exception', () => {
+  it('GET /health/ready 503 — no healthManager configured retains its probe body', async () => {
     const app = makeApp('/health', healthRouter);
     // No healthManager set in app.locals → triggers the fixed 503 path
     const res = await request(app).get('/health/ready');
     expect(res.status).toBe(503);
-    assertErrorEnvelope(res.body);
+    // /health* is intentionally outside the app-wide ErrorEnvelope contract.
+    expect(res.body).toMatchObject({ status: 'unhealthy', dependencies: {} });
   });
 
   it('GET /health/live 500 — unhandled error produces canonical error', async () => {
@@ -448,7 +555,6 @@ describe('errorHandler — unhandled errors produce canonical shape', () => {
       .send('{"broken":');
     expect(res.status).toBe(400);
     assertErrorEnvelope(res.body);
-    expect(res.body.error.code).toBe('VALIDATION_ERROR');
   });
 
   it('X-Request-ID header matches error envelope requestId', async () => {

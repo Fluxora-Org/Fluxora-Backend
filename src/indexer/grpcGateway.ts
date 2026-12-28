@@ -727,3 +727,39 @@ export function isGrpcGatewayEnabled(): boolean {
     return false;
   }
 }
+
+/**
+ * Start the indexer gateway only when its feature flag is enabled.
+ *
+ * The optional callback runs as soon as the server is created, before the
+ * asynchronous bind, so callers can register shutdown handling without
+ * leaving a race between startup and SIGTERM/SIGINT.
+ *
+ * Bind failures are logged and treated as a degraded optional service: the
+ * HTTP API and the rest of process startup continue normally.
+ */
+export async function startGrpcGatewayIfEnabled(
+  onServerCreated?: (server: grpc.Server) => void,
+): Promise<grpc.Server | undefined> {
+  let server: grpc.Server | undefined;
+  let port: number | undefined;
+
+  try {
+    const config = getConfig();
+    if (!config.grpcGatewayEnabled) return undefined;
+
+    port = config.grpcGatewayPort;
+    server = createGrpcGatewayServer();
+    onServerCreated?.(server);
+    await startGrpcGatewayServer(server, port);
+    return server;
+  } catch (err) {
+    server?.forceShutdown();
+    logger.warn('grpc_gateway_start_failed', undefined, {
+      event: 'grpc_gateway_start_failed',
+      port,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}

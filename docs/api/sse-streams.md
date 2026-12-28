@@ -16,22 +16,23 @@ GET /api/streams/:id/events
 * `Connection: keep-alive`
 * `X-Accel-Buffering: no` (Bypasses proxy buffering)
 
+Requests should send `Accept: text/event-stream, application/json`: the JSON media type is needed to pass the API's JSON negotiation middleware, while the response itself is `text/event-stream`.
+
 ---
 
 ## Authentication
 
-Authentication rules for the SSE endpoint mirror those configured for the WebSocket hub (`StreamHub`), governed by `WS_AUTH_REQUIRED`.
-
-If `WS_AUTH_REQUIRED=true`, a valid JWT token is **required**. If absent or invalid, the endpoint returns `401 Unauthorized`.
-If `WS_AUTH_REQUIRED=false` (or unset), a token is **optional**. However, if a token is supplied, it *must* be valid; invalid or expired tokens will still return `401 Unauthorized`.
+The route requires an authenticated principal with the `streams:read` scope. In the current route middleware chain, supply an API key in `X-API-Key` with that scope; a Bearer JWT alone does not satisfy the earlier scope middleware. When `WS_AUTH_REQUIRED=true`, a valid JWT token is additionally required by the realtime policy. When it is false (or unset), the JWT is optional, but any supplied token must be valid.
 
 ### Token Delivery Methods
 
-You can provide the JWT token using either of these two methods (first match wins):
+When a JWT is required, provide it using either of these methods. The `X-API-Key` header remains required independently:
 
 1. **Authorization Header**:
    ```bash
    curl -N \
+     -H "X-API-Key: <api-key>" \
+     -H "Accept: text/event-stream, application/json" \
      -H "Authorization: Bearer <token>" \
      http://localhost:3000/api/streams/stream-123/events
    ```
@@ -39,6 +40,8 @@ You can provide the JWT token using either of these two methods (first match win
 2. **Query String Parameter**:
    ```bash
    curl -N \
+     -H "X-API-Key: <api-key>" \
+     -H "Accept: text/event-stream, application/json" \
      "http://localhost:3000/api/streams/stream-123/events?token=<token>"
    ```
 
@@ -50,12 +53,14 @@ The endpoint supports standard cursor-based resumption when a client disconnects
 
 ```bash
 curl -N \
+  -H "X-API-Key: <api-key>" \
+  -H "Accept: text/event-stream, application/json" \
   -H "Last-Event-ID: evt_123" \
   http://localhost:3000/api/streams/stream-123/events
 ```
 
 ### Behavior
-When `Last-Event-ID` is provided, the server queries the `ContractEventStore` to replay historical events that occurred after the specified cursor before switching to live broadcast delivery.
+When `Last-Event-ID` is provided, the route queries the persistent event store to replay events after the specified cursor before switching to live broadcast delivery. The value must be at most 200 printable ASCII characters (`!` through `~`); invalid values return JSON `400` before SSE headers are sent.
 
 If the event store returns `STALE_CURSOR`, the supplied cursor has been evicted,
 usually because a reorg rollback removed it. The server emits an SSE `error`
@@ -64,7 +69,7 @@ that cursor and re-sync from the last trusted `fromLedger` checkpoint.
 
 ### In-process replay buffer
 
-Every `stream_update` emitted on `sseEventBus` (for example by `broadcastEvent` in `src/ws/fanout.ts`) is appended to a per-stream ring buffer in `src/streams/sseEmitter.ts`. Buffering happens inside `sseEventBus.emit`, before any listener runs:
+Every `stream_update` emitted on `sseEventBus` is also appended to a process-local ring buffer in `src/streams/sseEmitter.ts`. This buffer is an independent internal facility; the HTTP SSE route resumes from the persistent event store, not this ring buffer:
 
 * Events are buffered **whether or not the stream has live SSE subscribers**. A client that disconnects while it is the only subscriber can reconnect and resume from `Last-Event-ID` without a gap.
 * Events are buffered **before fan-out**, so the event a subscriber is handling is already replayable.
@@ -160,3 +165,46 @@ id: evt-002
 event: stream_update
 data: {"type":"stream_update","streamId":"stream-123","eventId":"evt-002","payload":{"status":"completed","streamedAmount":"1000"},"correlationId":"63ad759f-ba95-4c6b-a5db-86a491fcded9"}
 ```
+
+
+---
+
+## SDK subscriptions and reconnect behavior
+
+Both SDKs provide a reconnecting subscription helper:
+
+```typescript
+const controller = new AbortController();
+for await (const update of client.subscribeStreamEvents(streamId, {
+  lastEventId: "evt-101", // optional initial cursor
+  signal: controller.signal,
+})) {
+  await handle(update);
+}
+// Later: controller.abort();
+```
+
+```python
+from fluxora import StaleCursorError
+
+updates = client.subscribe_stream_events(stream_id, last_event_id="evt-101")
+try:
+    for update in updates:
+        handle(update)
+finally:
+    updates.close()
+```
+
+The clients parse multi-line `data:` fields, ignore comment heartbeats, update the cursor from each `id:`, and send the latest cursor as `Last-Event-ID` after a disconnect. They honor the server's `retry:` interval and a `429` response's `Retry-After`, with bounded exponential backoff and jitter for transient failures. Reconnects stop after eight consecutive failures; `401`, `403`, and `404` are terminal. A `close` event ends that connection and prompts a resumed connection. A `retry: 0` shutdown directive is honored as an immediate retry delay.
+
+An `error` event with `code: STALE_CURSOR` raises `StaleCursorError` in either SDK. Discard the stale cursor, resynchronize from a trusted `fromLedger` checkpoint, then subscribe again. Other pre-stream HTTP errors remain ordinary API errors; these occur before the `200 text/event-stream` response begins:
+
+| Status | Client behavior |
+| --- | --- |
+| `400` | Invalid `Last-Event-ID`; terminal |
+| `401` / `403` | Missing/invalid credentials or insufficient scope; terminal |
+| `404` | Stream not found; terminal |
+| `429` | Retry after `Retry-After` |
+| `5xx` | Bounded retry with backoff |
+
+The TypeScript helper uses Fetch streaming and accepts an `AbortSignal`. The Python helper uses `urllib` and returns a generator; close it to cancel the active response. Neither helper relies on browser `EventSource`, so clients can send authenticated headers.

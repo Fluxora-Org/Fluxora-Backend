@@ -380,6 +380,21 @@ pnpm test tests/tracing/
 3. Verify OTel span methods are called
 4. Verify graceful fallback if OTel is unavailable
 
+### Integration Test: Auto-Instrumentation Preload
+
+```bash
+# Build first, then start with the preload so pg/express/ioredis are patched
+pnpm run build
+OTEL_SDK_DISABLED=false OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  node -r ./dist/src/instrumentation.js dist/src/index.js
+```
+
+1. Confirm `pg.Client.prototype.query` is wrapped (`isWrapped` from
+   `@opentelemetry/instrumentation`) before any application module loads.
+2. Make a request that hits the database and verify a `pg.query` span is
+   exported to the collector.
+3. Verify the preload does not load `src/config/env.ts` or `src/shutdown.ts`.
+
 ### Performance Baseline (No Overhead When Disabled)
 
 ```bash
@@ -434,7 +449,7 @@ outbound HTTP request automatically produces a child span — no manual
 | Library | Instrumentation class | Spans produced |
 |---------|-----------------------|----------------|
 | `pg` (Pool/Client) | `PgInstrumentation` | `pg.query` with `db.statement`, `db.parameters` attributes |
-| `http` / `https` | `HttpInstrumentation` | `HTTP <method>` for outbound requests; inbound server spans (suppressed for `/health` and `/metrics`) |
+| `http` / `https` | `HttpInstrumentation` | `HTTP <method>` for outbound requests; inbound server spans (suppressed for `/health`, `/health/*` except `/health/deployment`, `/metrics`, and `/grpc.health.v1.Health/*`) |
 | Express | `ExpressInstrumentation` | Route-handler and middleware spans |
 | ioredis | `IORedisInstrumentation` | `redis.<command>` spans |
 
@@ -453,9 +468,45 @@ Set `OTEL_SDK_DISABLED=true` to skip the entire OTel SDK (including all
 auto-instrumentation). There is currently no granular toggle to disable
 individual instrumentations.
 
+### Preload requirement (issue #2131)
+
+Auto-instrumentation only works if the OTel SDK is started **before** the
+libraries it patches are loaded. Node caches every module the first time it is
+`require`d, and the OTel instrumentations patch prototypes (`pg.Client.prototype.query`,
+`http.request`, the Express router, ioredis commands) at registration time. If
+`startTracing()` runs after `express`, `pg` or `ioredis` have already been
+imported, those modules are already cached and the patches are never applied —
+so most auto-instrumented spans are silently missing.
+
+To guarantee the correct ordering, the SDK is bootstrapped from a dedicated,
+dependency-free preload module, [`src/instrumentation.ts`](../src/instrumentation.ts):
+
+- It reads only the `OTEL_*` settings it needs directly from `process.env`
+  (e.g. `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`)
+  and calls `startTracing()`.
+- It **must not** import `src/config/env.ts` (which validates every secret and
+  would fail fast before the app is ready) or `src/shutdown.ts` (which pulls in
+  the logger and therefore the config module).
+- It is loaded in two ways:
+  1. As the **first import** of [`src/index.ts`](../src/index.ts), before
+     `./app.js` (which loads `express`, `pg` and `ioredis`).
+  2. Via Node's `-r` preload flag in the `start` script and the Dockerfile
+     `CMD`: `node -r ./dist/src/instrumentation.js dist/src/index.js`.
+
+Because the preload does not touch the shutdown registry, the graceful-shutdown
+flush hook (`stopTracing()` / `flush()`) is registered **later**, from
+`src/index.ts`, once the full config has been validated.
+
+> **Note:** If you start the server with a custom command, keep the
+> `-r ./dist/src/instrumentation.js` preload (or the first-import ordering in
+> `src/index.ts`). Starting the compiled entry point without it disables
+> auto-instrumentation for `pg`, Express and ioredis.
+
 ### Code references
 
+- Preload entry: [`src/instrumentation.ts`](../src/instrumentation.ts)
 - SDK bootstrap: [`src/tracing/index.ts`](../src/tracing/index.ts) (`instrumentations` array)
+- Application entry: [`src/index.ts`](../src/index.ts) (first import + shutdown flush hook)
 - Tests: [`tests/tracing/autoInstrumentation.test.ts`](../tests/tracing/autoInstrumentation.test.ts)
 
 ---
@@ -945,6 +996,12 @@ startTracing();
 initLogsBridge({ enabled: config.tracingOtelEnabled });
 ```
 
+> **Note:** When the server is started through `src/instrumentation.ts` (the
+> preload described in the Automatic Instrumentation section), `startTracing()`
+> has already run before this code executes; calling it again is a no-op. The
+> logs bridge is still initialized here because it depends on the validated
+> config.
+
 ### PII guarantees
 
 The bridge applies the same two-layer PII pipeline as the structured logger:
@@ -998,7 +1055,7 @@ Fluxora implements a bounded, in-memory batch exporter (`BatchSpanExporter` in `
   1. The buffered count reaches `maxBatchSize` (default: 512 spans).
   2. The `scheduledDelayMs` timer (default: 5000 ms) expires.
 - **Bounded Memory & Overflow Fallback**: Queue size is capped at `maxQueueSize` (default: 2048 spans). If the queue becomes full, excess spans fall back to non-blocking direct export without blocking the request execution loop or consuming unbounded process memory.
-- **Graceful Shutdown**: Automatically registered with `addShutdownHook()` in `src/shutdown.ts`. During process shutdown, `stopTracing()` and `flush()` drain all queued spans before process termination, guaranteeing zero span loss on exit.
+- **Graceful Shutdown**: Registered with `addShutdownHook()` from `src/index.ts` (not from the `src/instrumentation.ts` preload, which must stay free of `src/shutdown.ts` → logger → config imports). During process shutdown, `stopTracing()` and `flush()` drain all queued spans before process termination, guaranteeing zero span loss on exit.
 - **Failure Resilience**: Errors or network timeouts during export handler execution are caught and recorded in operational metrics (`exportFailures`), never propagating exceptions to application code.
 
 ### Configuration Reference

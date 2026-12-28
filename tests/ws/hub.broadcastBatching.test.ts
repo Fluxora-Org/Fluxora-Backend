@@ -20,6 +20,7 @@
  */
 
 import http from 'http';
+import jwt from 'jsonwebtoken';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
@@ -38,6 +39,27 @@ import {
   sendJson,
   wait,
 } from './fixtures/slowClient.js';
+
+// ── Mock streamRepository ──────────────────────────────────────────────────────
+// Stream-scoped subscriptions authorize against `streamRepository.getById`,
+// which needs a live PostgreSQL connection. Stub it to a fixed stream whose
+// `sender_address` matches the JWT subject below (mirroring
+// tests/ws/hub.metricsIntegration.test.ts) so authorization passes with no DB.
+
+const JWT_SECRET = 'broadcast-batching-test-secret-32chars!!';
+const JWT_SUBJECT = 'broadcast-batching-sender-subject';
+
+vi.mock('../../src/db/repositories/streamRepository.js', () => ({
+  streamRepository: {
+    getById: vi.fn().mockImplementation(async (streamId: string) => ({
+      id: streamId,
+      sender_address: 'broadcast-batching-sender-subject',
+      recipient_address: 'broadcast-batching-other-recipient',
+    })),
+    upsertStream: vi.fn(),
+    updateStream: vi.fn(),
+  },
+}));
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -71,6 +93,7 @@ describe('StreamHub micro-batching', () => {
     server = http.createServer();
     // Use a very short flush window so tests complete quickly.
     hub = new StreamHub(server, {
+      jwtSecret: JWT_SECRET,
       batching: { flushMs: 30, maxSize: 5 },
       backpressureCollector: { intervalMs: 0 },
     });
@@ -88,7 +111,9 @@ describe('StreamHub micro-batching', () => {
   });
 
   async function connect(): Promise<WebSocket> {
-    const ws = await connectClient(port);
+    const ws = await connectClient(port, {
+      Authorization: `Bearer ${jwt.sign({ sub: JWT_SUBJECT }, JWT_SECRET)}`,
+    });
     openClients.push(ws);
     return ws;
   }
@@ -315,13 +340,16 @@ describe('StreamHub micro-batching', () => {
     // but keep flushMs short so the test completes quickly.
     const bigServer = http.createServer();
     const bigHub = new StreamHub(bigServer, {
+      jwtSecret: JWT_SECRET,
       batching: { flushMs: 30, maxSize: 20 },
       backpressureCollector: { intervalMs: 0 },
     });
     await new Promise<void>((resolve) => bigServer.listen(0, '127.0.0.1', resolve));
     const bigPort = (bigServer.address() as { port: number }).port;
 
-    const bigClient = await connectClient(bigPort);
+    const bigClient = await connectClient(bigPort, {
+      Authorization: `Bearer ${jwt.sign({ sub: JWT_SUBJECT }, JWT_SECRET)}`,
+    });
     openClients.push(bigClient);
     const msgs = collectMessages(bigClient);
 

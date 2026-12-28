@@ -138,4 +138,29 @@ describe('Idempotency Middleware', () => {
   it('should isolate keys by tenant (tenant A vs tenant B)', async () => { await request(app).post('/test').set('Idempotency-Key', 'tenant-isolated').set('x-tenant-id', 'tenant-a').send({ foo: 'bar' }); const res2 = await request(app).post('/test').set('Idempotency-Key', 'tenant-isolated').set('x-tenant-id', 'tenant-b').send({ foo: 'baz' }); expect(res2.status).toBe(201); expect(res2.headers['idempotency-replayed']).toBe('false'); });
 
   it('should reject concurrent requests with 409', async () => { app.post('/delayed', async (req, res) => { await new Promise(r => setTimeout(r, 100)); res.status(201).json({ message: 'success' }); }); const req1 = request(app).post('/delayed').set('Idempotency-Key', 'concurrent-key').send({ foo: 'bar' }); const req2 = request(app).post('/delayed').set('Idempotency-Key', 'concurrent-key').send({ foo: 'bar' }); const [res1, res2] = await Promise.all([req1, req2]); expect([res1.status, res2.status].sort()).toEqual([201, 409]); });
+
+  it('should release reservation on non-2xx response so key can be retried immediately', async () => {
+    let attempts = 0;
+    app.post('/flaky', (_req, res) => {
+      attempts += 1;
+      if (attempts === 1) {
+        res.status(500).json({ error: 'temporary failure' });
+        return;
+      }
+      res.status(201).json({ data: { ok: true } });
+    });
+
+    const first = await request(app)
+      .post('/flaky')
+      .set('Idempotency-Key', 'flaky-key')
+      .send({ foo: 'bar' });
+    expect(first.status).toBe(500);
+
+    const second = await request(app)
+      .post('/flaky')
+      .set('Idempotency-Key', 'flaky-key')
+      .send({ foo: 'bar' });
+    expect(second.status).toBe(201);
+    expect(second.headers['idempotency-replayed']).toBe('false');
+  });
 });

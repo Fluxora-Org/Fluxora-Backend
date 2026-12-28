@@ -4,6 +4,7 @@ import { HybridBanStore, InMemoryBanStore } from '../redis/banStore.js';
 import type { RedisClient } from '../redis/client.js';
 import { getClientIp as extractClientIp } from '../lib/ipExtraction.js';
 import { logger } from '../lib/logger.js';
+import { initializeConfig, resetConfig } from '../config/env.js';
 import {
   _resetLimiter,
   checkAndReserve,
@@ -53,6 +54,8 @@ function setLimiterEnv(overrides: Partial<Record<EnvKey, string>> = {}): void {
   for (const key of ENV_KEYS) {
     process.env[key] = overrides[key] ?? LIMITER_DEFAULTS[key];
   }
+  resetConfig();
+  initializeConfig();
 }
 
 interface MockBanStore {
@@ -93,6 +96,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   _resetLimiter();
+  resetConfig();
   for (const key of ENV_KEYS) {
     const value = originalEnv[key];
     if (value === undefined) {
@@ -412,11 +416,14 @@ describe('rejection accounting and abuse bans', () => {
     expect(store.ban).toHaveBeenCalledTimes(1);
   });
 
-  it('bans on the first rejection when the threshold is zero', async () => {
-    setLimiterEnv({ WS_MAX_CONNECTIONS_PER_IP: '0', WS_ABUSE_THRESHOLD: '0' });
+  it('bans on the second rejection when the threshold is one', async () => {
+    setLimiterEnv({ WS_MAX_CONNECTIONS_PER_IP: '0', WS_ABUSE_THRESHOLD: '1' });
     const store = createMockBanStore();
     installBanStore(store);
     const ip = '192.0.2.21';
+
+    await checkAndReserve(ip);
+    expect(store.ban).not.toHaveBeenCalled();
 
     await checkAndReserve(ip);
 
@@ -459,12 +466,13 @@ describe('rejection accounting and abuse bans', () => {
   });
 
   it('logs instead of throwing when persisting a ban fails', async () => {
-    setLimiterEnv({ WS_MAX_CONNECTIONS_PER_IP: '0', WS_ABUSE_THRESHOLD: '0' });
+    setLimiterEnv({ WS_MAX_CONNECTIONS_PER_IP: '0', WS_ABUSE_THRESHOLD: '1' });
     const store = createMockBanStore();
     store.ban.mockRejectedValueOnce(new Error('redis down'));
     installBanStore(store);
     const ip = '192.0.2.24';
 
+    await checkAndReserve(ip);
     await checkAndReserve(ip);
     // Allow the fire-and-forget ban rejection handler to run.
     await Promise.resolve();
@@ -478,6 +486,7 @@ describe('rejection accounting and abuse bans', () => {
 
     // Non-Error rejections are stringified rather than dropped.
     store.ban.mockRejectedValueOnce('plain string failure');
+    await checkAndReserve(ip);
     await checkAndReserve(ip);
     await Promise.resolve();
     await Promise.resolve();

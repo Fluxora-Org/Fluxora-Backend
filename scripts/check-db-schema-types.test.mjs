@@ -75,6 +75,13 @@ const LIVE_SCHEMA = {
     column('ledger_hash', 'text', 'text', 'YES'),
     column('ingested_at', 'timestamp with time zone', 'timestamptz'),
   ],
+  replay_checkpoints: [
+    column('cursor_id', 'text', 'text'),
+    column('total', 'bigint', 'int8'),
+    column('last_committed_offset', 'bigint', 'int8'),
+    column('status', 'text', 'text'),
+    column('updated_at', 'timestamp with time zone', 'timestamptz'),
+  ],
 };
 
 const cloneSchema = () => JSON.parse(JSON.stringify(LIVE_SCHEMA));
@@ -100,9 +107,15 @@ describe('parseInterfaces / parseTypeAliases', () => {
     expect(parsed.interfaces.ApiKeyRecord.scopes.type).toBe('string[]');
 
     expect(Object.keys(parsed.interfaces.StreamEventRecord)).toHaveLength(12);
+    expect(parsed.interfaces.StreamEventRecord.ledgerHash.type).toBe('string | null');
     expect(parsed.interfaces.StreamEventRecord.payload.type).toBe('Record<string, unknown>');
 
-    expect(parsed.aliases.StreamStatus).toContain('"active"');
+    expect(Object.keys(parsed.interfaces.ReplayCheckpointRecord)).toHaveLength(5);
+    expect(parsed.interfaces.ReplayCheckpointRecord.status.type).toBe(
+      "'in-progress' | 'completed'",
+    );
+
+    expect(parsed.aliases.StreamStatus).toBe('ApiStreamStatus');
   });
 
   it('does not let a {@link} reference inside JSDoc truncate an interface', () => {
@@ -110,7 +123,7 @@ describe('parseInterfaces / parseTypeAliases', () => {
       'export interface Foo {',
       '  /** @see {@link Bar} for details. */',
       '  id: string;',
-      '  /** Optional counter. */',
+      '  /** Optional counter; omitted on legacy rows. */',
       '  count?: number;',
       '}',
     ].join('\n');
@@ -165,16 +178,12 @@ describe('compareDeclaredToLive against the migrated schema', () => {
     const { errors, reports } = compareWithLive();
     expect(errors).toEqual([]);
 
-    const reported = reports.map((report) => `${report.table}.${report.column}`);
-    expect(reported).toContain('streams.sender_address_hash');
-    expect(reported).toContain('streams.recipient_address_hash');
-    expect(reported).toContain('streams.encryption_state');
-    expect(reported).toContain('streams.legal_hold');
-    // declared non-null, nullable live column.
-    expect(reported).toContain('contract_events.ledger_hash');
-    expect(
-      reports.filter((report) => report.code === 'UNDECLARED_COLUMN'),
-    ).toHaveLength(4);
+    expect(reports.map(({ table, column }) => `${table}.${column}`).sort()).toEqual([
+      'streams.encryption_state',
+      'streams.legal_hold',
+      'streams.recipient_address_hash',
+      'streams.sender_address_hash',
+    ]);
   });
 
   it('fails when a mapped column is renamed in a migration', () => {
@@ -289,11 +298,12 @@ describe('formatReport', () => {
 });
 
 describe('contract wiring', () => {
-  it('maps the three migrated tables to their declared interfaces', () => {
+  it('maps the four migrated tables to their declared interfaces', () => {
     expect(SCHEMA_TYPE_CONTRACT.map((entry) => entry.table)).toEqual([
       'streams',
       'api_keys',
       'contract_events',
+      'replay_checkpoints',
     ]);
     expect(
       SCHEMA_TYPE_CONTRACT.find((entry) => entry.table === 'api_keys').overrides.scopes.pg,

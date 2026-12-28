@@ -42,6 +42,8 @@ export const httpEnvSchema = {
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   /** Expose Prometheus metrics at /metrics. @default true */
   METRICS_ENABLED: booleanEnv().default(true),
+  /** Kill switch for HTTP 103 Early Hints responses. @default true */
+  EARLY_HINTS_ENABLED: booleanEnv().default(true),
   /** Comma-separated CORS origins; '*' is rejected in production. */
   CORS_ALLOWED_ORIGINS: optionalString('CORS_ALLOWED_ORIGINS'),
 

@@ -595,6 +595,10 @@ describe('decimalStringField validation limits', () => {
     }
   });
 
+  it('should accept int64 minimum magnitude', () => {
+    expect(schema.safeParse('-9223372036854775808').success).toBe(true);
+  });
+
   it('should accept 7 fractional digits (Stellar precision limit)', () => {
     const result = schema.safeParse('100.1234567');
     expect(result.success).toBe(true);
@@ -771,10 +775,11 @@ describe('Malformed value handling', () => {
     }
   });
 
-  it('should reject non-string types with INVALID_TYPE error', () => {
-    expect(() => serializeToDecimalString(100 as unknown)).toThrow(DecimalSerializationError);
+  it('should reject unsupported non-string types with INVALID_TYPE error', () => {
+    const value = { amount: '100' };
+    expect(() => serializeToDecimalString(value)).toThrow(DecimalSerializationError);
     try {
-      serializeToDecimalString(100 as unknown);
+      serializeToDecimalString(value);
     } catch (e) {
       expect(e).toBeInstanceOf(DecimalSerializationError);
       if (e instanceof DecimalSerializationError) {

@@ -173,6 +173,81 @@ describe('CreateStreamSchema', () => {
   it('accepts startTime of zero (boundary)', () => {
     expect(CreateStreamSchema.safeParse({ ...minimal, startTime: 0 }).success).toBe(true);
   });
+
+  it('rejects endTime equal to startTime when endTime is non-zero', () => {
+    const result = CreateStreamSchema.safeParse({
+      ...minimal,
+      startTime: 1_700_000_000,
+      endTime: 1_700_000_000,
+    });
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.issues[0]?.path).toEqual(['endTime']);
+    expect(result.error.issues[0]?.message).toContain('endTime');
+    const formatted = formatZodIssues(result.error.issues);
+    expect(formatted[0]?.field).toBe('endTime');
+    expect(formatted[0]?.message).toContain('endTime');
+  });
+
+  it('rejects endTime earlier than startTime when endTime is non-zero', () => {
+    const result = CreateStreamSchema.safeParse({
+      ...minimal,
+      startTime: 1_700_000_100,
+      endTime: 1_700_000_000,
+    });
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.issues[0]?.path).toEqual(['endTime']);
+    expect(result.error.issues[0]?.message).toContain('endTime');
+  });
+
+  it('rejects a non-zero endTime that is not after the implicit startTime of now', () => {
+    const result = CreateStreamSchema.safeParse({
+      ...minimal,
+      endTime: 1,
+    });
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.issues[0]?.path).toEqual(['endTime']);
+  });
+
+  it('accepts an omitted endTime', () => {
+    expect(CreateStreamSchema.safeParse({ ...minimal, startTime: 1_700_000_000 }).success).toBe(true);
+  });
+
+  it('accepts endTime of zero as the open-ended convention', () => {
+    expect(
+      CreateStreamSchema.safeParse({
+        ...minimal,
+        startTime: 1_700_000_000,
+        endTime: 0,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('accepts endTime strictly after startTime', () => {
+    expect(
+      CreateStreamSchema.safeParse({
+        ...minimal,
+        startTime: 1_700_000_000,
+        endTime: 1_700_000_001,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects sender equal to recipient and names recipient', () => {
+    const result = CreateStreamSchema.safeParse({
+      sender: VALID_SENDER,
+      recipient: VALID_SENDER,
+    });
+    expect(result.success).toBe(false);
+    if (result.success) return;
+    expect(result.error.issues[0]?.path).toEqual(['recipient']);
+    expect(result.error.issues[0]?.message).toContain('recipient');
+    const formatted = formatZodIssues(result.error.issues);
+    expect(formatted[0]?.field).toBe('recipient');
+    expect(formatted[0]?.message).toContain('recipient');
+  });
 });
 
 // ── StreamBatchCreateSchema ────────────────────────────────────────────────────

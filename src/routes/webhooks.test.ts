@@ -9,6 +9,11 @@ import { isErrorEnvelope } from '../utils/response.js';
 
 function makeApp() {
   const app = express();
+  app.use((req, res, next) => {
+    req.correlationId = 'test-correlation-id';
+    res.setHeader('X-Request-ID', req.correlationId);
+    next();
+  });
   app.use('/api/webhooks', webhooksRouter);
   app.use('/internal/webhooks', webhooksRouter);
   return app;
@@ -151,7 +156,7 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
         .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
 
       expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('INVALID_PAGINATION');
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
     });
   });
 
@@ -164,7 +169,7 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
         .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
 
       expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('INVALID_PAGINATION');
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
     });
   });
 
@@ -179,7 +184,7 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
         .send({});
 
       expect(res.status).toBe(404);
-      expect(res.body.error.code).toBe('DLQ_ITEM_NOT_FOUND');
+      expect(res.body.error.code).toBe('NOT_FOUND');
 
       const currentOutboxLength = webhookDeliveryStore.getAllOutboxItems().length;
       expect(currentOutboxLength).toBe(initialOutboxLength);
@@ -205,8 +210,9 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
   describe('POST /internal/webhooks/cleanup', () => {
     it('returns standard error envelope when olderThanDays is a string', async () => {
       const app = express();
-      app.use((req, _res, next) => {
-        req.id = 'req-cleanup-string';
+      app.use((req, res, next) => {
+        req.correlationId = 'req-cleanup-string';
+        res.setHeader('X-Request-ID', req.correlationId);
         next();
       });
       app.use('/internal/webhooks', webhooksRouter);
@@ -230,8 +236,9 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
 
     it('returns standard error envelope when olderThanDays is negative', async () => {
       const app = express();
-      app.use((req, _res, next) => {
-        req.id = 'req-cleanup-negative';
+      app.use((req, res, next) => {
+        req.correlationId = 'req-cleanup-negative';
+        res.setHeader('X-Request-ID', req.correlationId);
         next();
       });
       app.use('/internal/webhooks', webhooksRouter);
@@ -255,8 +262,9 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
 
     it('returns standard error envelope when olderThanDays is a float', async () => {
       const app = express();
-      app.use((req, _res, next) => {
-        req.id = 'req-cleanup-float';
+      app.use((req, res, next) => {
+        req.correlationId = 'req-cleanup-float';
+        res.setHeader('X-Request-ID', req.correlationId);
         next();
       });
       app.use('/internal/webhooks', webhooksRouter);
@@ -280,8 +288,9 @@ describe('Webhooks Route Early-Return Safeguards & Error Paths', () => {
 
     it('returns standard error envelope when olderThanDays is NaN', async () => {
       const app = express();
-      app.use((req, _res, next) => {
-        req.id = 'req-cleanup-nan';
+      app.use((req, res, next) => {
+        req.correlationId = 'req-cleanup-nan';
+        res.setHeader('X-Request-ID', req.correlationId);
         req.body = { olderThanDays: Number.NaN };
         (req as express.Request & { _body?: boolean })._body = true;
         next();

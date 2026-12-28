@@ -10,5 +10,6 @@ export * from './types.js';
 export * from './errors.js';
 export * from './idempotency.js';
 export * from './pagination.js';
+export * from './sse.js';
 export * from './client.js';
 export * from './fixtures.js';

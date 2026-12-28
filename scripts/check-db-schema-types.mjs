@@ -97,6 +97,13 @@ export const SCHEMA_TYPE_CONTRACT = Object.freeze([
       ingestedAt: TIMESTAMP_AS_STRING,
     }),
   }),
+  Object.freeze({
+    table: 'replay_checkpoints',
+    interfaceName: 'ReplayCheckpointRecord',
+    overrides: Object.freeze({
+      updatedAt: TIMESTAMP_AS_STRING,
+    }),
+  }),
 ]);
 
 /** PostgreSQL `data_type` values accepted for each TypeScript family. */
@@ -188,8 +195,8 @@ export function parseInterfaces(source) {
 
 function parsePropertyBlock(body) {
   const properties = {};
-  for (const raw of body.split(';')) {
-    const text = stripCommentLines(raw).trim();
+  for (const raw of stripCommentLines(body).split(';')) {
+    const text = raw.trim();
     if (!text) continue;
     const match = text.match(/^([A-Za-z_$][\w$]*)\s*(\?)?\s*:\s*([\s\S]+)$/);
     if (!match) continue;

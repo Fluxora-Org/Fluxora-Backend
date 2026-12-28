@@ -21,7 +21,7 @@ COPY . .
 # Strict build: any tsc type error fails the image build. Run `pnpm typecheck`
 # locally (must be clean) before building. The dist/src/index.js existence
 # check is kept as a second guard that the emitted entrypoint is present.
-RUN pnpm run build && test -f dist/src/index.js
+RUN pnpm run build && test -f dist/src/index.js && test -f dist/src/instrumentation.js
 
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm prune --prod
@@ -54,4 +54,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD node -e "require('http').get('http://127.0.0.1:3000/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
-CMD ["node", "dist/src/index.js"]
+CMD ["node", "-r", "./dist/src/instrumentation.js", "dist/src/index.js"]

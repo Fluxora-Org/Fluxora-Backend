@@ -562,9 +562,9 @@ describe('Indexer Catch-up Telemetry', () => {
       });
 
       expect(queries).toHaveLength(1);
-      expect(queries[0].sql).toContain('INSERT INTO indexer_replay_progress');
-      expect(queries[0].sql).toContain('ON CONFLICT (last_committed_cursor) DO UPDATE');
-      expect(queries[0].values).toEqual(['c-uuid-999', 100, 'in-progress']);
+      expect(queries[0].sql).toContain('INSERT INTO replay_checkpoints');
+      expect(queries[0].sql).toContain('ON CONFLICT (cursor_id) DO UPDATE');
+      expect(queries[0].values).toEqual(['c-uuid-999', 100, 30, 'in-progress', null]);
     });
   });
 });

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import { sanitizeResponses } from '../../src/middleware/pii.js';
+import { responseSanitizer, sanitizeResponses } from '../../src/middleware/pii.js';
 import { STREAM_FIELD_POLICIES, REQUEST_FIELD_POLICIES } from '../../src/pii/policy.js';
 import { REDACTED } from '../../src/pii/sanitizer.js';
 import { ApiError, ApiErrorCode, errorHandler } from '../../src/middleware/errorHandler.js';
@@ -85,6 +85,37 @@ describe('PII response middleware', () => {
 
       const res = await request(policyApp).get('/api/privacy/policy');
       expect(res.body.fieldPolicies.password.classification).toBe('RESTRICTED');
+    });
+
+    it('preserves published Stellar examples in the OpenAPI document', async () => {
+      const openApiApp = express();
+      openApiApp.use(sanitizeResponses);
+      openApiApp.use(responseSanitizer);
+      const publicKey = 'G' + 'A'.repeat(55);
+      openApiApp.get('/openapi.json', (_req, res) => {
+        res.json({
+          paths: {
+            '/api/streams': {
+              get: {
+                parameters: [
+                  {
+                    name: 'sender',
+                    schema: {
+                      type: 'string',
+                      pattern: '^G[A-Z2-7]{55}$',
+                      example: publicKey,
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        });
+      });
+
+      const res = await request(openApiApp).get('/openapi.json');
+      expect(res.status).toBe(200);
+      expect(res.body.paths['/api/streams'].get.parameters[0].schema.example).toBe(publicKey);
     });
   });
 });

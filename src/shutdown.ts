@@ -4,7 +4,23 @@ import { logger } from './lib/logger.js';
 import { markShuttingDown } from './startup/readiness.js';
 
 let shuttingDown = false;
-const hooks: Array<() => Promise<void> | void> = [];
+const hooks: ShutdownHook[] = [];
+let processShutdownHooksRegistered = false;
+
+export const SHUTDOWN_PHASES = ['intake', 'workers', 'leases', 'stores', 'telemetry'] as const;
+export type ShutdownPhase = (typeof SHUTDOWN_PHASES)[number];
+
+export interface ShutdownHookOptions {
+  phase?: ShutdownPhase;
+  name?: string;
+  timeoutMs?: number;
+}
+
+interface ShutdownHook extends Required<ShutdownHookOptions> {
+  fn: () => Promise<void> | void;
+}
+
+const DEFAULT_HOOK_TIMEOUT_MS = 5_000;
 
 export interface DrainableService {
   stop(): Promise<void> | void;
@@ -18,19 +34,40 @@ export function isShuttingDown(): boolean {
 }
 
 /**
- * Register a teardown hook (e.g. close DB pool, flush metrics).
- * Hooks run sequentially after the HTTP server stops accepting connections.
+ * Register a teardown hook. Phases run in order; hooks within each phase run
+ * concurrently and are individually bounded by their timeout.
  */
-export function addShutdownHook(fn: () => Promise<void> | void): void {
-  hooks.push(fn);
+export function addShutdownHook(
+  fn: () => Promise<void> | void,
+  options: ShutdownHookOptions = {},
+): void {
+  hooks.push({
+    fn,
+    phase: options.phase ?? 'workers',
+    name: options.name ?? `shutdown-hook-${hooks.length}`,
+    timeoutMs: options.timeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS,
+  });
 }
 
 /**
  * Register a service that must stop accepting new work and drain in-flight
  * operations during graceful shutdown.
  */
-export function addDrainableShutdownHook(service: DrainableService): void {
-  addShutdownHook(() => service.stop());
+export function addDrainableShutdownHook(
+  service: DrainableService,
+  options: ShutdownHookOptions = {},
+): void {
+  addShutdownHook(() => service.stop(), options);
+}
+
+/**
+ * Register process-wide hooks once, even if startup code invokes this more
+ * than once (for example, while constructing multiple app instances).
+ */
+export function registerProcessShutdownHooks(register: () => void): void {
+  if (processShutdownHooksRegistered) return;
+  register();
+  processShutdownHooksRegistered = true;
 }
 
 /**
@@ -42,6 +79,7 @@ export function _resetShutdownState(): void {
   delete getRuntimeEnv()['FLUXORA_SHUTDOWN'];
   delete (globalThis as Record<string, unknown>)['__FLUXORA_SHUTDOWN__'];
   hooks.length = 0;
+  processShutdownHooksRegistered = false;
 }
 
 /**
@@ -49,9 +87,9 @@ export function _resetShutdownState(): void {
  *  1. Mark the service as shutting down (health → 503).
  *  2. Stop accepting new connections.
  *  3. Close idle keep-alive connections immediately.
- *  4. Wait for in-flight requests to drain (up to `timeout` ms).
- *  5. Run registered teardown hooks (DB pool close, etc).
- *  6. If the timeout is exceeded, force-close all connections and resolve.
+ *  4. Drain intake resources while in-flight requests continue to finish.
+ *  5. Run worker, lease, store, and telemetry hooks after HTTP drain.
+ *  6. If HTTP drain exceeds the timeout, force-close connections.
  *
  * @param server   The http.Server returned by server.listen().
  * @param signal   The OS signal that triggered shutdown (for logging).
@@ -77,32 +115,28 @@ export function gracefulShutdown(
   logger.warn('Shutdown signal received, draining HTTP connections', undefined, { signal, timeoutMs: timeout });
 
   return new Promise<void>((resolve) => {
-    let settled = false;
+    let completionStarted = false;
+    let forced = false;
+    let intakePromise: Promise<number> = Promise.resolve(0);
 
-    const finish = async (forced: boolean) => {
-      if (settled) return;
-      settled = true;
-
-      if (forced) {
+    const finish = (force: boolean) => {
+      if (force && !forced) {
+        forced = true;
         logger.error('Shutdown timeout exceeded, forcing connection close', undefined, { timeoutMs: timeout });
         server.closeAllConnections();
       }
+      if (completionStarted) return;
+      completionStarted = true;
 
-      for (let i = 0; i < hooks.length; i++) {
-        const hook = hooks[i]!;
-        try {
-          await hook();
-        } catch (err) {
-          logger.error('Shutdown hook threw an error', undefined, {
-            hookIndex: i,
-            hookCount: hooks.length,
-            error: err instanceof Error ? err.message : String(err),
-          });
+      void (async () => {
+        let timedOutHooks = await intakePromise;
+        for (const phase of SHUTDOWN_PHASES.slice(1)) {
+          timedOutHooks += await runShutdownPhase(phase);
         }
-      }
 
-      logger.info('Graceful shutdown complete');
-      resolve();
+        logger.info('Graceful shutdown complete', undefined, { timedOutHooks });
+        resolve();
+      })();
     };
 
     const forceTimer = setTimeout(() => void finish(true), timeout);
@@ -118,5 +152,52 @@ export function gracefulShutdown(
     // Immediately reclaim idle keep-alive connections so server.close()
     // only waits for connections that are actively serving a request.
     server.closeIdleConnections();
+    // Drain long-lived intake connections as soon as the server stops
+    // accepting new requests; waiting for server.close's callback would
+    // otherwise deadlock on SSE/WebSocket connections.
+    intakePromise = runShutdownPhase('intake');
   });
+}
+
+async function runShutdownPhase(phase: ShutdownPhase): Promise<number> {
+  const phaseHooks = hooks
+    .map((hook, index) => ({ hook, index }))
+    .filter(({ hook }) => hook.phase === phase);
+  const results = await Promise.all(
+    phaseHooks.map(({ hook, index }) => runShutdownHook(hook, index)),
+  );
+  return results.filter(Boolean).length;
+}
+
+async function runShutdownHook(hook: ShutdownHook, hookIndex: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => hook.fn()),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error('Shutdown hook timed out'));
+        }, hook.timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    logger.error(
+      timedOut ? 'Shutdown hook timed out' : 'Shutdown hook threw an error',
+      undefined,
+      {
+        hookName: hook.name,
+        phase: hook.phase,
+        timeoutMs: hook.timeoutMs,
+        hookIndex,
+        hookCount: hooks.length,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return timedOut;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return false;
 }

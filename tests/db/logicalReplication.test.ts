@@ -20,9 +20,7 @@ import {
   down,
   CONTRACT_EVENTS_PUBLICATION_NAME,
 } from '../../migrations/20260723180000_contract_events_logical_replication.js';
-
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 
 /** Expected SQL commands and parameters for logical replication operations */
 export const LOGICAL_REPLICATION_CONSTANTS = {
@@ -115,11 +113,11 @@ describe('Postgres Logical Replication (Offline Contract Tests)', () => {
 // ── Live DB Integration Tests ─────────────────────────────────────────────────
 
 // Keep-gated and intentionally excluded from issue #1248; tracked as live-DB coverage.
-describe.skipIf(!isLiveDb)('Postgres Logical Replication (Live DB Integration Tests)', () => {
+describeLiveDb('Postgres Logical Replication (Live DB Integration Tests)', () => {
   let client: pg.Client;
 
   beforeAll(async () => {
-    client = new pg.Client({ connectionString: DATABASE_URL });
+    client = new pg.Client({ connectionString: LIVE_DATABASE_URL });
     await client.connect();
 
     // Ensure contract_events table exists before applying publication migration
@@ -181,8 +179,28 @@ describe.skipIf(!isLiveDb)('Postgres Logical Replication (Live DB Integration Te
       [CONTRACT_EVENTS_PUBLICATION_NAME],
     );
 
-    expect(res.rows).toHaveLength(1);
-    expect(res.rows[0]?.tablename).toBe('contract_events');
+    // PostgreSQL 15 expands a publication on a partitioned table into its
+    // partitions inside pg_publication_tables, so the publication lists the
+    // parent plus every contract_events child partition. Assert the parent is
+    // present and every other published relation is a contract_events
+    // partition, not a sensitive table.
+    const names = res.rows.map((row) => row.tablename);
+    expect(names.length).toBeGreaterThan(0);
+
+    const partitions = await client.query<{ relname: string }>(
+      `SELECT c.relname
+       FROM pg_inherits i
+       JOIN pg_class c ON c.oid = i.inhrelid
+       WHERE i.inhparent = 'contract_events'::regclass`,
+    );
+    const allowed = new Set(['contract_events', ...partitions.rows.map((row) => row.relname)]);
+    for (const name of names) {
+      expect(allowed.has(name), `unexpected relation published: ${name}`).toBe(true);
+    }
+    expect(names.some((name) => name.startsWith('contract_events'))).toBe(true);
+    expect(names).not.toContain('streams');
+    expect(names).not.toContain('api_keys');
+    expect(names).not.toContain('webhook_outbox');
   });
 
   it('verifies rollback and re-apply of the logical replication migration', async () => {

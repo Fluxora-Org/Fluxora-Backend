@@ -61,6 +61,53 @@ describe('GET /openapi.json', () => {
     expect(paths['/api/streams']).toBeDefined();
     expect(paths['/api/streams/{id}']).toBeDefined();
     expect((paths['/api/streams/{id}'] as Record<string, unknown>).head).toBeDefined();
+    expect(paths['/api/streams/{id}/status']).toBeDefined();
+  });
+
+  it('serves the stream export, SSE, long-poll and JSON-LD operations', async () => {
+    const res = await request(app).get('/openapi.json');
+    const paths = res.body.paths as Record<string, Record<string, Record<string, unknown>>>;
+
+    const mediaTypes: Array<[string, string]> = [
+      ['/api/streams/export', 'application/x-ndjson'],
+      ['/api/streams/{id}/events', 'text/event-stream'],
+      ['/api/streams/{id}/poll', 'application/json'],
+      ['/api/streams/{id}/export.jsonld', 'application/ld+json'],
+    ];
+
+    for (const [path, mediaType] of mediaTypes) {
+      expect(paths[path], `missing ${path}`).toBeDefined();
+      const op = paths[path]?.['get'];
+      expect(op, `missing GET ${path}`).toBeDefined();
+      const content = (op?.['responses'] as Record<string, Record<string, unknown>>)?.['200']
+        ?.['content'] as Record<string, unknown>;
+      expect(Object.keys(content ?? {}), `missing ${mediaType} for ${path}`).toContain(mediaType);
+    }
+  });
+
+  it('declares apiKeyAuth for stream reads in the served spec', async () => {
+    const res = await request(app).get('/openapi.json');
+    const schemes = res.body.components?.securitySchemes as Record<string, Record<string, unknown>>;
+    expect(schemes?.apiKeyAuth).toBeDefined();
+    expect(schemes.apiKeyAuth['type']).toBe('apiKey');
+    expect(schemes.apiKeyAuth['in']).toBe('header');
+    expect(schemes.apiKeyAuth['name']).toBe('X-API-Key');
+
+    const paths = res.body.paths as Record<string, Record<string, Record<string, unknown>>>;
+    for (const path of [
+      '/api/streams',
+      '/api/streams/{id}',
+      '/api/streams/export',
+      '/api/streams/{id}/events',
+      '/api/streams/{id}/poll',
+      '/api/streams/{id}/export.jsonld',
+    ]) {
+      const security = (paths[path]?.['get']?.['security'] ?? []) as Array<Record<string, unknown>>;
+      expect(
+        security.some((requirement) => 'apiKeyAuth' in requirement),
+        `GET ${path} does not require apiKeyAuth`
+      ).toBe(true);
+    }
   });
 
   it('covers health routes', async () => {

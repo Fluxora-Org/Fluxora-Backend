@@ -23,9 +23,12 @@ export interface SlowClient {
   close(): void;
 }
 
-export function connectClient(port: number): Promise<WebSocket> {
+export function connectClient(
+  port: number,
+  headers?: Record<string, string>
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/streams`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/streams`, { headers });
     ws.once('open', () => resolve(ws));
     ws.once('error', reject);
   });

@@ -308,6 +308,7 @@ describe('PATCH /api/streams/:id/status — ApiError argument order regression (
     mockGetById.mockResolvedValue(makeDbRecord({ status: 'completed' }));
     const res = await request(app)
       .patch('/api/streams/stream-abc-0/status')
+      .set('Authorization', `Bearer ${TEST_TOKEN}`)
       .send({ status: 'active' });
     expect(res.status).toBe(409);
     expect(res.body.success).toBe(false);
@@ -319,6 +320,7 @@ describe('PATCH /api/streams/:id/status — ApiError argument order regression (
     mockGetById.mockResolvedValue(makeDbRecord({ status: 'cancelled' }));
     const res = await request(app)
       .patch('/api/streams/stream-abc-0/status')
+      .set('Authorization', `Bearer ${TEST_TOKEN}`)
       .send({ status: 'paused' });
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe('CONFLICT');
@@ -328,6 +330,7 @@ describe('PATCH /api/streams/:id/status — ApiError argument order regression (
     mockGetById.mockResolvedValue(makeDbRecord({ status: 'active' }));
     const res = await request(app)
       .patch('/api/streams/stream-abc-0/status')
+      .set('Authorization', `Bearer ${TEST_TOKEN}`)
       .send({ status: 'active' });
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe('CONFLICT');

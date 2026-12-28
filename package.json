@@ -13,7 +13,7 @@
     "test:coverage:ci": "pnpm test:coverage && node scripts/check-webhooks-coverage.mjs",
     "test:watch": "vitest",
     "dev": "node init && ts-node src/index.ts",
-    "start": "node init && node dist/src/index.js",
+    "start": "node -r ./dist/src/instrumentation.js dist/src/index.js",
     "migrate": "tsx src/db/migrate.ts",
     "check:migrations": "node scripts/check-migration-names.mjs",
     "check:migration-atomicity": "node scripts/check-migration-atomicity.mjs",
@@ -47,7 +47,8 @@
     "check:sdk:fixtures": "tsx scripts/generate-sdk-fixtures.ts --check",
     "check:retention": "tsx scripts/check-retention-schedule.ts",
     "audit:check": "node scripts/audit-security.mjs",
-    "audit:validate": "node scripts/audit-security.mjs --validate"
+    "audit:validate": "node scripts/audit-security.mjs --validate",
+    "test:live-db": "pnpm exec vitest run --reporter=json --outputFile=live-db-vitest.json tests/db/vacuumCollector.collect.test.ts tests/db/webhookOutbox.dispatchIndex.test.ts tests/db/streams.compositeIndexes.test.ts tests/db/hotPathQueryIndexes.test.ts tests/db/logicalReplication.test.ts tests/db/contractEvents.partitionPruning.test.ts tests/db/rowMapping.schema.test.ts tests/db/migrations.atomicity.test.ts"
   },
   "keywords": [
     "indexer",
@@ -67,10 +68,10 @@
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/api-logs": "^0.222.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.222.0",
-    "@opentelemetry/instrumentation-express": "^0.46.0",
-    "@opentelemetry/instrumentation-http": "^0.57.2",
-    "@opentelemetry/instrumentation-ioredis": "^0.46.0",
-    "@opentelemetry/instrumentation-pg": "^0.48.0",
+    "@opentelemetry/instrumentation-express": "0.70.0",
+    "@opentelemetry/instrumentation-http": "0.222.0",
+    "@opentelemetry/instrumentation-ioredis": "0.70.0",
+    "@opentelemetry/instrumentation-pg": "0.74.0",
     "@opentelemetry/resources": "^2.11.0",
     "@opentelemetry/sdk-node": "^0.222.0",
     "@opentelemetry/semantic-conventions": "^1.28.0",
@@ -88,7 +89,7 @@
     "prom-client": "^15.0.0",
     "protobufjs": "7.6.5",
     "swagger-ui-express": "5.0.1",
-    "ws": "^8.14.2",
+    "ws": "^8.23.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -113,7 +114,7 @@
     "typescript": "^5.9.3",
     "vite": "^6.4.3",
     "vitest": "^4.1.11",
-    "ws": "^8.20.0",
+    "ws": "^8.23.0",
     "yaml": "2.9.0"
   },
   "packageManager": "pnpm@9.15.9+sha512.68046141893c66fad01c079231128e9afb89ef87e2691d69e4d40eee228988295fd4682181bae55b58418c3a253bde65a505ec7c5f9403ece5cc3cd37dcf2531",
@@ -147,7 +148,9 @@
       "fast-uri@>=3.1.3 <3.1.9": ">=3.1.9",
       "qs@>=6.7.0 <=6.16.0": ">=6.16.1",
       "glob@>=9.0.0 <=14.0.1": ">=14.0.2",
-      "minimatch@>=7.0.0 <11.0.1": ">=11.0.1"
+      "minimatch@>=7.0.0 <11.0.1": ">=11.0.1",
+      "cross-spawn@<7.1.1": "^7.1.1",
+      "ws@<8.23.0": ">=8.23.0"
     }
   }
 }

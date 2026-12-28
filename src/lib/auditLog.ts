@@ -31,6 +31,7 @@
  *   buffer would be lost if the process exits while the store is unavailable.
  */
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { logger } from './logger.js';
 import { getPool, query } from '../db/pool.js';
 import { redactKeysInString, sanitize } from '../pii/sanitizer.js';
@@ -75,22 +76,45 @@ export interface AuditEntry {
   meta?: Record<string, unknown>;
 }
 
+const MAX_IN_MEMORY_AUDIT_ENTRIES = 10_000;
+
 let seq = 0;
 const AUDIT_LOG_KEY = '__FLUXORA_AUDIT_LOG__';
 if (!(globalThis as Record<string, unknown>)[AUDIT_LOG_KEY]) {
   (globalThis as Record<string, unknown>)[AUDIT_LOG_KEY] = [];
 }
+// Pre-allocate the ring buffer to the maximum size so index math is
+// free of dynamic resizing surprises.
+const rawLog: AuditEntry[] = new Array(MAX_IN_MEMORY_AUDIT_ENTRIES);
+let writePos = 0; // next position to overwrite (oldest when buffer full)
+let count = 0; // number of valid entries currently in the buffer (0 <= count <= MAX)
+let evictedCount = 0; // total entries evicted over the process lifetime
+
 const auditLog: AuditEntry[] = (globalThis as Record<string, unknown>)[
   AUDIT_LOG_KEY
 ] as AuditEntry[];
 
 function appendAuditEntry(entry: AuditEntry): void {
-  auditLog.push(entry);
-  logger.info('Audit event recorded', entry.correlationId, {
-    action: entry.action,
-    resourceType: entry.resourceType,
-    resourceId: entry.resourceId,
-  });
+  if (count < MAX_IN_MEMORY_AUDIT_ENTRIES) {
+    // Buffer not full yet – place the entry and advance the write position.
+    rawLog[writePos] = entry;
+    writePos++;
+    if (writePos >= MAX_IN_MEMORY_AUDIT_ENTRIES) writePos = 0;
+    count++;
+  } else {
+    // Buffer full – overwrite the oldest entry (at writePos) and advance.
+    rawLog[writePos] = entry;
+    writePos++;
+    if (writePos >= MAX_IN_MEMORY_AUDIT_ENTRIES) writePos = 0;
+    evictedCount++;
+    // Periodic log so operators know the mirror is lossy.
+    if (evictedCount % MAX_IN_MEMORY_AUDIT_ENTRIES === 0) {
+      logger.info('Audit in-memory buffer evicted entries', {
+        evictedCount,
+        max: MAX_IN_MEMORY_AUDIT_ENTRIES,
+      });
+    }
+  }
 }
 
 // ── In-memory path (non-transactional) ───────────────────────────────────────
@@ -160,7 +184,7 @@ export function writeAuditEntryToDb(db: AuditDbConnection, entry: AuditEntry): v
   db.prepare(
     `INSERT INTO audit_logs
        (timestamp, action, resource_type, resource_id, correlation_id, meta)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    VALUES (?, ?, ?, ?, ?, ?)`
   ).run(
     entry.timestamp,
     entry.action,
@@ -198,7 +222,7 @@ export async function writeAuditEntryToClient(
   await client.query(
     `INSERT INTO audit_logs
        (timestamp, action, resource_type, resource_id, correlation_id, meta)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
+    VALUES ($1, $2, $3, $4, $5, $6)`,
     [
       entry.timestamp,
       entry.action,
@@ -234,7 +258,7 @@ export async function recordAuditEventToDb(
     getPool(),
     `INSERT INTO audit_logs
        (timestamp, action, resource_type, resource_id, correlation_id, meta)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
+    VALUES ($1, $2, $3, $4, $5, $6)`,
     [
       entry.timestamp,
       entry.action,
@@ -273,22 +297,42 @@ export async function recordErasureAuditLog(
   return recordAuditEventToDb(action, resourceType, truncatedId, correlationId, meta);
 }
 
-
 // ── Queries ───────────────────────────────────────────────────────────────────
 
 /** Return a shallow copy of all in-memory entries (oldest first). */
 export function getAuditEntries(): AuditEntry[] {
-  const log = (globalThis as Record<string, unknown>)[AUDIT_LOG_KEY] as AuditEntry[] | undefined;
-  return [...(log ?? [])];
+  // Build the chronological order from the ring buffer.
+  // The earliest entry is at (writePos - count) modulo MAX, and we walk
+  // forward `count` steps wrapping around the fixed-size array.
+  const start =
+    ((writePos - count) % MAX_IN_MEMORY_AUDIT_ENTRIES + MAX_IN_MEMORY_AUDIT_ENTRIES) %
+    MAX_IN_MEMORY_AUDIT_ENTRIES;
+
+  const entries: AuditEntry[] = [];
+  let pos = start;
+  for (let i = 0; i < count; i++) {
+    entries.push(rawLog[pos]!);
+    pos++;
+    if (pos >= MAX_IN_MEMORY_AUDIT_ENTRIES) pos = 0;
+  }
+  return entries;
 }
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
 /** Reset store — test use only. */
 export function _resetAuditLog(): void {
-  const log = (globalThis as Record<string, unknown>)[AUDIT_LOG_KEY];
-  if (Array.isArray(log)) {
-    log.length = 0;
+  writePos = 0;
+  count = 0;
+  evictedCount = 0;
+  // Clear the pre-allocated slots.
+  for (let i = 0; i < MAX_IN_MEMORY_AUDIT_ENTRIES; i++) {
+    rawLog[i] = undefined as unknown as AuditEntry;
+  }
+  // Sync the global store length to zero so downstream code that checks
+  // array length sees an empty mirror.
+  if (Array.isArray(auditLog)) {
+    auditLog.length = 0;
   }
   seq = 0;
 }

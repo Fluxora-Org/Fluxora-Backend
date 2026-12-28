@@ -20,6 +20,7 @@ import {
 import { resolveWebhookRetryPolicy } from '../webhooks/delivery-support.js';
 import { verifyWebhookSignature } from '../webhooks/signature.js';
 import { requireAdminAuth } from '../middleware/adminAuth.js';
+import { newId } from '../webhooks/ids.js';
 import { logger } from '../lib/logger.js';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { OffsetPaginationSchema, DEFAULT_PAGE_LIMIT } from '../validation/paginationSchema.js';
@@ -191,18 +192,20 @@ webhooksRouter.post('/queue', express.json(), async (req, res) => {
       secret.length === 0 ||
       !['low', 'normal', 'high'].includes(priority)
     ) {
-      res.status(400).json({
-        error: {
-          code: 'INVALID_REQUEST',
-          message: 'Missing required fields: event, endpointUrl, secret',
-        },
-      });
+      res.status(400).json(
+        errorResponse(
+          'INVALID_REQUEST',
+          'Missing required fields: event, endpointUrl, secret',
+          undefined,
+          requestId
+        )
+      );
       return;
     }
 
     // Add to outbox for reliable processing
     const outboxId = webhookDeliveryStore.addToOutbox({
-      deliveryId: `deliv_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      deliveryId: newId('deliv'),
       eventId: event.id,
       eventType: event.type,
       endpointUrl,
@@ -313,12 +316,14 @@ webhooksRouter.get('/deliveries', (req, res) => {
   const parsed = OffsetPaginationSchema.safeParse(req.query);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
-    res.status(400).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: first?.message ?? 'Invalid pagination parameters',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'VALIDATION_ERROR',
+        first?.message ?? 'Invalid pagination parameters',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -333,12 +338,14 @@ webhooksRouter.get('/deliveries', (req, res) => {
   }
 
   const total = deliveries.length;
-  const paginated = deliveries.flice(offset, offset + limit);
+  const paginated = deliveries.slice(offset, offset + limit);
 
   res.json(
     successResponse(
       {
         total,
+        limit,
+        offset,
         deliveries: paginated.map((delivery) => ({
           id: delivery.id,
           deliveryId: delivery.deliveryId,
@@ -364,7 +371,6 @@ webhooksRouter.get('/outbox', (req, res) => {
   // #1555: the outbox is an unbounded queue, so this listing is paginated
   // (limit 1–100, default 100) instead of returning every item. The default
   // keeps existing callers with ≤ 100 items seeing the same list.
-  const requestId = req.correlationId;
   const parsed = OffsetPaginationSchema.safeParse(req.query);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
@@ -387,18 +393,21 @@ webhooksRouter.get('/outbox', (req, res) => {
     (priority !== undefined && !['low', 'normal', 'high'].includes(String(priority))) ||
     !['ready', 'pending', 'failed'].includes(String(status))
   ) {
-    res.status(400).json({
-      error {
-        code: 'INVALID_OUTBOX_FILTER',
-        message: 'priority or status filter is invalid',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'INVALID_OUTBOX_FILTER',
+        'priority or status filter is invalid',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
   let items = webhookDeliveryStore.getAllOutboxItems();
 
-  if (priority) {    items = items.filter((item) => item.priority === priority);
+  if (priority) {
+    items = items.filter((item) => item.priority === priority);
   }
 
   const now = Date.now();
@@ -447,24 +456,29 @@ webhooksRouter.get('/dlq', (req, res) => {
   const parsed = OffsetPaginationSchema.safeParse(req.query);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
-    res.status(400).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: first?.message ?? 'Invalid pagination parameters',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'VALIDATION_ERROR',
+        first?.message ?? 'Invalid pagination parameters',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
   const limit = parsed.data.limit ?? DEFAULT_PAGE_LIMIT;
   const offset = parsed.data.offset ?? 0;
 
-  const items = webhookDeliveryStore.getDeadLetterQueueItems(limit, offset);
+  const allItems = webhookDeliveryStore.getDeadLetterQueueItems();
+  const items = allItems.slice(offset, offset + limit);
 
   res.json(
     successResponse(
       {
-        total: items.length,
+        total: allItems.length,
+        limit,
+        offset,
         items: items.map((item) => ({
           id: item.id,
           deliveryId: item.deliveryId,
@@ -509,12 +523,14 @@ webhooksRouter.post('/dlq/:dlqId/retry', express.json(), async (req, res) => {
   const { secret } = req.body ?? {};
 
   if (secret !== undefined && typeof secret !== 'string') {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_RETRY_REQUEST',
-        message: 'secret must be a string when provided',
-      },
-    });
+    res.status(400).json(
+      errorResponse(
+        'INVALID_RETRY_REQUEST',
+        'secret must be a string when provided',
+        undefined,
+        requestId
+      )
+    );
     return;
   }
 
@@ -611,12 +627,9 @@ webhooksRouter.get('/circuit-breakers', async (req, res) => {
   const requestId = req.correlationId;
   const endpointUrl = typeof req.query.endpointUrl === 'string' ? req.query.endpointUrl : undefined;
   if (req.query.endpointUrl !== undefined && endpointUrl === undefined) {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_ENDPOINT_URL',
-        message: 'endpointUrl must be a string',
-      },
-    });
+    res.status(400).json(
+      errorResponse('INVALID_ENDPOINT_URL', 'endpointUrl must be a string', undefined, requestId)
+    );
     return;
   }
   if (!endpointUrl) {
@@ -674,6 +687,7 @@ webhooksRouter.get('/circuit-breakers', async (req, res) => {
  */
 webhooksRouter.post('/circuit-breakers/:endpointUrl/reset', async (req, res) => {
   const { endpointUrl } = req.params;
+  const requestId = req.correlationId;
 
   // URL decode the endpoint URL
   let decodedUrl: string;
@@ -681,12 +695,9 @@ webhooksRouter.post('/circuit-breakers/:endpointUrl/reset', async (req, res) => 
     decodedUrl = decodeURIComponent(endpointUrl);
     new URL(decodedUrl);
   } catch {
-    res.status(400).json({
-      error: {
-        code: 'INVALID_ENDPOINT_URL',
-        message: 'endpointUrl must be a valid URL',
-      },
-    });
+    res.status(400).json(
+      errorResponse('INVALID_ENDPOINT_URL', 'endpointUrl must be a valid URL', undefined, requestId)
+    );
     return;
   }
 
@@ -799,60 +810,6 @@ webhooksRouter.post('/verify', express.raw({ type: 'application/json' }), (req, 
  * cannot safely replace this operation. Keep an authenticated tombstone so old
  * jobs fail explicitly while their queued deliveries remain intact.
  */
-webhooksRouter.post('/process-outbox', express.json(), async (req, res) => {
-  const requestId = req.correlationId;
-  try {
-    const readyItems = webhookDeliveryStore.getReadyOutboxItems();
-    let processed = 0;
-    let errors = 0;
-
-    for (const item of readyItems) {
-      try {
-        // This would integrate with the webhook service to process the item
-        // For now, we'll just log and remove from outbox
-        logger.info('Processing outbox item', undefined, {
-          outboxId: item.id,
-          deliveryId: item.deliveryId,
-        });
-
-        webhookDeliveryStore.removeFromOutbox(item.id);
-        processed++;
-      } catch (error) {
-        logger.error('Error processing outbox item', undefined, {
-          outboxId: item.id,
-          error: error instanceof Error ? err.message : String(error),
-        });
-        errors++;
-      }
-    }
-
-    res.json(
-      successResponse(
-        {
-          processed,
-          errors,
-          total: readyItems.length,
-          message: 'Outbox processing completed',
-        },
-        requestId
-      )
-    );
-  } catch (error) {
-    logger.error('Error processing webhook outbox', undefined, {
-      error: error instanceof Error ? err.message : String(error),
-    });
-
-    res
-      .status(500)
-      .json(
-        errorResponse(
-          'OUTBOX_PROCESSING_ERROR',
-          'Failed to process webhook outbox',
-          undefined,
-          requestId
-        )
-      );
-  }
 webhooksRouter.post('/process-outbox', (_req, res): void => {
   res.status(410).json(
     errorResponse(
@@ -925,7 +882,6 @@ webhooksRouter.post('/retry', express.json(), async (req, res) => {
  * Clean up old webhook data (internal endpoint for maintenance)
  */
 webhooksRouter.post('/cleanup', express.json(), (req, res) => {
-  const requestId = req.id;
   const requestId = req.correlationId;
   const { olderThanDays = 7 } = req.body ?? {};
   if (

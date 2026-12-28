@@ -39,6 +39,7 @@ import {
   stopRedisSaturationMetrics,
   _resetTrackedClients,
   _trackClient,
+  _untrackClient,
 } from '../../src/redis/client.js';
 import { EventEmitter } from 'node:events';
 import { registry } from '../../src/metrics.js';
@@ -62,6 +63,21 @@ async function counterValue(
   const data = await counter.get();
   const entry = data.values.find((v) => v.labels['instance'] === instanceName);
   return entry?.value ?? 0;
+}
+
+
+/** Minimal stand-in for a raw ioredis client, enough for tracking/stat reads. */
+function makeFakeClient(status = 'ready', queueLength = 0): EventEmitter & {
+  status: string;
+  commandQueue: { length: number };
+} {
+  const fake = new EventEmitter() as EventEmitter & {
+    status: string;
+    commandQueue: { length: number };
+  };
+  fake.status = status;
+  fake.commandQueue = { length: queueLength };
+  return fake;
 }
 
 // ── setup / teardown ─────────────────────────────────────────────────────────
@@ -289,10 +305,68 @@ describe('collectRedisSaturationStats', () => {
   });
 
   it('reports 0 queue length when commandQueue is undefined', () => {
-    // This tests the fallback in the access pattern:
-    // (client as any).commandQueue?.length ?? 0
-    // We can't easily inject a client without a commandQueue in the current
-    // architecture, but the nullish coalescing ensures undefined → 0.
+    const fake = new EventEmitter() as EventEmitter & { status: string };
+    fake.status = 'ready';
+    _trackClient('no-queue', fake as never);
+
+    const stats = collectRedisSaturationStats();
+
+    expect(stats).toHaveLength(1);
+    expect(stats[0]).toEqual({ commandQueueLength: 0, status: 'ready', instanceName: 'no-queue' });
+  });
+
+  it('reports one entry per tracked client instead of only the last one', () => {
+    const idempotency = makeFakeClient('ready', 3);
+    const leader = makeFakeClient('reconnecting', 7);
+
+    _trackClient('idempotency', idempotency as never);
+    _trackClient('leader-election', leader as never);
+
+    const stats = collectRedisSaturationStats();
+
+    expect(stats).toHaveLength(2);
+    expect(stats.map((s) => s.instanceName).sort()).toEqual(['idempotency', 'leader-election']);
+    expect(stats.find((s) => s.instanceName === 'idempotency')?.commandQueueLength).toBe(3);
+    expect(stats.find((s) => s.instanceName === 'leader-election')?.commandQueueLength).toBe(7);
+    expect(stats.find((s) => s.instanceName === 'leader-election')?.status).toBe('reconnecting');
+  });
+
+  it('gives clients that share a base label distinct, bounded labels', () => {
+    const first = _trackClient('default', makeFakeClient() as never);
+    const second = _trackClient('default', makeFakeClient() as never);
+    const third = _trackClient('default', makeFakeClient() as never);
+
+    expect(first).toBe('default');
+    expect(second).toBe('default-2');
+    expect(third).toBe('default-3');
+    expect(collectRedisSaturationStats().map((s) => s.instanceName)).toEqual([
+      'default',
+      'default-2',
+      'default-3',
+    ]);
+  });
+
+  it('untracks a client when it is closed', () => {
+    const client = makeFakeClient();
+    const name = _trackClient('idempotency', client as never);
+
+    _untrackClient(name, client as never);
+
+    expect(collectRedisSaturationStats()).toEqual([]);
+  });
+
+  it('ignores an untrack call from a client that does not own the label', () => {
+    const tracked = makeFakeClient();
+    const other = makeFakeClient();
+    const name = _trackClient('idempotency', tracked as never);
+
+    _untrackClient(name, other as never);
+
+    expect(collectRedisSaturationStats()).toHaveLength(1);
+
+    _untrackClient(name, tracked as never);
+
+    expect(collectRedisSaturationStats()).toEqual([]);
   });
 });
 

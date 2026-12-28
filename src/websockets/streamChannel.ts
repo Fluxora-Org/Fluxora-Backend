@@ -34,8 +34,6 @@ export type BroadcastMessage = StreamBroadcastEvent | DegradedBroadcastEvent;
 
 // ── Module state ─────────────────────────────────────────────────────────────
 
-let hubInitialized = false;
-
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -56,7 +54,7 @@ export function attachWebSocketServer(httpServer: Server): void {
       const hub = getStreamHub();
       if (hub) await hub.gracefulClose();
     },
-  });
+  }, { phase: 'intake', name: 'stream-channel-websocket-close', timeoutMs: 5_000 });
   warn('attachWebSocketServer is deprecated - use StreamHub directly for new code');
 }
 
@@ -120,7 +118,6 @@ export function closeWebSocketServer(): Promise<void> {
   return new Promise((resolve) => {
     hub.close(() => {
       info('WebSocket server closed');
-      hubInitialized = false;
       resolve();
     });
   });

@@ -117,12 +117,31 @@ export function createIdempotencyMiddleware(
         );
       }
 
+      let responseCached = false;
+      let released = false;
+      const releaseIfUncached = () => {
+        if (responseCached || released) return;
+        released = true;
+        store.release(idempotencyKey, tenantId).catch((err) => {
+          logger.error('Failed to release idempotency reservation', req.correlationId as string, {
+            idempotencyKeyLength: idempotencyKey.length,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      };
+
+      if (typeof res.on === 'function') {
+        res.on('finish', releaseIfUncached);
+        res.on('close', releaseIfUncached);
+      }
+
       // Intercept res.json to cache the successful response
       const originalJson = res.json.bind(res);
 
       res.json = (body: any) => {
         // Only cache successful 2xx responses
         if (res.statusCode >= 200 && res.statusCode < 300) {
+          responseCached = true;
           store.set(
             idempotencyKey,
             tenantId,
@@ -131,9 +150,12 @@ export function createIdempotencyMiddleware(
             ttlSeconds,
           ).catch((err) => {
             logger.error('Failed to store idempotent response', req.correlationId as string, { 
+                idempotencyKeyLength: idempotencyKey.length,
                 error: err instanceof Error ? err.message : String(err) 
             });
           });
+        } else {
+          releaseIfUncached();
         }
         
         res.set('Idempotency-Key', idempotencyKey);

@@ -1,13 +1,13 @@
-# Data Retention Schedule
+﻿# Data Retention Schedule
 
-**Status:** current · **Applies to:** `fluxora-backend` · **Endpoint:** [`GET /api/privacy/retention`](../../src/routes/privacy.ts)
+**Status:** current Â· **Applies to:** `fluxora-backend` Â· **Endpoint:** [`GET /api/privacy/retention`](../../src/routes/privacy.ts)
 
 Every class of data this service persists, and how long it keeps it. This is the
 document to answer a subject-access, rectification or erasure request from.
 
 Nothing here is maintained by hand except the prose. The schedule table is
 generated from `RETENTION_MANIFEST` in [`src/pii/retention.ts`](../../src/pii/retention.ts),
-which is also what the purge jobs are derived from — so the period published
+which is also what the purge jobs are derived from â€” so the period published
 here and the period the code enforces cannot drift apart. `pnpm run check:retention`
 fails CI if the document, the manifest, the migrations and the purge jobs disagree.
 
@@ -15,10 +15,10 @@ fails CI if the document, the manifest, the migrations and the purge jobs disagr
 
 | Column | Meaning |
 | --- | --- |
-| **Retention** | Maximum age before deletion or redaction. *Indefinite* means the service makes no deletion commitment — a reviewed decision, not an omission. |
+| **Retention** | Maximum age before deletion or redaction. *Indefinite* means the service makes no deletion commitment â€” a reviewed decision, not an omission. |
 | **Action** | `delete` removes the row, `redact` overwrites its PII columns and keeps the row for audit integrity, `expire` removes a row that has already lapsed by its own expiry column. |
 | **Enforced by** | The mechanism that actually deletes the data. Anything other than `retention-purge`, `dlq-purge` and `expires-column` is not run by a scheduled job. |
-| **Legal hold** | Whether a legal hold can suspend deletion of this class. Only `streams` can be held — see below. |
+| **Legal hold** | Whether a legal hold can suspend deletion of this class. Only `streams` can be held â€” see below. |
 
 ## Schedule
 
@@ -33,26 +33,27 @@ fails CI if the document, the manifest, the migrations and the purge jobs disagr
 | `streams-pii` | Stream address PII | `streams` | 365 days | redact | retention-purge | yes |
 | `streams-chain-state` | Stream records (chain-derived) | `streams` | indefinite | none | none | no |
 | `contract-events` | Contract events (partitioned) | `contract_events` | indefinite | none | operator | no |
-| `contract-events-default-partition` | Contract events — DEFAULT partition | `contract_events_default` | indefinite | none | none | no |
+| `contract-events-default-partition` | Contract events â€” DEFAULT partition | `contract_events_default` | indefinite | none | none | no |
 | `historical-events` | Historical events (ingest source) | `historical_events` | indefinite | none | none | no |
 | `contract-event-dedup` | Contract event dedup ledger | `contract_event_dedup` | indefinite | none | none | no |
 | `replay-cursors` | Replay cursors | `replay_cursors` | indefinite | none | operator | no |
 | `indexer-replay-progress` | Indexer replay progress | `indexer_replay_progress` | indefinite | none | operator | no |
+| `replay-checkpoints` | Replay checkpoints | `replay_checkpoints` | indefinite | none | operator | no |
 | `audit-logs` | Audit log | `audit_logs` | 365 days | delete | retention-purge | no |
 | `webhook-outbox` | Webhook outbox (stream-event fanout) | `webhook_outbox` | 90 days | delete | retention-purge | no |
 | `webhook-dlq` | Webhook delivery dead-letter queue | `webhook_dlq` | 90 days | delete | retention-purge | no |
 | `webhook-outbox-items` | Webhook delivery queue (management /queue) | `webhook_outbox_items` | 90 days | none | none | no |
 | `webhook-deliveries` | Webhook delivery status records | `webhook_deliveries` | 90 days | none | none | no |
-| `webhook-secrets` | Webhook signing secrets | — | indefinite | none | external | no |
+| `webhook-secrets` | Webhook signing secrets | â€” | indefinite | none | external | no |
 | `dead-letter-queue` | Job dead-letter queue | `dead_letter_queue` | 30 days | delete | dlq-purge | no |
 | `dlq-consumer-suspension` | DLQ consumer suspension state | `dlq_consumer_suspension` | indefinite | none | operator | no |
 | `job-dead-letter` | Job dead-letter table | `job_dead_letter` | 90 days | delete | retention-purge | no |
 | `tenant-rate-limit-overrides` | Tenant rate-limit overrides | `tenant_rate_limit_overrides` | 0 days | expire | retention-purge | no |
-| `idempotency-keys` | Idempotency keys | — | 1 days | expire | ttl | no |
-| `application-logs` | Application logs | — | 30 days | none | external | no |
-| `request-metadata` | HTTP request metadata (IP, user-agent) | — | 0 days | none | none | no |
-| `auth-tokens` | Authentication tokens and credentials | — | 0 days | none | none | no |
-| `database-backups` | Database backups | — | 365 days | delete | external | no |
+| `idempotency-keys` | Idempotency keys | â€” | 1 days | expire | ttl | no |
+| `application-logs` | Application logs | â€” | 30 days | none | external | no |
+| `request-metadata` | HTTP request metadata (IP, user-agent) | â€” | 0 days | none | none | no |
+| `auth-tokens` | Authentication tokens and credentials | â€” | 0 days | none | none | no |
+| `database-backups` | Database backups | â€” | 365 days | delete | external | no |
 
 <!-- retention-schedule:end -->
 
@@ -61,8 +62,8 @@ fails CI if the document, the manifest, the migrations and the purge jobs disagr
 Two scheduled jobs do the deleting. Both are safe to re-run, and a run that
 has nothing to do reports zero rows.
 
-**`src/jobs/retentionPurge.ts`** — walks every `retention-purge` rule above.
-For each one it computes `now − retentionDays`, selects the oldest matching
+**`src/jobs/retentionPurge.ts`** â€” walks every `retention-purge` rule above.
+For each one it computes `now âˆ’ retentionDays`, selects the oldest matching
 rows in batches of 500 with `FOR UPDATE SKIP LOCKED`, and deletes or redacts
 them, committing each batch separately. It reads a single `now` for the whole
 run, so a run spanning a month boundary still evaluates every rule against one
@@ -85,18 +86,18 @@ delete path into it and runs under the dedicated `fluxora_retention` role (or,
 in single-role deployments, a transaction-local bypass flag that no request
 path ever sets).
 
-**`src/jobs/dlqPurge.ts`** — deletes dead-letter-queue entries that are in a
+**`src/jobs/dlqPurge.ts`** â€” deletes dead-letter-queue entries that are in a
 terminal state (`replayed`, or `dead` with an old `last_failed_at`) and older
 than the window. A recently failed entry is never touched. The window is
-`DLQ_RETENTION_DAYS`, default **30 days**, configurable 1–365, and `0` disables
+`DLQ_RETENTION_DAYS`, default **30 days**, configurable 1â€“365, and `0` disables
 the purge entirely. It is capped at 365 so a typo cannot delete all history.
 
 Two windows are configurable per deployment, and only their **defaults** are a
-commitment — CI asserts the manifest against the env schema:
+commitment â€” CI asserts the manifest against the env schema:
 
 | Variable | Default | Bounds |
 | --- | --- | --- |
-| `DLQ_RETENTION_DAYS` | 30 days | 1–365, `0` disables |
+| `DLQ_RETENTION_DAYS` | 30 days | 1â€“365, `0` disables |
 | `IDEMPOTENCY_TTL_SECONDS` | 86400 (1 day) | up to 7 days |
 
 `src/jobs/partitionMaintenance.ts` is the third job in this family, but it only
@@ -126,41 +127,41 @@ A legal hold is the only thing that can suspend a retention commitment.
 
 The purge job's hold check is a column read, so a hold can only exist where the
 column exists. Tables without it are purged on schedule whether or not anyone
-objects — which means **placing a hold on them would be silently ineffective.**
+objects â€” which means **placing a hold on them would be silently ineffective.**
 If a litigation hold must cover `audit_logs`, `webhook_dlq` or any other class,
 the column has to be added to that table first. Do not assume this schedule
 honours a hold it cannot.
 
 `runRetentionPurge` discovers the column at runtime and substitutes a constant
-`FALSE` for tables that lack it, rather than failing — which is precisely why
+`FALSE` for tables that lack it, rather than failing â€” which is precisely why
 this distinction has to be published instead of being an implementation detail.
 
 ## Exemptions
 
 Four places where a period is declared but nothing deletes the rows. Each is
 recorded in the manifest as an `unenforcedReason`, published here, and enforced
-as non-empty by CI — so an open gap cannot ship without its explanation.
+as non-empty by CI â€” so an open gap cannot ship without its explanation.
 
-**1. `webhook_outbox_items` and `webhook_deliveries` — 90 days, not enforced.**
+**1. `webhook_outbox_items` and `webhook_deliveries` â€” 90 days, not enforced.**
 These are live work queues, not logs. Rows in status `pending` or `in_flight`
 have not been delivered yet, and the generic purge job selects purely on age, so
 pointing it at these tables would silently drop undelivered webhooks. The
 commitment applies to terminal rows; enforcement needs a status-scoped predicate
 of the kind `dead_letter_queue` already uses. Tracked as a follow-up to #1506.
 
-**2. `api_keys` — indefinite, operator-deleted.** A credential must stay
+**2. `api_keys` â€” indefinite, operator-deleted.** A credential must stay
 verifiable for exactly as long as it can authenticate. Revocation is an audited
 `DELETE /api/admin/api-keys/:id` that sets `active = false`; the row is kept for
-the credential-lifecycle audit trail. Only `HMAC-SHA256(pepper, salt ‖ key)`, a
-per-key salt and an 8-character prefix are stored — the raw key is never
+the credential-lifecycle audit trail. Only `HMAC-SHA256(pepper, salt â€– key)`, a
+per-key salt and an 8-character prefix are stored â€” the raw key is never
 persisted, so a revoked row cannot be used to impersonate its holder.
 
-**3. `privacy_consents` — indefinite, superseded in place.** One row per data
+**3. `privacy_consents` â€” indefinite, superseded in place.** One row per data
 subject, bounded by the number of subjects rather than by traffic; each `PUT`
 overwrites the existing row. A consent withdrawal must stay provable, so
 consent records are superseded rather than expired.
 
-**4. `contract_events` and derived state — indefinite, operator-shortened.**
+**4. `contract_events` and derived state â€” indefinite, operator-shortened.**
 Every row is a public Stellar ledger event that replays and reorg resolution
 need. Deleting it would contradict Horizon and the contract. Dropping old
 monthly partitions is available but requires an explicit environment
@@ -179,14 +180,14 @@ response: **a subject's data can still exist inside a monthly backup for up to a
 year after it was purged from the live database.** Backups are encrypted,
 access-controlled, and restored into an isolated environment, so the purge job
 does not touch them. Erasing from the live database is necessary but not
-sufficient — say so explicitly when answering an erasure request.
+sufficient â€” say so explicitly when answering an erasure request.
 
 ## Answering a subject-access request
 
 The data subject is identified by their Stellar recipient address, and the
 service stores that address in exactly two places, both with a one-year period:
 
-1. `streams.sender_address` / `streams.recipient_address` — redacted in place
+1. `streams.sender_address` / `streams.recipient_address` â€” redacted in place
    after 365 days, and pseudonymised at rest with `pgcrypto` (see
    [`docs/security/pii-encryption.md`](security/pii-encryption.md)).
 2. Nothing else. `privacy_consents` and the erasure path use a keyed HMAC of
@@ -216,8 +217,8 @@ manifest, and it is marked `Cache-Control: no-store`.
 ## Changing the schedule
 
 1. Edit the entry in `RETENTION_MANIFEST` ([`src/pii/retention.ts`](../../src/pii/retention.ts)).
-   Give a real basis for the new number in `rationale` — a regulation, a debug
-   window, an unbounded-growth guard — not a restatement of the number.
+   Give a real basis for the new number in `rationale` â€” a regulation, a debug
+   window, an unbounded-growth guard â€” not a restatement of the number.
 2. Set `enforcement` to the mechanism that will do the deleting. If a table
    gains a `legal_hold` column, set `legalHoldExempt: true` and add it to
    `LEGAL_HOLD_EXEMPT_TABLES`; if nothing deletes the rows, write an

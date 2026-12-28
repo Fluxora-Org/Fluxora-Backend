@@ -3,7 +3,7 @@
 # Environment Variable Reference
 
 Generated from the composed environment schema (`src/config/env-schema/schema.ts`,
-issue #1519). 167 variables across 11 subsystems.
+issue #1519). 168 variables across 11 subsystems.
 issue #1519). 161 variables across 11 subsystems.
 issue #1519). 161 variables across 11 subsystems.
 issue #1519). 163 variables across 11 subsystems.
@@ -24,14 +24,18 @@ issue #1519). 163 variables across 11 subsystems.
 | Variable | Purpose | Default |
 |---|---|---|
 | `DATABASE_REPLICA_URL` | Optional read-replica connection string. When set, SELECT queries on streams are routed through a dedicated replica pool. @default unset (all queries use the primary pool) | — |
+| `DATABASE_SSL` | TLS mode for PostgreSQL connections: true/1 verifies certificates, no-verify encrypts without certificate checks, false/0 disables TLS. Applied to primary and replica pools. @default false | `false` |
 | `DATABASE_URL` | Primary PostgreSQL connection string. Required — no default. | — |
 | `DB_CONNECTION_TIMEOUT` | New connection acquisition timeout in ms. @default 5000 | `5000` |
 | `DB_IDLE_TIMEOUT` | Idle client release timeout in ms. @default 30000 | `30000` |
 | `DB_POOL_MAX` | Maximum primary-pool connections. @default 10 | `10` |
 | `DB_POOL_MIN` | Minimum primary-pool connections. @default 2 | `2` |
+| `POOL_MODE` | PgBouncer/PgCat pool mode. `session` preserves session-level settings; `transaction` disables session-scoped statement_timeout handling. @default 'session' | `session` |
 | `POOL_QUEUE_LIMIT` | Max requests allowed to queue on the primary pool before fast-failing with 503. @default 50 | `50` |
+| `REPLICA_MAX_LAG_SECONDS` | Max replica replication lag in seconds before reads fall back to primary. 0 disables lag-based fallback. Invalid values fall back to 30. @default 30 | `30` |
 | `REPLICA_QUEUE_LIMIT` | Max requests allowed to queue on the replica pool before fast-failing. @default 25 | `25` |
 | `REPLICA_STATEMENT_TIMEOUT_MS` | Replica statement timeout in ms. Defaults to STATEMENT_TIMEOUT_MS when absent. 0 = disabled. | — |
+| `RYW_PIN_TTL_SECONDS` | Write-fence pin TTL in seconds. 0 disables pin enforcement. Invalid values fall back to 30. @default 30 | `30` |
 | `SLOW_QUERY_THRESHOLD_MS` | Queries slower than this are logged as slow. @default 1000 | `1000` |
 | `STATEMENT_TIMEOUT_MS` | statement_timeout for primary connections in ms; 0 disables. @default 5000 | `5000` |
 
@@ -150,6 +154,7 @@ issue #1519). 163 variables across 11 subsystems.
 | `PARTNER_API_TOKEN` | Bearer token partner clients must present when REQUIRE_PARTNER_AUTH is on. | — |
 | `REQUIRE_ADMIN_AUTH` | Require the admin API token on admin endpoints. @default false | `false` |
 | `REQUIRE_PARTNER_AUTH` | Require the partner API token on partner endpoints. @default false | `false` |
+| `SHUTDOWN_TIMEOUT_MS` | Milliseconds `gracefulShutdown` waits for in-flight HTTP requests to drain before force-closing the listener. Align it with the orchestrator's grace period (e.g. Kubernetes `terminationGracePeriodSeconds`) and leave headroom for the teardown hooks that run after the drain. @default 30000 | `30000` |
 | `SSE_DRAIN_TIMEOUT_MS` | Milliseconds to wait for each SSE connection to drain during shutdown before force-closing. @default 30000 | `30000` |
 | `SSE_HEARTBEAT_INTERVAL_MS` | Interval in milliseconds between SSE heartbeat comments per connection. @default 30000 | `30000` |
 | `SSE_MAX_CONNECTION_DURATION_MS` | Max lifetime of one SSE connection in ms. @default 1800000 (30 min) | `1800000` |
@@ -159,8 +164,10 @@ issue #1519). 163 variables across 11 subsystems.
 | `SSE_RETRY_AFTER_SECONDS` | Seconds advertised to SSE clients after a 429 via Retry-After. @default 15 | `15` |
 | `SSE_RETRY_MS` | Milliseconds the browser EventSource waits before reconnecting (sent as SSE retry: directive). @default 5000 | `5000` |
 | `WORKER_ENABLED` | Run background queue workers inside this process. @default false | `false` |
+| `WS_ABUSE_THRESHOLD` | Rejected WebSocket attempts within the abuse window before an IP is banned. @default 5 | `5` |
 | `WS_ALLOWED_ORIGINS` | Comma-separated allowed origins for WebSocket connections. | — |
 | `WS_AUTH_REQUIRED` | Require Origin allowlist checks on WebSocket upgrades. @default false | `false` |
+| `WS_BAN_TTL_S` | Duration of a WebSocket abuse ban, in seconds (1–2592000). @default 3600 | `3600` |
 | `WS_BATCH_FLUSH_MS` | WebSocket micro-batch flush window in ms; clamped to 5–5000. @default 50 | `50` |
 | `WS_BATCH_MAX_SIZE` | Max events coalesced into one `stream_update_batch` frame; clamped to 1–500. @default 25 | `25` |
 | `WS_MAX_CONNECTIONS_PER_IP` | Max concurrent WebSocket connections per client IP. @default 10 | `10` |
@@ -237,4 +244,3 @@ issue #1519). 163 variables across 11 subsystems.
 | `STARTUP_PROBE_REDIS_TIMEOUT_MS` | Per-attempt timeout for each Redis (soft-tier) retry, in ms. @default 3000 | `3000` |
 | `STARTUP_PROBE_STELLAR_TIMEOUT_MS` | Per-attempt timeout for each Stellar RPC (soft-tier) retry, in ms. @default 5000 | `5000` |
 
-| `HEALTH_CHECK_REDIS_TIMEOUT_MS` | Per-checker timeout override for the Redis health check, in ms. When absent, falls back to HEALTH_CHECK_TIMEOUT_MS. | — |

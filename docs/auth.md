@@ -36,6 +36,7 @@ JWT claim structure
 - `address` (string): account address
 - `role` (string): convenience hint (e.g. `operator`, `viewer`, `admin`)
 - `permissions` (string[]): explicit permission scopes such as `streams:read` or `admin:pause`
+- `jti` (string, UUID v4): unique token identifier, present on every token issued by `POST /api/auth/session` since #2069. Used by the revocation endpoint to invalidate a specific session without affecting others.
 
 Permission enum (representative)
 - `streams:read`, `streams:write`
@@ -180,12 +181,18 @@ Content-Type: application/json
 ```json
 {
   "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+  "jti": "550e8400-e29b-41d4-a716-446655440000",
+  "exp": 1735689600,
   "user": {
     "address": "GCSX22222222222222222222222222222222222222222222222222UV",
     "role": "operator"
   }
 }
 ```
+
+`jti` and `exp` are included in the response so operators can revoke a session
+immediately via `POST /api/auth/revoke` without needing to base64-decode the
+token. Both values are identical to the claims embedded inside the JWT.
 
 ---
 

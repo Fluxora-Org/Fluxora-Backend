@@ -19,8 +19,6 @@
  * @module serialization/decimal
  */
 
-import { SerializationLogger } from '../lib/logger.js';
-
 /**
  * Regular expression for validating decimal string format.
  * Allows: optional sign, digits, optional decimal point with digits
@@ -62,6 +60,11 @@ export const MAX_NEGATIVE_DECIMAL_INTEGER_PART = 9_223_372_036_854_775_808n;
  * normalizeDecimalString("0.0000116")   // "0.0000116"  (no trailing zeros)
  * normalizeDecimalString("100")         // "100"
  */
+/** Collapse a positively signed zero ("+0") to the canonical "0"; "-0" is preserved. */
+function normalizeZero(value: string): string {
+  return /^\+0+$/.test(value) ? '0' : value;
+}
+
 export function normalizeDecimalString(value: string): string {
   const dotIndex = value.indexOf('.');
   if (dotIndex === -1) return normalizeZero(value);
@@ -169,8 +172,7 @@ export interface ValidationResult {
  * @example
  * const result = validateDecimalString(100);
  * if (!result.valid) {
- *   // Use structured logging for error tracking
- *   SerializationLogger.validationFailed('amount', 100, result.error?.code ?? 'UNKNOWN');
+ *   // Pass the validation error to the caller for request-scoped handling.
  * }
  */
 export function validateDecimalString(value: unknown, fieldName?: string): ValidationResult {
@@ -226,14 +228,17 @@ export function validateDecimalString(value: unknown, fieldName?: string): Valid
     };
   }
 
-  // Check for out of range: compare the integer part against int64 max.
+  // Check for out of range: compare the integer part against the signed int64 limit.
   // We extract the integer part directly to avoid magnitude errors from
   // stripping the decimal point (e.g. "1.5" must not be treated as 15).
   const dotIndex = value.indexOf('.');
   const integerPart = dotIndex === -1 ? value : value.slice(0, dotIndex);
   const absIntegerPart = integerPart.replace(/^[+-]/, '');
   try {
-    if (BigInt(absIntegerPart) > MAX_DECIMAL_INTEGER_PART) {
+    const maxIntegerPart = integerPart.startsWith('-')
+      ? MAX_NEGATIVE_DECIMAL_INTEGER_PART
+      : MAX_DECIMAL_INTEGER_PART;
+    if (BigInt(absIntegerPart) > maxIntegerPart) {
       return {
         valid: false,
         error: new DecimalSerializationError(

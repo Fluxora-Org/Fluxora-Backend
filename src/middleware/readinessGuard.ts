@@ -14,14 +14,9 @@
  *
  * ## Response Format
  *
- * 503 responses include:
- *   - `status` — always "unavailable"
- *   - `phase` — current startup phase (for diagnostics)
- *   - `timestamp` — ISO 8601 timestamp
- *   - `message` — human-readable explanation
- *
- * The flat structure mirrors the /health endpoint so load balancers and
- * monitoring tools can parse responses consistently.
+ * 503 responses use the canonical ErrorEnvelope. The diagnostic status,
+ * current phase, and timestamp are retained in `error.details`; unlike the
+ * `/health*` probe endpoints, this application-wide guard is not probe-specific.
  *
  * ## Placement
  *
@@ -37,6 +32,7 @@
 
 import type { Request, Response, NextFunction } from 'express';
 import { isReady, getPhase } from '../startup/readiness.js';
+import { errorResponse } from '../utils/response.js';
 
 /**
  * Create a readiness guard middleware that rejects requests during startup.
@@ -58,11 +54,13 @@ export function readinessGuardMiddleware() {
         ? 'Service is shutting down'
         : `Service is starting up (phase: ${phase})`;
 
-    res.status(503).json({
-      status: 'unavailable',
-      phase,
-      timestamp: new Date().toISOString(),
-      message,
-    });
+    res.status(503).json(
+      errorResponse(
+        'SERVICE_UNAVAILABLE',
+        message,
+        { status: 'unavailable', phase, timestamp: new Date().toISOString() },
+        req.correlationId
+      )
+    );
   };
 }

@@ -23,7 +23,6 @@
  * tenant context that owns the request.
  */
 import {
-  streamRepository,
   getForTenant,
   existsForTenant,
   findForTenant,
@@ -152,17 +151,10 @@ export async function withTenantScopedScope<T>(
 
 // ── Tenant-scoped stream queries ─────────────────────────────────────────────
 
-/** Options for privileged tenant-scoped stream reads. */
-interface TenantStreamReadOptions {
-  /** Force primary.  Only for privileged admin operations. */
-  forcePrimary?: boolean;
-}
-
 function assertTenant(record: StreamRecord | undefined, tenantId: string): StreamRecord | undefined {
-  if (!record) return undefined;
-  // A normalised tenant-match assertion inside the service layer is the
-  // last structural guard.  The real guard is the SQL `WHERE tenant_id = $1`
-  // applied by `streamRepository.findForTenant`.
+  if (!record || record.sender_address !== tenantId) return undefined;
+  // Repeat the sender ownership check at the service boundary so an unexpected
+  // record from a lower-level query can never cross tenant boundaries.
   return record;
 }
 

@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import { app } from '../../src/app.js';
-import { streamRepository } from '../../src/db/repositories/streamRepository.js';
+import { streamRepository, StatusConflictError } from '../../src/db/repositories/streamRepository.js';
+import { PoolExhaustedError } from '../../src/db/pool.js';
 import { _resetForTest, _setReindexRunnerForTest } from '../../src/state/adminState.js';
 import { timedReindexRunner } from '../helpers/fakeReindexRunner.js';
-import { _resetAuditLog } from '../../src/lib/auditLog.js';
+import { _resetAuditLog, getAuditEntries } from '../../src/lib/auditLog.js';
+import { logger } from '../../src/lib/logger.js';
 import { generateToken } from '../../src/lib/auth.js';
 
 const ADMIN_KEY = 'test-admin-key-for-routes';
@@ -96,12 +98,46 @@ describe('POST /api/admin/streams/bulk-actions', () => {
     
     expect(res.body.data.results).toEqual([
       { streamId: 'stream-1', action: 'pause', status: 'success' },
-      { streamId: 'stream-2', action: 'cancel', status: 'failed', error: 'Stream not found' },
+      {
+        streamId: 'stream-2',
+        action: 'cancel',
+        status: 'failed',
+        error: { code: 'NOT_FOUND', message: 'Stream not found.' },
+      },
       { streamId: 'stream-3', action: 'reindex', status: 'success' },
     ]);
 
     expect(mockUpdateStream).toHaveBeenCalledWith('stream-1', { status: 'paused' }, expect.any(String));
     expect(mockUpdateStream).toHaveBeenCalledWith('stream-2', { status: 'cancelled' }, expect.any(String));
+
+    const auditEntries = getAuditEntries().filter((e) => e.action === 'ADMIN_BULK_ACTION');
+    expect(auditEntries).toHaveLength(4); // 3 per-item + 1 batch summary
+    expect(auditEntries.slice(0, 3).map((e) => ({
+      resourceType: e.resourceType,
+      resourceId: e.resourceId,
+      meta: e.meta,
+    }))).toEqual([
+      {
+        resourceType: 'stream',
+        resourceId: 'stream-1',
+        meta: { action: 'pause', streamId: 'stream-1', outcome: 'success' },
+      },
+      {
+        resourceType: 'stream',
+        resourceId: 'stream-2',
+        meta: { action: 'cancel', streamId: 'stream-2', outcome: 'failed', errorCode: 'NOT_FOUND' },
+      },
+      {
+        resourceType: 'stream',
+        resourceId: 'stream-3',
+        meta: { action: 'reindex', streamId: 'stream-3', outcome: 'success' },
+      },
+    ]);
+    expect(auditEntries[3]).toMatchObject({
+      resourceType: 'stream_batch',
+      resourceId: 'bulk',
+      meta: { batchSize: 3, successCount: 2, failureCount: 1 },
+    });
   });
 
   it('requires a ledger for reindex items', async () => {
@@ -122,7 +158,91 @@ describe('POST /api/admin/streams/bulk-actions', () => {
     );
     expect(res.status).toBe(200);
     expect(res.body.data.results).toEqual([
-      { streamId: 'ghost', action: 'reindex', status: 'failed', error: 'Stream ghost not found' },
+      {
+        streamId: 'ghost',
+        action: 'reindex',
+        status: 'failed',
+        error: { code: 'NOT_FOUND', message: 'Stream not found.' },
+      },
     ]);
+    expect(JSON.stringify(res.body)).not.toContain('Stream ghost not found');
+  });
+
+  it('maps known error types to safe error codes and never leaks raw exception text', async () => {
+    const loggerErrorSpy = vi.spyOn(logger, 'error');
+    const rawPgError = 'duplicate key value violates unique constraint "streams_pkey" on table "streams" (id=internal-999)';
+
+    vi.spyOn(streamRepository, 'updateStream').mockImplementation(async (id) => {
+      if (id === 'stream-conflict') {
+        throw new StatusConflictError('Cannot transition from cancelled to paused for internal_id=42');
+      }
+      if (id === 'stream-pool') {
+        throw new PoolExhaustedError('Pool queue limit 100 exceeded on host 10.0.0.5');
+      }
+      if (id === 'stream-internal') {
+        throw new Error(rawPgError);
+      }
+      return {} as any;
+    });
+
+    const res = await authed(
+      request(app)
+        .post('/api/admin/streams/bulk-actions')
+        .send({
+          batch: [
+            { streamId: 'stream-conflict', action: 'pause' },
+            { streamId: 'stream-pool', action: 'cancel' },
+            { streamId: 'stream-internal', action: 'pause' },
+          ],
+        })
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.successCount).toBe(0);
+    expect(res.body.data.failureCount).toBe(3);
+    expect(res.body.data.results).toEqual([
+      {
+        streamId: 'stream-conflict',
+        action: 'pause',
+        status: 'failed',
+        error: { code: 'CONFLICT', message: 'Stream status conflict.' },
+      },
+      {
+        streamId: 'stream-pool',
+        action: 'cancel',
+        status: 'failed',
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'Service temporarily unavailable. Please try again later.',
+        },
+      },
+      {
+        streamId: 'stream-internal',
+        action: 'pause',
+        status: 'failed',
+        error: {
+          code: 'INTERNAL_ERROR',
+          message: 'An internal error occurred while processing this item.',
+        },
+      },
+    ]);
+
+    const serialized = JSON.stringify(res.body);
+    expect(serialized).not.toContain('internal_id=42');
+    expect(serialized).not.toContain('10.0.0.5');
+    expect(serialized).not.toContain('streams_pkey');
+    expect(serialized).not.toContain(rawPgError);
+
+    expect(loggerErrorSpy).toHaveBeenCalledTimes(3);
+    expect(loggerErrorSpy).toHaveBeenCalledWith(
+      'Admin bulk action item failed',
+      expect.any(String),
+      expect.objectContaining({
+        streamId: 'stream-internal',
+        action: 'pause',
+        errorCode: 'INTERNAL_ERROR',
+        rawError: rawPgError,
+      })
+    );
   });
 });

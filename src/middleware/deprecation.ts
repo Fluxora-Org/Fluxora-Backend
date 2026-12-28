@@ -1,6 +1,7 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { logger } from '../lib/logger.js';
 import { deprecatedRouteHitsTotal } from '../metrics.js';
+import { errorResponse } from '../utils/response.js';
 
 export interface DeprecatedRoute {
   /** Absolute route path or route prefix to mark as deprecated. */
@@ -152,7 +153,7 @@ export function createDeprecationMiddleware(entries: readonly DeprecatedRoute[])
  * Use this instead of a live route handler once the sunset date has passed and
  * the endpoint has been formally removed. The response:
  * - carries the last-known `Sunset` date so clients can surface it,
- * - includes a machine-readable `{ error: 'ENDPOINT_RETIRED' }` body, and
+ * - includes the canonical error envelope with code `ENDPOINT_RETIRED`, and
  * - optionally includes a `Link` header pointing to the migration guide.
  *
  * Example:
@@ -191,10 +192,13 @@ export function retiredRoute(sunsetDate: string, link?: string): RequestHandler 
       userAgent: req.headers?.['user-agent'] ?? 'unknown',
     });
 
-    res.status(410).json({
-      error: 'ENDPOINT_RETIRED',
-      message: `This endpoint was retired on ${sunset.toUTCString()}. Consult the migration guide for a replacement.`,
-      ...(link !== undefined ? { link } : {}),
-    });
+    res.status(410).json(
+      errorResponse(
+        'ENDPOINT_RETIRED',
+        `This endpoint was retired on ${sunset.toUTCString()}. Consult the migration guide for a replacement.`,
+        link !== undefined ? { link } : undefined,
+        req.correlationId
+      )
+    );
   };
 }

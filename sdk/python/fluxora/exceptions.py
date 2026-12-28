@@ -62,3 +62,13 @@ class IdempotencyConflictError(ApiError):
 class ValidationError(FluxoraError):
     """Raised when client-side input validation fails prior to HTTP dispatch."""
     pass
+
+
+class StaleCursorError(FluxoraError):
+    """Raised when an SSE replay cursor is stale and the caller must resync."""
+    code = "STALE_CURSOR"
+
+    def __init__(self, message: str, cursor: Optional[str] = None):
+        super().__init__(message)
+        self.message = message
+        self.cursor = cursor

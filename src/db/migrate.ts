@@ -80,6 +80,19 @@ function getMigrationNamesOnDisk(): string[] {
     .map(migrationNameFromFile);
 }
 
+/** Check for the migrations table in the connection's current schema. */
+async function migrationsTableExists(client: pg.Client): Promise<boolean> {
+  const result = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM information_schema.tables
+       WHERE table_name = $1
+         AND table_schema = current_schema()
+     ) AS exists`,
+    [MIGRATIONS_TABLE],
+  );
+  return result.rows[0]?.exists ?? false;
+}
+
 /**
  * Query the pgmigrations table for applied migration names.
  * Returns an empty array if the table does not yet exist (fresh DB).
@@ -88,15 +101,7 @@ async function getAppliedMigrationNames(env: MigrationEnv): Promise<string[]> {
   const client = new pg.Client(clientConfig(env));
   await client.connect();
   try {
-    // Check whether the migrations table exists before querying it.
-    const tableCheck = await client.query<{ exists: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM information_schema.tables
-         WHERE table_name = $1
-       ) AS exists`,
-      [MIGRATIONS_TABLE],
-    );
-    if (!tableCheck.rows[0]?.exists) {
+    if (!(await migrationsTableExists(client))) {
       return [];
     }
     const result = await client.query<{ name: string }>(
@@ -115,23 +120,16 @@ async function getAppliedMigrationNames(env: MigrationEnv): Promise<string[]> {
  * Migration names are timestamp-prefixed strings that sort lexicographically,
  * so the last entry in `ORDER BY name` is the most recent.
  *
- * @param databaseUrl - PostgreSQL connection string.
+ * @param env - Validated migration settings; defaults to the process environment.
  * @returns The latest migration name, or null.
  */
 export async function getLatestAppliedMigration(
-  databaseUrl: string,
+  env: MigrationEnv = loadMigrationEnv(),
 ): Promise<string | null> {
-  const client = new pg.Client({ connectionString: databaseUrl });
+  const client = new pg.Client(clientConfig(env));
   await client.connect();
   try {
-    const tableCheck = await client.query<{ exists: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM information_schema.tables
-         WHERE table_name = $1
-       ) AS exists`,
-      [MIGRATIONS_TABLE],
-    );
-    if (!tableCheck.rows[0]?.exists) {
+    if (!(await migrationsTableExists(client))) {
       return null;
     }
     const result = await client.query<{ name: string }>(

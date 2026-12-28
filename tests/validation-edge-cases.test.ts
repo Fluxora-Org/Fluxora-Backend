@@ -126,5 +126,43 @@ describe('Validation Edge Cases & Failure Modes', () => {
             }
         });
     });
+
+    describe('CreateStreamSchema cross-field invariants', () => {
+        it('rejects inverted endTime and names endTime', () => {
+            const result = CreateStreamSchema.safeParse({
+                sender: VALID_SENDER,
+                recipient: VALID_RECIPIENT,
+                startTime: 200,
+                endTime: 100,
+            });
+            expect(result.success).toBe(false);
+            if (!result.success) {
+                expect(result.error.issues[0].path).toEqual(['endTime']);
+            }
+        });
+
+        it('rejects a self-stream and names recipient', () => {
+            const result = CreateStreamSchema.safeParse({
+                sender: VALID_SENDER,
+                recipient: VALID_SENDER,
+            });
+            expect(result.success).toBe(false);
+            if (!result.success) {
+                expect(result.error.issues[0].path).toEqual(['recipient']);
+            }
+        });
+
+        it('accepts omitted or zero endTime', () => {
+            expect(CreateStreamSchema.safeParse({
+                sender: VALID_SENDER,
+                recipient: VALID_RECIPIENT,
+            }).success).toBe(true);
+            expect(CreateStreamSchema.safeParse({
+                sender: VALID_SENDER,
+                recipient: VALID_RECIPIENT,
+                endTime: 0,
+            }).success).toBe(true);
+        });
+    });
 });
 

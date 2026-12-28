@@ -192,7 +192,7 @@ describe('PostgresContractEventStore — ledger_hash SQL round-trip', () => {
     expect(events[0]!.ledgerHash).toBe('replay-hash-abc');
   });
 
-  it('getEvents tolerates NULL ledger_hash from pre-migration rows', async () => {
+  it('getEvents maps event_id and tolerates NULL ledger_hash from pre-migration rows', async () => {
     const store = new PostgresContractEventStore({
       query: async <T>(sql: string) => {
         if (sql.includes('COUNT(*)')) return { rows: [{ count: '1' }] as T[], rowCount: 1 };
@@ -210,6 +210,7 @@ describe('PostgresContractEventStore — ledger_hash SQL round-trip', () => {
 
     const { events } = await store.getEvents({});
     // Should not throw; legacy NULL is surfaced as-is
+    expect(events[0]!.eventId).toBe('e2');
     expect(events[0]!.ledgerHash).toBeNull();
   });
 

@@ -4,6 +4,7 @@ import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express';
 import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
+import { isWrapped } from '@opentelemetry/instrumentation';
 
 /**
  * Verify that PgInstrumentation and HttpInstrumentation are registered in
@@ -27,6 +28,7 @@ describe('Auto Instrumentation (issue #941)', () => {
 
   afterEach(async () => {
     await stopTracing();
+    vi.resetModules();
   });
 
   it('starts tracing SDK and does not throw', () => {
@@ -97,6 +99,40 @@ describe('Auto Instrumentation (issue #941)', () => {
     it('IORedisInstrumentation can be constructed', () => {
       const inst = new IORedisInstrumentation();
       expect(inst).toBeInstanceOf(IORedisInstrumentation);
+    });
+  });
+
+  describe('preload instrumentation (issue #2131)', () => {
+    it('patches pg when src/instrumentation.ts is required before pg', async () => {
+      vi.resetModules();
+      process.env.OTEL_SDK_DISABLED = 'false';
+
+      // Load the preload first — it must start the SDK before pg is required.
+      await import('../../src/instrumentation.js');
+
+      // Now load pg; auto-instrumentation should wrap its query methods.
+      const pg = await import('pg');
+      const Client = (pg as any).Client ?? (pg as any).default?.Client;
+      const Pool = (pg as any).Pool ?? (pg as any).default?.Pool;
+
+      expect(Client).toBeDefined();
+      expect(isWrapped(Client.prototype.query)).toBe(true);
+      if (Pool) {
+        expect(isWrapped(Pool.prototype.query)).toBe(true);
+      }
+    });
+
+    it('does not patch pg when OTEL_SDK_DISABLED is true', async () => {
+      vi.resetModules();
+      process.env.OTEL_SDK_DISABLED = 'true';
+
+      await import('../../src/instrumentation.js');
+
+      const pg = await import('pg');
+      const Client = (pg as any).Client ?? (pg as any).default?.Client;
+
+      expect(Client).toBeDefined();
+      expect(isWrapped(Client.prototype.query)).toBe(false);
     });
   });
 });

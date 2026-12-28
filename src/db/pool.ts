@@ -1,4 +1,6 @@
 import { getRuntimeEnv } from '../config/runtime-env.js';
+import { loadConfig, type Config } from '../config/env-config.js';
+import type { DatabaseSsl } from '../config/databaseSsl.js';
 /**
  * PostgreSQL connection pool for Fluxora Backend.
  *
@@ -24,8 +26,9 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
  *
  * Two features of a plain `pg.Pool` are INCOMPATIBLE with this mode:
  *
- *   1. `SET statement_timeout = $1` on the `connect` event fires once per
- *      logical connection but may land on a different physical server
+ *   1. `SELECT set_config('statement_timeout', $1, false)` on the `connect`
+ *      event fires once per logical connection but may land on a different
+ *      physical server
  *      connection for each transaction. Because PgBouncer resets session
  *      state between transactions, the SET is silently lost, leaving queries
  *      with no timeout at all — a silent correctness failure.
@@ -39,8 +42,8 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
  *   - The `connect` hook skips `SET statement_timeout` (per-query timeout is
  *     the operator's responsibility at the pgbouncer.ini level, or via a
  *     wrapper in each query).
- *   - The pool is created with `allowExitOnIdle: false` (no pg internal
- *     prepared statement cache in this mode).
+ *   - The pool uses `allowExitOnIdle: false` to keep the application event
+ *     loop alive while its connections are idle.
  *   - A startup warning is logged so operators know which features are
  *     bypassed.
  *
@@ -137,22 +140,20 @@ export interface PoolConfig {
    * will run without any application-side timeout.
    */
   poolMode?: 'session' | 'transaction';
+  ssl?: DatabaseSsl;
 }
 
-export function resolvePoolConfig(): PoolConfig {
-  const rawMode = getRuntimeEnv().POOL_MODE ?? 'session';
-  const poolMode: 'session' | 'transaction' =
-    rawMode === 'transaction' ? 'transaction' : 'session';
-
+export function resolvePoolConfig(config: Config = loadConfig()): PoolConfig {
   return {
-    connectionString: getRuntimeEnv().DATABASE_URL ?? 'postgresql://localhost/fluxora',
-    min: envInt('DB_POOL_MIN', 2),
-    max: envInt('DB_POOL_MAX', 10),
-    connectionTimeoutMillis: envInt('DB_CONNECTION_TIMEOUT', 5_000),
-    idleTimeoutMillis: envInt('DB_IDLE_TIMEOUT', 30_000),
-    queueLimit: envInt('POOL_QUEUE_LIMIT', 50),
-    statementTimeoutMs: envInt('STATEMENT_TIMEOUT_MS', 5_000),
-    poolMode,
+    connectionString: config.databaseUrl,
+    min: config.databasePoolMin,
+    max: config.databasePoolMax,
+    connectionTimeoutMillis: config.databaseConnectionTimeout,
+    idleTimeoutMillis: config.databaseIdleTimeout,
+    queueLimit: config.poolQueueLimit,
+    statementTimeoutMs: config.statementTimeoutMs,
+    poolMode: config.poolMode,
+    ssl: config.databaseSsl,
   };
 }
 
@@ -214,17 +215,16 @@ export function createPool(config?: PoolConfig): pg.Pool {
     );
   }
 
-  const pool = new Pool({
+  const poolOptions = {
     connectionString: cfg.connectionString,
     min: cfg.min,
     max: cfg.max,
     connectionTimeoutMillis: cfg.connectionTimeoutMillis,
     idleTimeoutMillis: cfg.idleTimeoutMillis,
-    // In transaction-pooling mode, pg's internal prepared-statement cache is
-    // incompatible (PgBouncer returns error on PREPARE/EXECUTE).  Setting
-    // allowExitOnIdle: false disables the cache so the driver does not try to
-    // use PREPARE.  In session mode we explicitly enable it (default in pg).
-  });
+    allowExitOnIdle: false,
+    ...(cfg.ssl !== undefined ? { ssl: cfg.ssl } : {}),
+  };
+  const pool = new Pool(poolOptions);
 
   // Store queueLimit, poolMode and poolName on the pool instance for use in query()
   (pool as pg.Pool & { _queueLimit?: number; _poolMode?: string })._queueLimit = cfg.queueLimit;
@@ -246,9 +246,9 @@ export function createPool(config?: PoolConfig): pg.Pool {
     on(event: 'connect', cb: (c: pg.PoolClient) => void): void;
   }).on('connect', (client: pg.PoolClient) => {
     syncGauges(pool, poolName);
-    if (!isTransactionMode && cfg.statementTimeoutMs > 0) {
+    if (!isTransactionMode && cfg.statementTimeoutMs > 0 && Number.isSafeInteger(cfg.statementTimeoutMs)) {
       // Fire-and-forget; errors are surfaced via pool.on('error')
-      client.query('SET statement_timeout = $1', [cfg.statementTimeoutMs]).catch((err: Error) => {
+      client.query('SELECT set_config(\'statement_timeout\', $1, false)', [String(cfg.statementTimeoutMs)]).catch((err: Error) => {
         logger.error('Failed to set statement_timeout', undefined, { error: err.message });
       });
     }
@@ -295,12 +295,20 @@ export function setPool(pool: pg.Pool | null): void {
 }
 
 /**
+ * Returns true when `pool` is the active shared singleton managed by `getPool()`.
+ * Does not create the singleton if it has not been initialized yet.
+ */
+export function isSharedPool(pool: pg.Pool): boolean {
+  return _pool !== null && pool === _pool;
+}
+
+/**
  * Returns true when the singleton pool was created in transaction-pooling mode.
  * Callers that need to know whether session-scoped SETs are reliable can check
  * this flag and adapt accordingly.
  */
 export function isTransactionPoolMode(): boolean {
-  if (!_pool) return (getRuntimeEnv().POOL_MODE === 'transaction');
+  if (!_pool) return resolvePoolConfig().poolMode === 'transaction';
   return ((_pool as pg.Pool & { _poolMode?: string })._poolMode === 'transaction');
 }
 

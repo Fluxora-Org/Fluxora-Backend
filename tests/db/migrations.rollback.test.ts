@@ -18,8 +18,11 @@ import * as streamEventIndex from '../../src/db/migrations/005_streams_contract_
 import * as dispatchIndex from '../../src/db/migrations/006_add_webhook_outbox_dispatch_index.js';
 import * as lockColumns from '../../src/db/migrations/007_add_webhook_outbox_lock_columns.js';
 import * as eventIndexCheck from '../../src/db/migrations/008_streams_event_index_check.js';
+import { LIVE_DATABASE_URL, isLiveDb } from '../helpers/liveDb.js';
 
-const rollbackDatabaseUrl = process.env['MIGRATION_ROLLBACK_DATABASE_URL'];
+const migrationRollbackDatabaseUrl = process.env['MIGRATION_ROLLBACK_DATABASE_URL'];
+const rollbackDatabaseUrl = migrationRollbackDatabaseUrl ?? LIVE_DATABASE_URL;
+const liveSuiteEnabled = isLiveDb || Boolean(migrationRollbackDatabaseUrl);
 
 /**
  * Applied order, which is the filename ordinal. `scripts/check-migration-names.mjs`
@@ -53,7 +56,7 @@ describe('src/db/migrations rollback contracts', () => {
   });
 });
 
-describe.skipIf(!rollbackDatabaseUrl)('src/db/migrations PostgreSQL round trips', () => {
+describe.skipIf(!liveSuiteEnabled)('src/db/migrations PostgreSQL round trips', () => {
   let client: pg.Client;
 
   beforeAll(async () => {

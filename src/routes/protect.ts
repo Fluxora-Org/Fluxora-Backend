@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type { Request } from 'express';
 import { authenticate } from '../middleware/auth.js';
 
 /**
@@ -19,9 +20,15 @@ export const PUBLIC_ROUTE_PATHS = new Set<string>([
  * Use this for all route groups that require authentication decisions to be
  * available to downstream handlers.
  */
-export function protectRouter(router: Router): Router {
+export function protectRouter(
+  router: Router,
+  options: { skipAuthentication?: (req: Request) => boolean } = {},
+): Router {
   const r = Router();
-  r.use(authenticate);
+  r.use((req, res, next) => {
+    if (options.skipAuthentication?.(req)) return next();
+    return authenticate(req, res, next);
+  });
   r.use(router);
   return r;
 }

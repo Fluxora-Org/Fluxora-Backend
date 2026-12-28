@@ -31,6 +31,7 @@
 import { describe, it, expect } from 'vitest';
 import pg from 'pg';
 
+import { LIVE_DATABASE_URL, describeLiveDb } from '../helpers/liveDb.js';
 import {
   up,
   down,
@@ -148,9 +149,6 @@ describe('audit_logs append-only migration (offline contract)', () => {
 
 // ── Live enforcement ──────────────────────────────────────────────────────────
 
-const DATABASE_URL = process.env['DATABASE_URL'];
-const isLiveDb = Boolean(DATABASE_URL);
-
 /** Refused writes surface as permission-denied or the trigger's raise_exception. */
 function isRefused(err: unknown): boolean {
   const code = (err as { code?: string })?.code;
@@ -163,7 +161,7 @@ function isRefused(err: unknown): boolean {
  * that DB-backed tests skip automatically without a database.
  */
 async function connectOrSkip(ctx: { skip: (note?: string) => never }): Promise<pg.Client> {
-  const client = new pg.Client({ connectionString: DATABASE_URL, connectionTimeoutMillis: 5000 } as any);
+  const client = new pg.Client({ connectionString: LIVE_DATABASE_URL, connectionTimeoutMillis: 5000 } as any);
   try {
     await client.connect();
     return client;
@@ -173,7 +171,7 @@ async function connectOrSkip(ctx: { skip: (note?: string) => never }): Promise<p
   }
 }
 
-describe.skipIf(!isLiveDb)('audit_logs append-only (live DB enforcement)', () => {
+describeLiveDb('audit_logs append-only (live DB enforcement)', () => {
   it('refuses UPDATE and DELETE at the database; retention opt-in deletes', async (ctx) => {
     const client = await connectOrSkip(ctx);
     try {

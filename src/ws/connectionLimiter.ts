@@ -1,4 +1,5 @@
 import { getRuntimeEnv } from '../config/runtime-env.js';
+import { getConfig } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import type { BanStore, BanCheckResult } from '../redis/banStore.js';
 import { createBanStore } from '../redis/banStore.js';
@@ -179,8 +180,7 @@ export async function checkAndReserve(
  * Now delegates ban creation to the configured BanStore (Redis + local).
  */
 function recordRejection(key: string, ip: string, now: number, reason: string): void {
-  const abuseThreshold = parseInt(getRuntimeEnv().WS_ABUSE_THRESHOLD || '5', 10);
-  const banTtl = parseInt(getRuntimeEnv().WS_BAN_TTL_S || '3600', 10);
+  const { wsAbuseThreshold: abuseThreshold, wsBanTtlSeconds: banTtl } = getConfig();
   const abuseWindowMs = 60_000; // 1 minute sliding window for abuse detection
 
   connectionRejectionsCounter.inc({ reason });

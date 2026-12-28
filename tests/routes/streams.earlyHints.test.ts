@@ -433,6 +433,16 @@ describe('GET /api/streams — Early Hints integration', () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    ['sender', { sender: 'not-a-stellar-key' }],
+    ['recipient', { recipient: 'C' + 'A'.repeat(55) }],
+    ['cursor', { cursor: 'x'.repeat(513) }],
+  ])('rejects invalid %s before database access', async (_field, query) => {
+    const response = await request(app).get('/api/streams').query(query).expect(400);
+    expect(response.body).toHaveProperty('error');
+    expect(mockFindWithCursor).not.toHaveBeenCalled();
+  });
+
   it('sends Early Hints when next page exists', async () => {
     const rows = [makeRow('stream1'), makeRow('stream2'), makeRow('stream3')];
     mockFindWithCursor.mockResolvedValueOnce({
@@ -470,7 +480,7 @@ describe('GET /api/streams — Early Hints integration', () => {
 
     const response = await request(app)
       .get('/api/streams')
-      .query({ status: 'active', sender: 'GABC123', limit: '50' })
+      .query({ status: 'active', sender: 'G' + 'A'.repeat(55), limit: '50' })
       .expect(200);
 
     expect(response.body.data.has_more).toBe(true);

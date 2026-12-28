@@ -17,6 +17,8 @@
  * @module db/migration-env
  */
 
+import { parseDatabaseSsl, type DatabaseSsl } from '../config/databaseSsl.js';
+
 /** Raised when the migration environment is missing or invalid. */
 export class MigrationEnvError extends Error {
   constructor(message: string) {
@@ -25,7 +27,7 @@ export class MigrationEnvError extends Error {
   }
 }
 
-export type MigrationSsl = false | { rejectUnauthorized: boolean };
+export type MigrationSsl = DatabaseSsl;
 
 export interface MigrationEnv {
   databaseUrl: string;
@@ -74,13 +76,15 @@ function parseConnectionTimeout(raw: string | undefined): number | undefined {
 }
 
 function parseSsl(raw: string | undefined): MigrationSsl {
-  const value = raw?.trim().toLowerCase();
-  if (!value || value === 'false' || value === '0') return false;
-  if (value === 'true' || value === '1') return { rejectUnauthorized: true };
-  if (value === 'no-verify') return { rejectUnauthorized: false };
-  throw new MigrationEnvError(
-    'DATABASE_SSL must be one of: true, false, 1, 0, no-verify',
-  );
+  try {
+    return parseDatabaseSsl(raw);
+  } catch (error) {
+    throw new MigrationEnvError(
+      error instanceof Error
+        ? error.message
+        : 'DATABASE_SSL must be one of: true, false, 1, 0, no-verify',
+    );
+  }
 }
 
 /**

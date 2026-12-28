@@ -36,7 +36,6 @@
 
 import { Gauge, Counter } from 'prom-client';
 import { registry } from '../metrics.js';
-import { logger } from '../lib/logger.js';
 
 // ---------------------------------------------------------------------------
 // Status enum mapping

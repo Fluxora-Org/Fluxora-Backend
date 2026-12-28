@@ -7,7 +7,6 @@
 import type { Request, Response, Router } from 'express';
 import { loadConfig } from '../../config/env.js';
 import { asyncHandler, notFound } from '../../middleware/errorHandler.js';
-import { authenticateApiKey, requireScope } from '../../middleware/auth.js';
 import { streamRepository } from '../../db/repositories/streamRepository.js';
 import { STALE_CURSOR_ERROR_CODE, StaleCursorError } from '../../indexer/store.js';
 import { getClientIp } from '../../ws/connectionLimiter.js';
@@ -21,7 +20,7 @@ import {
 import { resolveSseConnectionLimits, tryAcquireSseConnection } from '../../streams/sseConnectionLimiter.js';
 import { formatSseStreamUpdate, streamUpdateEnvelope } from '../../serialization/stream.js';
 import { warn } from '../../lib/logger.js';
-import { parseLastEventIdHeader, rethrowDbError } from './guards.js';
+import { assertCallerMayRead, parseLastEventIdHeader, rethrowDbError, streamReadAuth } from './guards.js';
 import {
   getReplayEventStore,
   rejectOverLimitConnection,
@@ -83,6 +82,12 @@ async function streamEventsHandler(req: Request, res: Response): Promise<void> {
   if (!record) {
     connection.cleanup('not_found');
     throw notFound('Stream', id);
+  }
+  try {
+    assertCallerMayRead(req.callerAddress, record);
+  } catch (err) {
+    connection.cleanup('not_found');
+    throw err;
   }
 
   // Validate Last-Event-ID before switching to SSE framing so invalid values
@@ -196,5 +201,5 @@ async function streamEventsHandler(req: Request, res: Response): Promise<void> {
 }
 
 export function registerSseRoutes(router: Router): void {
-  router.get('/:id/events', authenticateApiKey, requireScope('streams:read'), asyncHandler(streamEventsHandler));
+  router.get('/:id/events', ...streamReadAuth, asyncHandler(streamEventsHandler));
 }

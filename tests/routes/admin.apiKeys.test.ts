@@ -3,6 +3,7 @@ import express from 'express';
 import request from 'supertest';
 import type { ApiKeyRecord } from '../../src/db/types.js';
 import { initializeConfig } from '../../src/config/env.js';
+import { DEFAULT_SCOPES } from '../../src/lib/apiKey.js';
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 //
@@ -159,11 +160,52 @@ describe('admin API key routes', () => {
     expect(res.body).toHaveProperty('meta');
     expect(res.body.data).toHaveProperty('id');
     expect(res.body.data.name).toBe('service-a');
+    expect(res.body.data.scopes).toEqual(DEFAULT_SCOPES);
     expect(res.body.meta).toHaveProperty('timestamp');
     // Create is audited durably.
     expect(recordAuditEventToDb).toHaveBeenCalledWith(
       'API_KEY_CREATED', 'api_key', res.body.data.id, expect.anything(), expect.any(Object),
     );
+  });
+
+  it('creates a read-only key when scopes is ["streams:read"]', async () => {
+    const res = await authed(
+      request(app).post('/api/admin/api-keys').send({ name: 'read-only', scopes: ['streams:read'] }),
+    );
+    expect(res.status).toBe(201);
+    expect(res.body.data.scopes).toEqual(['streams:read']);
+  });
+
+  it('records the default scopes in the API_KEY_CREATED audit meta', async () => {
+    await authed(
+      request(app).post('/api/admin/api-keys').send({ name: 'svc' }),
+    );
+    expect(recordAuditEventToDb).toHaveBeenCalledWith(
+      'API_KEY_CREATED',
+      'api_key',
+      expect.any(String),
+      expect.anything(),
+      expect.objectContaining({ scopes: DEFAULT_SCOPES }),
+    );
+  });
+
+  it('returns 400 and lists unknown scopes when scopes contains an invalid value', async () => {
+    const res = await authed(
+      request(app).post('/api/admin/api-keys').send({ name: 'bad', scopes: ['bogus'] }),
+    );
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body.error.details)).toContain('Invalid option');
+  });
+
+  it('returns 400 when scopes contains duplicates', async () => {
+    const res = await authed(
+      request(app).post('/api/admin/api-keys').send({
+        name: 'dup',
+        scopes: ['streams:read', 'streams:read'],
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body.error.details)).toContain('de-duplicated');
   });
 
   it('returns the raw key exactly once on creation with flx_ prefix', async () => {

@@ -209,5 +209,155 @@ describe('Shared Retry Helper', () => {
       expect(operation).toHaveBeenCalledTimes(1);
       expect(isRetryable).toHaveBeenCalledWith(error);
     });
+
+    it('honours options.random with default decorrelated jitter (random = 0 and random = 1)', async () => {
+      const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+
+      // random: () => 0 -> every decorrelated sleep is baseDelayMs (100)
+      const opZero = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-zero');
+
+      const pZero = withJitteredRetry(opZero, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        random: () => 0,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await pZero).toBe('ok-zero');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([100, 100]);
+
+      setTimeoutSpy.mockClear();
+
+      // random: () => 1 -> 1st sleep: min(1000, 100*3) = 300; 2nd sleep: min(1000, 300*3) = 900
+      const opOne = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-one');
+
+      const pOne = withJitteredRetry(opOne, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        random: () => 1,
+      });
+
+      await vi.advanceTimersByTimeAsync(300);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(await pOne).toBe('ok-one');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([300, 900]);
+    });
+
+    it('honours jitterAlgorithm: "full" with stubbed random', async () => {
+      const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+
+      // random: () => 0 -> full jitter sleeps are [0, 0]
+      const opZero = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-full-zero');
+
+      const pZero = withJitteredRetry(opZero, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        jitterAlgorithm: 'full',
+        random: () => 0,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pZero).toBe('ok-full-zero');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([0, 0]);
+
+      setTimeoutSpy.mockClear();
+
+      // random: () => 1 -> attempt 1: 100*2^1 = 200; attempt 2: 100*2^2 = 400
+      const opOne = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-full-one');
+
+      const pOne = withJitteredRetry(opOne, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        jitterAlgorithm: 'full',
+        random: () => 1,
+      });
+
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(await pOne).toBe('ok-full-one');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([200, 400]);
+    });
+
+    it('honours jitterAlgorithm: "legacy" with stubbed random', async () => {
+      const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+
+      // random: () => 0 -> legacy sleeps are [baseDelayMs, baseDelayMs] = [100, 100]
+      const opZero = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-legacy-zero');
+
+      const pZero = withJitteredRetry(opZero, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        jitterAlgorithm: 'legacy',
+        random: () => 0,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await pZero).toBe('ok-legacy-zero');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([100, 100]);
+
+      setTimeoutSpy.mockClear();
+
+      // random: () => 1 -> attempt 1: 100 + (200-100)*1 = 200; attempt 2: 100 + (400-100)*1 = 400
+      const opOne = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockRejectedValueOnce(new Error('fail 2'))
+        .mockResolvedValueOnce('ok-legacy-one');
+
+      const pOne = withJitteredRetry(opOne, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        jitterAlgorithm: 'legacy',
+        random: () => 1,
+      });
+
+      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(await pOne).toBe('ok-legacy-one');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([200, 400]);
+    });
+
+    it('still enforces maxDelayForAttemptMs bound', async () => {
+      const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+      const op = vi.fn()
+        .mockRejectedValueOnce(new Error('fail 1'))
+        .mockResolvedValueOnce('ok-bounded');
+
+      const promise = withJitteredRetry(op, {
+        baseDelayMs: 100,
+        maxDelayMs: 1000,
+        maxAttempts: 3,
+        jitterAlgorithm: 'decorrelated',
+        random: () => 1, // raw delay would be 300
+        maxDelayForAttemptMs: () => 50,
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await promise).toBe('ok-bounded');
+      expect(setTimeoutSpy.mock.calls.map((c) => c[1])).toEqual([50]);
+    });
   });
 });

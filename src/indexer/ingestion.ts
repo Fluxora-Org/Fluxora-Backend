@@ -149,7 +149,7 @@ function validateEvent(rawEvent: unknown): ContractEventRecord {
   };
 }
 
-function validateBatch(body: unknown): IngestContractEventsRequest {
+function validateBatch(body: unknown): IngestContractEventsRequest & { ledgerHashes: Map<number, string> } {
   if (!isPlainObject(body)) {
     throw validationError('request body must be an object');
   }
@@ -170,7 +170,15 @@ function validateBatch(body: unknown): IngestContractEventsRequest {
     }
     seenIds.add(event.eventId);
   }
-  return { events };
+  const ledgerHashes = new Map<number, string>();
+  for (const event of events) {
+    const existing = ledgerHashes.get(event.ledger);
+    if (existing !== undefined && existing !== event.ledgerHash) {
+      throw conflictError('request batch contains conflicting ledgerHash values', { ledger: event.ledger });
+    }
+    ledgerHashes.set(event.ledger, event.ledgerHash);
+  }
+  return { events, ledgerHashes };
 }
 
 export class IndexerIngestionService {
@@ -374,10 +382,8 @@ export class IndexerIngestionService {
     this.enforceRateLimit(context.actor);
     const request = validateBatch(body);
     const events = request.events;
-    const ledgersInBatch = new Set(events.map((e) => e.ledger));
 
-    for (const ledger of ledgersInBatch) {
-      const incomingHash = events.find((e) => e.ledger === ledger)!.ledgerHash;
+    for (const [ledger, incomingHash] of request.ledgerHashes) {
       const existingHash = await this.store.getLedgerHash(ledger);
       if (existingHash && existingHash !== incomingHash) {
         warn('Indexer detected chain reorg', { ledger, existingHash, incomingHash, requestId: context.requestId });
