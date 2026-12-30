@@ -46,4 +46,16 @@ export const redisEnvSchema = {
   REDIS_RETRY_MAX_ATTEMPTS: integerEnv('REDIS_RETRY_MAX_ATTEMPTS', 1).default(
     LIMITS.REDIS_RETRY_MAX_ATTEMPTS
   ),
+  /** Queue length that triggers a Redis saturation warning. @default 500 */
+  REDIS_QUEUE_WARNING_THRESHOLD: integerEnv('REDIS_QUEUE_WARNING_THRESHOLD', 1).default(500),
+  /** Minimum gap between successive Redis saturation warnings, in ms. @default 30000 */
+  REDIS_QUEUE_WARNING_RATE_LIMIT_MS: integerEnv(
+    'REDIS_QUEUE_WARNING_RATE_LIMIT_MS',
+    1
+  ).default(30_000),
+  /** Redis saturation metrics polling interval, in ms. @default 10000 */
+  REDIS_SATURATION_POLL_INTERVAL_MS: integerEnv(
+    'REDIS_SATURATION_POLL_INTERVAL_MS',
+    1
+  ).default(10_000),
 };

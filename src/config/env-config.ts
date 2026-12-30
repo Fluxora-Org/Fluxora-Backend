@@ -70,7 +70,12 @@ export interface Config {
   redisRetryMaxDelayMs: number;
   /** Reconnect attempts before ioredis stops retrying. */
   redisRetryMaxAttempts: number;
-
+  /** Queue length that triggers a Redis saturation warning. */
+  redisQueueWarningThreshold: number;
+  /** Minimum gap between successive Redis saturation warnings, in ms. */
+  redisQueueWarningRateLimitMs: number;
+  /** Redis saturation metrics polling interval, in ms. */
+  redisSaturationPollIntervalMs: number;
 
   stellarNetwork: StellarNetwork;
   stellarRpcUrl: string;
@@ -410,6 +415,9 @@ function toConfig(env: ParsedEnv): Config {
     redisRetryBaseDelayMs: env.REDIS_RETRY_BASE_DELAY_MS,
     redisRetryMaxDelayMs: env.REDIS_RETRY_MAX_DELAY_MS,
     redisRetryMaxAttempts: env.REDIS_RETRY_MAX_ATTEMPTS,
+    redisQueueWarningThreshold: env.REDIS_QUEUE_WARNING_THRESHOLD,
+    redisQueueWarningRateLimitMs: env.REDIS_QUEUE_WARNING_RATE_LIMIT_MS,
+    redisSaturationPollIntervalMs: env.REDIS_SATURATION_POLL_INTERVAL_MS,
 
     stellarNetwork,
     stellarRpcUrl: env.STELLAR_RPC_URL,

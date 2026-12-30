@@ -3,10 +3,7 @@
 # Environment Variable Reference
 
 Generated from the composed environment schema (`src/config/env-schema/schema.ts`,
-issue #1519). 168 variables across 11 subsystems.
-issue #1519). 161 variables across 11 subsystems.
-issue #1519). 161 variables across 11 subsystems.
-issue #1519). 163 variables across 11 subsystems.
+issue #1519). 183 variables across 11 subsystems.
 
 “—” in the Default column means the variable has no schema-level default
 (required, or optional with a runtime fallback).
@@ -48,9 +45,12 @@ issue #1519). 163 variables across 11 subsystems.
 | `REDIS_ENABLED` | Master switch for Redis-backed features; false falls back to in-memory. @default true | `true` |
 | `REDIS_MAX_RETRIES_PER_REQUEST` | Command retries per request before a Redis call fails. @default 3 | `3` |
 | `REDIS_MODE` | Client topology: `standalone` (single endpoint), `sentinel` (HA via monitors), or `cluster` (sharded). @default 'standalone' | `standalone` |
+| `REDIS_QUEUE_WARNING_RATE_LIMIT_MS` | Minimum gap between successive Redis saturation warnings, in ms. @default 30000 | `30000` |
+| `REDIS_QUEUE_WARNING_THRESHOLD` | Queue length that triggers a Redis saturation warning. @default 500 | `500` |
 | `REDIS_RETRY_BASE_DELAY_MS` | Base delay of the Redis reconnect backoff, in ms. @default 50 | `50` |
 | `REDIS_RETRY_MAX_ATTEMPTS` | Reconnect attempts before ioredis stops retrying. @default 10 | `10` |
 | `REDIS_RETRY_MAX_DELAY_MS` | Ceiling of the Redis reconnect backoff, in ms. @default 2000 | `2000` |
+| `REDIS_SATURATION_POLL_INTERVAL_MS` | Redis saturation metrics polling interval, in ms. @default 10000 | `10000` |
 | `REDIS_SENTINEL_HOSTS` | Comma-separated list of sentinel nodes: host:port,host:port | — |
 | `REDIS_SENTINEL_NAME` | Sentinel master name (required when REDIS_MODE=sentinel) | — |
 | `REDIS_URL` | Redis connection string for cache, pub/sub, and queue backends. @default 'redis://localhost:6379' | `redis://localhost:6379` |
@@ -245,4 +245,3 @@ issue #1519). 163 variables across 11 subsystems.
 | `STARTUP_PROBE_POSTGRES_TIMEOUT_MS` | Per-attempt timeout for the Postgres (hard-tier) probe, in ms. @default 5000 | `5000` |
 | `STARTUP_PROBE_REDIS_TIMEOUT_MS` | Per-attempt timeout for each Redis (soft-tier) retry, in ms. @default 3000 | `3000` |
 | `STARTUP_PROBE_STELLAR_TIMEOUT_MS` | Per-attempt timeout for each Stellar RPC (soft-tier) retry, in ms. @default 5000 | `5000` |
-

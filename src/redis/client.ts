@@ -1,4 +1,3 @@
-import { getRuntimeEnv } from '../config/runtime-env.js';
 /**
  * Redis client factory supporting standalone, Sentinel, and Cluster modes.
  *
@@ -121,6 +120,7 @@ import { getRuntimeEnv } from '../config/runtime-env.js';
  */
 
 import type { Redis, Cluster } from 'ioredis';
+import { loadConfig } from '../config/env-config.js';
 import { resolveConnectionLimit } from '../config/connectionLimits.js';
 import { logger } from '../lib/logger.js';
 import { calculateNextRetryDelay } from '../lib/retry.js';
@@ -874,25 +874,6 @@ export function getConnectionState(): Record<string, RedisConnectionState> {
 // Saturation-metrics polling
 // ---------------------------------------------------------------------------
 
-/** Default polling interval (ms). Override via REDIS_SATURATION_POLL_INTERVAL_MS. */
-const DEFAULT_POLL_INTERVAL_MS = 10_000;
-
-/**
- * Environment-variable name for the queue-length warning threshold.
- * Defaults to 500 when not set.
- */
-const REDIS_QUEUE_WARNING_THRESHOLD = Number(
-  getRuntimeEnv()['REDIS_QUEUE_WARNING_THRESHOLD'] ?? 500,
-);
-
-/**
- * Minimum interval (ms) between successive {@link logger.warn} calls for
- * queue-length exceedance, preventing log floods. Default: 30 000 (30 s).
- */
-const REDIS_QUEUE_WARNING_RATE_LIMIT_MS = Number(
-  getRuntimeEnv()['REDIS_QUEUE_WARNING_RATE_LIMIT_MS'] ?? 30_000,
-);
-
 /** Timestamp (epoch ms) of the last queue-length warning, per instance. */
 const _lastWarnTimestamps = new Map<string, number>();
 
@@ -912,7 +893,7 @@ export function _resetTrackedClients(): void {
  * Central polling callback: iterates over all tracked clients and syncs
  * gauges, emitting rate-limited warnings on threshold exceedance.
  */
-function _pollRedisSaturation(): void {
+function _pollRedisSaturation(config: ReturnType<typeof loadConfig>): void {
   const stats = collectRedisSaturationStats();
   const now = Date.now();
 
@@ -921,15 +902,15 @@ function _pollRedisSaturation(): void {
     syncRedisGauges(s);
 
     // Rate-limited warning
-    if (s.commandQueueLength > REDIS_QUEUE_WARNING_THRESHOLD) {
+    if (s.commandQueueLength > config.redisQueueWarningThreshold) {
       const lastWarn = _lastWarnTimestamps.get(s.instanceName) ?? 0;
-      if (now - lastWarn >= REDIS_QUEUE_WARNING_RATE_LIMIT_MS) {
+      if (now - lastWarn >= config.redisQueueWarningRateLimitMs) {
         _lastWarnTimestamps.set(s.instanceName, now);
         redisQueueLengthWarningsTotal.inc({ instance: s.instanceName });
         logger.warn('redis:queue_length_exceeded', undefined, {
           instance: s.instanceName,
           commandQueueLength: s.commandQueueLength,
-          threshold: REDIS_QUEUE_WARNING_THRESHOLD,
+          threshold: config.redisQueueWarningThreshold,
           status: s.status,
         });
       }
@@ -950,20 +931,23 @@ function _pollRedisSaturation(): void {
  * @param intervalMs  Polling interval (default: 10 000 ms / 10 s).
  */
 export function startRedisSaturationMetrics(
-  intervalMs = Number(getRuntimeEnv()['REDIS_SATURATION_POLL_INTERVAL_MS']) || DEFAULT_POLL_INTERVAL_MS,
+  intervalMs?: number,
 ): void {
   if (_metricsIntervalTimer) return;
 
+  const config = loadConfig();
+  const pollIntervalMs = intervalMs ?? config.redisSaturationPollIntervalMs;
+
   logger.info('redis:metrics_started', undefined, {
-    intervalMs,
-    queueWarningThreshold: REDIS_QUEUE_WARNING_THRESHOLD,
-    warnRateLimitMs: REDIS_QUEUE_WARNING_RATE_LIMIT_MS,
+    intervalMs: pollIntervalMs,
+    queueWarningThreshold: config.redisQueueWarningThreshold,
+    warnRateLimitMs: config.redisQueueWarningRateLimitMs,
   });
 
   // Run once immediately so there is data on the first scrape
-  _pollRedisSaturation();
+  _pollRedisSaturation(config);
 
-  _metricsIntervalTimer = setInterval(_pollRedisSaturation, intervalMs);
+  _metricsIntervalTimer = setInterval(() => _pollRedisSaturation(config), pollIntervalMs);
   _metricsIntervalTimer.unref();
 }
 
