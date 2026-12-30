@@ -94,6 +94,9 @@ describe('EnvSchema startup validation', () => {
     expect(config.redisEnabled).toBe(true);
     expect(config.maxRequestSizeBytes).toBe(1024 * 1024);
     expect(config.webhookPollIntervalMs).toBe(10000);
+    expect(config.redisQueueWarningThreshold).toBe(500);
+    expect(config.redisQueueWarningRateLimitMs).toBe(30_000);
+    expect(config.redisSaturationPollIntervalMs).toBe(10_000);
     // Tracing knobs must resolve to stable defaults so deploys that omit them
     // get deterministic config (not undefined).
     expect(config.tracingEnabled).toBe(false);
@@ -158,6 +161,33 @@ describe('EnvSchema startup validation', () => {
     await expect(importEnvWith(validEnv({ SHUTDOWN_TIMEOUT_MS: '30s' }))).rejects.toMatchObject({
       name: 'EnvironmentError',
       message: expect.stringContaining('SHUTDOWN_TIMEOUT_MS'),
+    });
+  });
+
+  it('loads valid Redis saturation settings', async () => {
+    const { loadConfig } = await importEnvWith(
+      validEnv({
+        REDIS_QUEUE_WARNING_THRESHOLD: '750',
+        REDIS_QUEUE_WARNING_RATE_LIMIT_MS: '45000',
+        REDIS_SATURATION_POLL_INTERVAL_MS: '15000',
+      }),
+    );
+
+    const config = loadConfig();
+
+    expect(config.redisQueueWarningThreshold).toBe(750);
+    expect(config.redisQueueWarningRateLimitMs).toBe(45_000);
+    expect(config.redisSaturationPollIntervalMs).toBe(15_000);
+  });
+
+  it.each([
+    ['REDIS_QUEUE_WARNING_THRESHOLD', '5OO'],
+    ['REDIS_QUEUE_WARNING_RATE_LIMIT_MS', '0'],
+    ['REDIS_SATURATION_POLL_INTERVAL_MS', '-1'],
+  ])('rejects invalid %s during startup', async (name, value) => {
+    await expect(importEnvWith(validEnv({ [name]: value }))).rejects.toMatchObject({
+      name: 'EnvironmentError',
+      message: expect.stringContaining(name),
     });
   });
 
